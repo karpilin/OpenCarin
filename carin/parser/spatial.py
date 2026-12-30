@@ -4,7 +4,7 @@ Answers "which tile of layer L covers the point (lon, lat)". Layout, as checked 
 every block of DVDs 21708 and 21734 by tools/verify/check_spatial_index.py
 (docs/carindb/02-geo.md §7.3):
 
-- 0x07 (sector 3), DB-REL 34: 12 records of 28 bytes at +0x14, one per layer:
+- 0x07 (sector 3 on the DVDs, 2 on the 2013/14 CDs), DB-REL 34: 12 records of 28 bytes at +0x14, one per layer:
   u32 BLOCK_ID of the layer's first 0x08 block, root square as 4 x i32
   (x0, y0, x1, y1), then 4 x u16 parameters (02-geo.md §7.3: param 0 = highest road
   class of a road layer, param 1 = lower scale bound, params 2-3 not read by the RR
@@ -28,17 +28,19 @@ from __future__ import annotations
 import struct
 import weakref
 from dataclasses import dataclass
+from itertools import islice
 from typing import Dict, List, Optional, Tuple
 
-from .iso import CarinVolume, to_carin
+from .iso import CarinBlock, CarinVolume, to_carin
 
+TYPE_DIRECTORY = 0x07
 TYPE_GRID = 0x08
 TYPE_CELL = 0x09
 
 DIR_OFFSET = 0x14         # 0x07: first layer record
 DIR_RECORDS = 12
 DIR_RECORD_SIZE = 28      # DB-REL 34; other releases are not checked
-DIR_SECTOR = 3            # 0x07 block
+DIR_SEARCH = 8            # blocks, not sectors: the 0x07 block is the third block on the 14 discs checked
 
 GRID_SIDE = 0x0C          # 0x08: u32 cell side
 CELL_SIDE = 0x10          # 0x09: u32 item side
@@ -65,6 +67,14 @@ def parse_layer_directory(p07: bytes) -> List[Layer]:
         params = struct.unpack_from(">4H", p07, off + 20)
         out.append(Layer(i, bid, tuple(root), params))
     return out
+
+
+def layer_directory(vol: CarinVolume) -> CarinBlock:
+    """The 0x07 block, searched among the first DIR_SEARCH blocks; its sector differs between the DVDs and the CDs."""
+    for blk in islice(vol.walk(0), DIR_SEARCH):
+        if blk.type == TYPE_DIRECTORY:
+            return vol.block(blk.sector)
+    raise ValueError(f"no 0x07 block among the first {DIR_SEARCH} blocks of the database")
 
 
 def parse_grid_block(p08: bytes) -> Tuple[int, Tuple[int, ...]]:
@@ -111,7 +121,7 @@ class SpatialIndex:
         if vol.db_rel != 34:
             raise ValueError(f"layer directory checked on DB-REL 34 only (disc has {vol.db_rel})")
         self.vol = vol
-        self.layers = parse_layer_directory(vol.block(DIR_SECTOR).payload)
+        self.layers = parse_layer_directory(layer_directory(vol).payload)
         self._grids: Dict[int, Tuple[int, int, list]] = {}
         self._cells: Dict[int, CellNode] = {}
 

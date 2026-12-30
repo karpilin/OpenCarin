@@ -7,6 +7,7 @@ from .core import Cf1Error, SECTOR, Cf1Context, bits_needed
 from .decoder_00 import decode_type00, encode_type00
 from .decoder_0e import decode_type0E, encode_type0E, decode_s2_coords, decode_s2_links
 from .decoder_14 import decode_type14_16
+from .encoder_14 import encode_type14_16
 
 DECODERS = {
     0x00: decode_type00,
@@ -18,6 +19,13 @@ DECODERS = {
     0x1C: decode_type14_16,
     0x1D: decode_type14_16,
     0x1E: decode_type14_16,
+}
+
+# encode_type14_16 also takes the packed block the content came from (`original`)
+ENCODERS = {
+    0x00: encode_type00,
+    0x0E: encode_type0E,
+    **{t: encode_type14_16 for t, dec in DECODERS.items() if dec is decode_type14_16},
 }
 
 

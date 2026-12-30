@@ -6,6 +6,7 @@ The caller passes the path of a *copy* of the image; the original is never opene
 """
 from __future__ import annotations
 
+import struct
 import zlib
 
 from . import cf1
@@ -17,20 +18,36 @@ class FitError(Exception):
 
 
 def pack(vol: CarinVolume, blk: CarinBlock, payload: bytes) -> bytes:
-    """Raw bytes of a block (header included) for a decoded `payload`, same compression as the original, padded to its extent."""
+    """Raw bytes of a block (header included) for a decoded `payload`, same compression as the original, padded to its extent.
+
+    A CF=1 block is decoded again and Cf1Error is raised when that does not give `payload` (bytes 6 and 7 aside, where
+    decode_block leaves field widths): encode_type0E cuts a value that is too large for its field without an error.
+    A section descriptor that points outside the block is a Cf1Error too.
+    """
     room = blk.length * vol.sector_size
+    if blk.comp and (len(payload) % vol.sector_size or not 1 <= len(payload) // vol.sector_size <= 255):
+        raise FitError(f"block {blk.sector:#x}: decoded length {len(payload)} is not 1..255 whole sectors")
     if blk.comp == 0:
         raw = payload
     elif blk.comp == 2:
-        if len(payload) % vol.sector_size or len(payload) // vol.sector_size > 255:
-            raise FitError(f"block {blk.sector:#x}: decoded length {len(payload)} is not 1..255 whole sectors")
         # header +7 is the decoded size in sectors (every zlib block on the disc: usize * 512 == len(payload))
         raw = payload[:7] + bytes([len(payload) // vol.sector_size]) + zlib.compress(payload[8:], 9)
     elif blk.comp & 1:
-        enc = {0x00: cf1.encode_type00, 0x0E: cf1.encode_type0E}.get(blk.type)
+        enc = cf1.ENCODERS.get(blk.type)
         if enc is None:
             raise FitError(f"no CF=1 encoder for BLOCK_TYPE {blk.type:#04x}")
-        raw = enc(payload, vol.layout, vol.db_rel, vol.subrel)
+        more = {}
+        if enc is cf1.encode_type14_16:
+            more["original"] = blk.raw or vol.read_sectors(blk.sector, blk.length)      # walk() yields blocks without raw
+        try:
+            raw = enc(payload, vol.layout, vol.db_rel, vol.subrel, vol.sector_size, **more)
+            # encode_type0E writes the length it needs into the BLOCK_ID; the block keeps its extent, and so its BLOCK_ID
+            raw = bytes(payload[:4]) + raw[4:]
+            again = cf1.decode_block(raw, vol.layout, vol.db_rel, vol.subrel, vol.sector_size)
+        except (struct.error, IndexError) as e:
+            raise cf1.Cf1Error(f"block {blk.sector:#x} (type {blk.type:#04x}): the payload is inconsistent: {e}") from e
+        if again[:6] != payload[:6] or again[8:] != payload[8:]:
+            raise cf1.Cf1Error(f"block {blk.sector:#x} (type {blk.type:#04x}): the packed block does not decode to the payload")
     else:
         raise FitError(f"unknown COMPRESSION_FLAG {blk.comp}")
     if len(raw) > room:

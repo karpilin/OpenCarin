@@ -1,5 +1,6 @@
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Optional
 
 import pytest
 
@@ -17,7 +18,7 @@ class _Block:
     sector: int
     length: int
     type: int
-    payload: bytes
+    payload: Optional[bytes]
 
 
 class _Volume:
@@ -28,6 +29,9 @@ class _Volume:
 
     def block(self, sector):
         return self.blocks[sector]
+
+    def walk(self, part=None):
+        return (replace(self.blocks[s], payload=None) for s in sorted(self.blocks))      # headers only, as CarinVolume.walk
 
 
 def _dir07():
@@ -102,6 +106,23 @@ def test_tiles_at_converts_wgs84(monkeypatch):
     monkeypatch.setattr(spatial, "to_carin", lambda lon, lat: (int(lon), int(lat)))
     assert tiles_at(vol, 0, 800, 10) == [TILE_B]
     assert tiles_at(vol, 0, 800, 300) == []
+
+
+def test_layer_directory_is_found_in_any_of_the_first_blocks():
+    """Sector 3 on the DVDs, sector 2 on the 2013/14 CDs."""
+    for sector in (3, 2, 7):
+        blocks = {i: _Block(i, 1, 0x0A, bytes(512)) for i in range(8)}
+        blocks[sector] = _Block(sector, 1, 0x07, _dir07())
+        blocks.update({s: b for s, b in _volume().blocks.items() if s >= 10})
+        idx = SpatialIndex(_Volume(blocks))
+        assert idx.layers[0].grid == GRID and idx.tile_at_xy(0, 768, 0) == TILE_B
+
+
+def test_missing_layer_directory_is_an_error():
+    late = {i: _Block(i, 1, 0x0A, bytes(512)) for i in range(8)}
+    for blocks in ({}, {**late, 8: _Block(8, 1, 0x07, _dir07())}):
+        with pytest.raises(ValueError, match="no 0x07 block"):
+            SpatialIndex(_Volume(blocks))
 
 
 def test_other_db_rel_is_refused():
