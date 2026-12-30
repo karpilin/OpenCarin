@@ -74,7 +74,7 @@ disc scans are the expensive ones). Default is `--jobs 1`: the disc scans are me
 
 The heavy disc checks are the Rust subcommands of `tools/discverify` (`layout`, `system-blocks`, `frame-poi`, `subrel`,
 `tmc-index`, `tmc-locations`, `oracle-type00`, `oracle-scale-layers`, `tile00-relayout`, `road-0e-links`,
-`house-numbers`; see `tools/discverify/README.md`); no check in the registry runs longer than about 20 s. Build both tools once:
+`house-numbers`; see `tools/discverify/README.md`); none of the disc scans runs longer than about 20 s. Build both tools once:
 
 ```
 cargo build --release --manifest-path tools/evidence/Cargo.toml
@@ -83,3 +83,8 @@ CARIN_DATASET=$PWD/dataset tools/evidence/target/release/evidence run
 tools/evidence/target/release/evidence check
 tools/evidence/target/release/evidence report --out docs/evidence --html docs/site/evidence.html --status-html docs/site/status.html
 ```
+
+The emulator checks (`checks/unit_disc.py`, `checks/unit_tool.py`; FW-0073 to FW-0088) are slower: 80 commands of 4 s to about
+90 s each with `--jobs 6`, 38 minutes in sum, and `run --only FW --jobs 6` took 7 minutes (24 threads shared with other work,
+caches filled). With the default of one job expect that sum. They need Linux, make, a C compiler and `NAV_SW(v32).iso`; without these they are skipped. To
+leave them out, run the other areas with `--only`.

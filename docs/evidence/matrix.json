@@ -19,7 +19,7 @@
       "partial": 27,
       "refuted": 5,
       "unknown": 1,
-      "verified": 38
+      "verified": 54
     },
     "GEO": {
       "hypothesis": 3,
@@ -2050,6 +2050,175 @@
       "has_proof": true,
       "id": "FW-0072",
       "status": "partial"
+    },
+    {
+      "area": "FW",
+      "discs": [
+        "21425",
+        "21462",
+        "21729",
+        "21730"
+      ],
+      "has_proof": true,
+      "id": "FW-0073",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [
+        "21462",
+        "21729"
+      ],
+      "has_proof": true,
+      "id": "FW-0074",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [
+        "21425",
+        "21462",
+        "21729",
+        "21730"
+      ],
+      "has_proof": true,
+      "id": "FW-0075",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [
+        "21462"
+      ],
+      "has_proof": true,
+      "id": "FW-0076",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [
+        "21462"
+      ],
+      "has_proof": true,
+      "id": "FW-0077",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [
+        "21462",
+        "21729"
+      ],
+      "has_proof": true,
+      "id": "FW-0078",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [
+        "21425",
+        "21429",
+        "21462",
+        "21729",
+        "21730",
+        "21735"
+      ],
+      "has_proof": true,
+      "id": "FW-0079",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [
+        "21425",
+        "21462",
+        "21729",
+        "21730"
+      ],
+      "has_proof": true,
+      "id": "FW-0080",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [
+        "21425",
+        "21462",
+        "21729",
+        "21730"
+      ],
+      "has_proof": true,
+      "id": "FW-0081",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [
+        "21729",
+        "21730"
+      ],
+      "has_proof": true,
+      "id": "FW-0082",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [
+        "21462",
+        "21729"
+      ],
+      "has_proof": true,
+      "id": "FW-0083",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [
+        "21462",
+        "21729"
+      ],
+      "has_proof": true,
+      "id": "FW-0084",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [
+        "21462",
+        "21729"
+      ],
+      "has_proof": true,
+      "id": "FW-0085",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [
+        "21462"
+      ],
+      "has_proof": true,
+      "id": "FW-0086",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [
+        "21462",
+        "21729"
+      ],
+      "has_proof": true,
+      "id": "FW-0087",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [
+        "21462",
+        "21729"
+      ],
+      "has_proof": true,
+      "id": "FW-0088",
+      "status": "verified"
     },
     {
       "area": "GEO",
