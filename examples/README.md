@@ -22,6 +22,9 @@ A read-only data study: compares both DVDs (21708, 21734) with OpenStreetMap, fi
 ### `07_firmware_emulator`
 Runs a function of the RoadRunner firmware (the `dbq` descriptor builder) on the Mac with a MIPS emulator, on real tiles of both DVDs, to test the firmware readings by execution. The output matches the documented field map on 758 / 1,164 segments, and flipping every input bit gives the exact map of which S4 bit decides which descriptor byte (and which bits the guidance never sees). `dbpa_tmc.py` runs the `dbpa` TMC row matcher on a synthetic two-link parcel (48 cases, see `docs/fw/05-rr-dbpa-tmc.md`). Read-only, nothing is written to a disc or run on a unit.
 
+### `08_unit_emulator`
+The shortest whole trip in `tools/unit_emulator`, which runs the unmodified V32 software of the RoadRunner unit on a disc image: it boots, a destination in Dartford is entered through the software's own speller, a route is calculated, and a simulated car drives 1 km of it. Prints the two road lines of the guidance page along the way. Needs the BMW V32 update CD and the CD `GBR_IR_13_14.img` (CD-ID 21462), on Linux or in Docker. Run in the emulator only, nothing was compared with a unit; what the software does with discs and edits is in `docs/fw/06-rr-v32-disc-behaviour.md`.
+
 ## Setup
 Before running the examples, ensure your environment is fully set up:
 ```bash

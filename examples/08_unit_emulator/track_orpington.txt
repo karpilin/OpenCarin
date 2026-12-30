@@ -1,0 +1,15 @@
+# About 1 km of public roads in Orpington, Kent: Austin Road, Poverest Road, Cray Avenue (A224) southwards.
+# lat,lon (WGS84), rounded to 1 m; see README.md for the origin.
+51.39055,0.10442
+51.39016,0.10425
+51.38938,0.10393
+51.38933,0.10425
+51.38915,0.10533
+51.38902,0.10602
+51.38853,0.10792
+51.38823,0.10869
+51.38785,0.10928
+51.38564,0.10800
+51.38502,0.10764
+51.38436,0.10742
+51.38373,0.10740
