@@ -72,7 +72,7 @@ Two levels, decided together with the user:
 - **L2, blocks.** The closure of the country from the `country-space` attribution (`0x0D` -> `0x0C` -> `0x0F` -> `0x0E` -> `0x00` / `0x04`,
   `0x11` -> `0x10`) turned into fillers, plus L1. Border tiles are in two closures; `country-space` lists 31 MiB as shared and estimates the
   tiles no street links to (775 sectors). The 415 MiB not attributable (scale layers, `0x06`, `0x01`-`0x03`, TMC `0x17`/`0x19`, grids) stay as
-  they are: a layer that covers the area would have to be rebuilt, and 0x14-0x16 / 0x1C-0x1E CF=1 cannot be written. Not done here.
+  they are: a layer that covers the area would have to be rebuilt, and 0x14-0x16 / 0x1C-0x1E CF=1 cannot be written as new blocks (`encode_type14_16` in Python only writes changed field values back into an existing block, FW-0086). Not done here.
 
 What I do not know how to do: rebuild the grids and layers for a smaller area, drop a country from the scale layers, repair the border
 twins (S6), decide what `0x17`/`0x19` belong to which country, and anything about the unit's behaviour.

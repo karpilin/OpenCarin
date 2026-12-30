@@ -25,7 +25,7 @@ DVD-9 discs with the `/DB/DB_0` + `/DB/DB_1` split layout.
 
 - **RR is the platform that reads them.** It is the only one with a DVD stack, and its
   `bsw2` carries the whole database/route-planner set (§3). Its release `1000` probably
-  matches `BSW-REL 10` (inferred from the number, not verified).
+  matches `BSW-REL 10` (inferred from the number, not verified). Run in the emulator, the V32 software does not bear this out: a disc with the value 10 alone is refused, the value 11 lets it in (FW-0074, [`06-rr-v32-disc-behaviour.md`](06-rr-v32-disc-behaviour.md)).
 - **CC-93 cannot read them**: CD-only hardware, a single `/carindb` file, and it predates
   block types `0x1C`–`0x1E` and the DB-REL ≥ 23 passes.
 - The README line "MK4 (DVD, Hitachi SH-4)" is **not supported** by this CD: the DVD

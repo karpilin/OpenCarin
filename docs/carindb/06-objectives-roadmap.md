@@ -211,7 +211,7 @@ TMC (location table). Not done: the 2015 OSM snapshot (Overpass attic did not an
     `0x0E` to 2.27× / 2.05×, `0x14`–`0x16` to ~1.4×; 300 blocks sampled per type), and an OSM
     region is larger still. Encoders: `encode_type00` (bit-identical to the discs outside the
     text blob, tested on a CNI1) and `encode_type0E` exist; `0x14`–`0x16` / `0x1C`–`0x1E` have
-    none yet. A DVD has room for plain blocks. Evidence the approach works: renamed streets and a made-up city
+    none for a new block; `encode_type14_16` (Python) writes changed field values back into an existing packed block (FW-0086). A DVD has room for plain blocks. Evidence the approach works: renamed streets and a made-up city
     run on a CNI1 (PR #13, `01-architecture.md` §4.4.1); the destination label still showed the
     old names, so find which copy it reads before generating whole regions.
     Done on a CNI1 with CD-ID 2952 (2026-09-28/29): plain `0x00` tiles from our own records

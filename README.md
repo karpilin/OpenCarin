@@ -79,7 +79,7 @@ With the reading and decoding of the binary format solved, our focus is shifted 
 * Still open: what the section 13 marks are, Valhalla, a whole-disc export (the export is region-based), and a check on a DVD.
 
 ### 3. OpenStreetMap to CARiN Serializer & ISO Compiler 🟡 Ongoing
-* **Block Serializers**: Generate `0x00`–`0x03` road network tiles from OSM ways and nodes. The units read plain (CF=0) tiles, but a CD needs CF=1 packing to stay under ~700 MB (all-plain `carindb` would be ~509 MB for CD-ID 2952 and ~640 MB for CD-ID 21594, against 322 and 437 MB packed); `encode_type00` and `encode_type0E` exist. Hand-built plain tiles, their coarse parents and a city's POI index already run on a CNI1; the rules they need are in [`03-road-network.md`](docs/carindb/03-road-network.md) §6.7 and [`01-architecture.md`](docs/carindb/01-architecture.md) §4.4.2.
+* **Block Serializers**: Generate `0x00`–`0x03` road network tiles from OSM ways and nodes. The units read plain (CF=0) tiles, but a CD needs CF=1 packing to stay under ~700 MB (all-plain `carindb` would be ~509 MB for CD-ID 2952 and ~640 MB for CD-ID 21594, against 322 and 437 MB packed); `encode_type00` and `encode_type0E` exist, and `encode_type14_16` writes edited field values back into an existing packed scale layer block. Hand-built plain tiles, their coarse parents and a city's POI index already run on a CNI1; the rules they need are in [`03-road-network.md`](docs/carindb/03-road-network.md) §6.7 and [`01-architecture.md`](docs/carindb/01-architecture.md) §4.4.2.
 * **Spatial Index Builder**: Generate quadtree directory `0x07` → grid `0x08` → cell matrix `0x09`.
 * **Administrative Hierarchy & Tries**: Compile country table `0x0A`, city directory `0x0C`, and search tries `0x0D` / `0x0F` / `0x11`. The `0x0F` build rule and the `0x11` POI index are known and tested on a CNI1; `0x0D`'s split rule is still open.
 * **Disc Masterer**: Package 512-byte sector-aligned `DB_0` / `DB_1` files and generate bootable dual-layer ISO 9660 filesystem images.
@@ -104,7 +104,7 @@ Before diving into code, browse the published visual documentation or consult th
   * [`06-objectives-roadmap.md`](docs/carindb/06-objectives-roadmap.md): Current prioritized engineering roadmap.
   * [`07-toolchain.md`](docs/carindb/07-toolchain.md): Python & Rust tooling, oracles, and test scripts.
   * [`08-qgis-vdo-handoff.md`](docs/carindb/08-qgis-vdo-handoff.md): Comparative analysis with prior reverse-engineering projects.
-* 💻 **[docs/fw/](docs/fw/)**: Disassembled and annotated firmware routines (MIPS32 RoadRunner, m68k CC-93) and firmware provenance notes.
+* 💻 **[docs/fw/](docs/fw/)**: Disassembled and annotated firmware routines (MIPS32 RoadRunner, m68k CC-93) and firmware provenance notes, and what the V32 software does with a disc, run in an emulator ([`06-rr-v32-disc-behaviour.md`](docs/fw/06-rr-v32-disc-behaviour.md)).
 
 ---
 
@@ -121,7 +121,8 @@ Before diving into code, browse the published visual documentation or consult th
 │   │   └── cf1/             # Structure-driven bit-packing CF=1 decoders
 │   │       ├── decoder_00.py # Map tiles (0x00-0x03)
 │   │       ├── decoder_0e.py # Street directory (0x0E) + name blobs
-│   │       └── decoder_14.py # Background feature layers (0x14-0x16, 0x1C-0x1E)
+│   │       ├── decoder_14.py # Background feature layers (0x14-0x16, 0x1C-0x1E)
+│   │       └── encoder_14.py # The same layers written back after an edit of field values
 │   ├── osm/                 # OpenStreetMap ingestion tools (osmium pipeline)
 │   ├── serializer/          # CARiN binary serialization & block packer
 │   └── cli.py               # Python CLI interface
@@ -144,6 +145,7 @@ Before diving into code, browse the published visual documentation or consult th
 │   ├── export/              # GeoPackage / GeoJSON / OSM exporters
 │   ├── firmware/            # Firmware extractors and disassemblers
 │   ├── common/              # Helpers shared by the groups above
+│   ├── unit_emulator/       # Runs the V32 software of the RoadRunner unit on a disc image (C, Python)
 │   └── evidence/            # Rust runner for the evidence registry
 ├── evidence/                # Evidence registry: claims, status and proof (single source of truth)
 ├── legacy/superseded/       # Retired code kept for history

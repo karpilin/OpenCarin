@@ -281,7 +281,8 @@ database *schema*.
 0000002A: 005D        count  (0x5D) -> **Hijacked by `rpmod` as RST Entry Count!**
 0000002C: 0200 0001   BLOCK_ID  -> sector 512, length 1; or u16 0x0200 = 512 = the sector unit in bytes, then u16 1:
                       it is 0x0800 on the eleven 2013/14 CDs, whose unit is 2048 (ARCH-0085, partial: the values are
-                      measured, the meaning is inferred, no firmware reader known)
+                      measured, the meaning is inferred, no firmware reader known; run in the emulator, the V32
+                      software refuses a disc whose value names another unit, FW-0081)
 00000030: 0000        offset (0)
 00000032: 0000        count  (0)
 00000034: 0063 5FAC   COVERAGE_A  SW longitude  \  bounding box in CARiN units

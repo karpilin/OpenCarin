@@ -95,11 +95,11 @@ All eleven are DB-REL 34 with superblock `+0x22` = `0x0008`, and the data needs 
 - So a DB-REL 34 disc with `+0x22` < 9 exists and takes the 14 / 13-bit widths (the case CODEC-0013
   lists as untested). **Still open:** on every one of these CDs subrel 8 comes with the 2048-byte
   unit, so the data cannot say which of the two selects the widths. That needs a disc with 512 and
-  < 9, or 2048 and >= 9.
+  < 9, or 2048 and >= 9. Run in the emulator with `+0x22` changed on a disc image, the V32 software takes the section 6 width from `+0x22`, not from the unit (FW-0079, [`../fw/06-rr-v32-disc-behaviour.md`](../fw/06-rr-v32-disc-behaviour.md)); the `0x0E` width was not looked at.
 - `+0x2C` (u16) is `0x0800` on all eleven CDs and `0x0200` on every 512-unit superblock seen
   (21708, 20407, 21729, 21730, 21735; ARCH-0085, partial). It looks like the sector unit in bytes, not the
   "BLOCK_ID -> sector 512, length 1" of `01-architecture.md` §3.1. Inferred from the data; no
-  firmware reader is known. To check: the 2007 Master CD (expected `0x0200`), 21594 and 2952
+  firmware reader is known. Run in the emulator, the V32 software refuses a disc whose `+0x2C` names another unit; 0 passes on CD 21462 (FW-0081). To check: the 2007 Master CD (expected `0x0200`), 21594 and 2952
   (expected `0x0800`).
 
 ### Identity and format
