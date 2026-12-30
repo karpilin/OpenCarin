@@ -103,6 +103,8 @@ mod tests {
         assert!(mismatch(&claim("verified", &[], vec![chk("passed", &[])])).is_none());
         assert!(mismatch(&claim("verified", &[], vec![chk("failed", &[])])).is_some());
         assert!(mismatch(&claim("verified", &[], vec![chk("skipped", &["a"])])).unwrap().contains("skipped"));
+        let mixed = claim("verified", &[], vec![chk("skipped", &[]), chk("failed", &[])]);
+        assert_eq!(mismatch(&mixed).unwrap(), "no passing check", "a failure is not hidden by a skipped check");
         let ok = claim("verified", &["21708"], vec![chk("passed", &["NAV_DB_21708.ISO"])]);
         assert!(mismatch(&ok).is_none());
         let two = claim("verified", &["21708", "21734"], vec![chk("passed", &["NAV_DB_21708.ISO"])]);

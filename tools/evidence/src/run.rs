@@ -6,11 +6,16 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_TIMEOUT_S: u64 = 600;
 pub const TAIL_LINES: usize = 20;
+/// Exit code of a check that cannot run on this machine (the automake convention): skipped, not failed.
+pub const CANNOT_RUN: i32 = 77;
+/// How long to wait for the end of the output after a check has ended. Only reached when the check left a
+/// background process behind that still holds the pipe.
+const DRAIN: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CheckResult {
@@ -19,7 +24,7 @@ pub struct CheckResult {
     /// CD-ID the check declares to cover (optional).
     #[serde(default)]
     pub disc: Option<String>,
-    /// passed | failed | timeout | skipped | error
+    /// passed | failed | timeout | skipped (`needs` file missing, or exit code 77) | error
     pub status: String,
     pub exit_code: Option<i32>,
     pub duration_s: f64,
@@ -125,8 +130,18 @@ fn tail(buf: &[u8]) -> Vec<String> {
     lines[start..].iter().map(|l| l.to_string()).collect()
 }
 
-fn pump<R: Read + Send + 'static>(mut r: R, buf: Arc<Mutex<Vec<u8>>>) {
+/// Why a check ended with `CANNOT_RUN`: its last non-empty output line.
+fn cannot_run_reason(output: &[String]) -> String {
+    match output.iter().rev().map(|l| l.trim()).find(|l| !l.is_empty()) {
+        Some(l) => l.to_string(),
+        None => format!("exit code {CANNOT_RUN}, no output"),
+    }
+}
+
+/// Collect `r` into `buf`; `eof` is dropped when `r` has ended.
+fn pump<R: Read + Send + 'static>(mut r: R, buf: Arc<Mutex<Vec<u8>>>, eof: mpsc::Sender<()>) {
     std::thread::spawn(move || {
+        let _eof = eof;
         let mut chunk = [0u8; 4096];
         while let Ok(n) = r.read(&mut chunk) {
             if n == 0 {
@@ -177,15 +192,23 @@ pub fn run_check(ev: &Evidence, root: &Path, dataset: &Path) -> CheckResult {
         }
     };
     let buf = Arc::new(Mutex::new(Vec::new()));
-    pump(child.stdout.take().unwrap(), buf.clone());
-    pump(child.stderr.take().unwrap(), buf.clone());
+    let (eof, at_eof) = mpsc::channel();
+    pump(child.stdout.take().unwrap(), buf.clone(), eof.clone());
+    pump(child.stderr.take().unwrap(), buf.clone(), eof);
+    let ended;
     loop {
         match child.try_wait() {
             Ok(Some(st)) => {
                 res.exit_code = st.code();
-                res.status = if st.success() { "passed" } else { "failed" }.into();
-                // let the readers drain
-                std::thread::sleep(Duration::from_millis(50));
+                res.status = match st.code() {
+                    Some(0) => "passed",
+                    Some(CANNOT_RUN) => "skipped",
+                    _ => "failed",
+                }
+                .into();
+                ended = start.elapsed();
+                // nothing is ever sent: this returns as soon as both readers are done
+                let _ = at_eof.recv_timeout(DRAIN);
                 break;
             }
             Ok(None) => {
@@ -193,6 +216,7 @@ pub fn run_check(ev: &Evidence, root: &Path, dataset: &Path) -> CheckResult {
                     let _ = child.kill();
                     let _ = child.wait();
                     res.status = "timeout".into();
+                    ended = start.elapsed();
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -203,10 +227,16 @@ pub fn run_check(ev: &Evidence, root: &Path, dataset: &Path) -> CheckResult {
             }
         }
     }
-    res.duration_s = (start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+    res.duration_s = (ended.as_secs_f64() * 1000.0).round() / 1000.0;
     res.output_tail = tail(&buf.lock().unwrap());
+    if res.status == "skipped" {
+        res.skipped_reason = Some(cannot_run_reason(&res.output_tail));
+    }
     res
 }
+
+/// What makes two check entries the same run: cmd, needs, timeout, disc.
+type CheckKey = (String, Vec<String>, Option<u64>, Option<String>);
 
 /// Run all checks of the given claims (already filtered) in parallel.
 pub fn run_claims(claims: &[LoadedClaim], root: &Path, dataset: &Path, jobs: usize) -> Vec<ClaimStatus> {
@@ -214,7 +244,7 @@ pub fn run_claims(claims: &[LoadedClaim], root: &Path, dataset: &Path, jobs: usi
     // (cmd, needs, timeout) once and give every claim a copy of the result.
     let mut tasks: Vec<(usize, usize)> = Vec::new();
     let mut uniq: Vec<(usize, usize)> = Vec::new();
-    let mut slot_of: std::collections::HashMap<(String, Vec<String>, Option<u64>, Option<String>), usize> = std::collections::HashMap::new();
+    let mut slot_of: std::collections::HashMap<CheckKey, usize> = std::collections::HashMap::new();
     let mut task_slot: Vec<usize> = Vec::new();
     for (ci, c) in claims.iter().enumerate() {
         for (ei, ev) in c.claim.evidence.iter().enumerate() {
@@ -240,7 +270,8 @@ pub fn run_claims(claims: &[LoadedClaim], root: &Path, dataset: &Path, jobs: usi
                 }
                 let (ci, ei) = uniq[i];
                 let r = run_check(&claims[ci].claim.evidence[ei], root, dataset);
-                eprintln!("[{}] {} {}", r.status, claims[ci].claim.id, r.cmd);
+                let why = r.skipped_reason.as_ref().map(|w| format!(" ({w})")).unwrap_or_default();
+                eprintln!("[{}] {} {}{why}", r.status, claims[ci].claim.id, r.cmd);
                 done.lock().unwrap()[i] = Some(r);
             });
         }
@@ -351,6 +382,55 @@ mod tests {
         let to = run_check(&ev(to_cmd, &[], Some(1)), d.path(), &ds);
         assert_eq!(to.status, "timeout");
         assert!(t0.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn exit_77_is_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        let run = |cmd: &str| run_check(&ev(cmd, &[], None), d.path(), d.path());
+        let r = run("echo INFO first&& echo CANNOT RUN: no Linux&& exit 77");
+        assert_eq!((r.status.as_str(), r.exit_code), ("skipped", Some(77)));
+        assert_eq!(r.skipped_reason.as_deref(), Some("CANNOT RUN: no Linux"));
+        assert_eq!(r.output_tail.len(), 2, "the output is kept");
+        let silent = run("exit 77");
+        assert_eq!(silent.status, "skipped");
+        assert_eq!(silent.skipped_reason.as_deref(), Some("exit code 77, no output"));
+        // only 77 is special, and only the exit code counts, not the text
+        for code in [1, 76, 78] {
+            let r = run(&format!("echo CANNOT RUN: x&& exit {code}"));
+            assert_eq!((r.status.as_str(), r.skipped_reason), ("failed", None), "exit {code}");
+        }
+        assert_eq!(run("echo CANNOT RUN: x").status, "passed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_is_read_to_its_end() {
+        let d = tempfile::tempdir().unwrap();
+        let run = |cmd: &str| run_check(&ev(cmd, &[], None), d.path(), d.path());
+        // the last line comes 0.3 s after the shell has ended
+        let r = run("echo INFO; (sleep 0.3; echo CANNOT RUN: late) & exit 77");
+        assert_eq!(r.skipped_reason.as_deref(), Some("CANNOT RUN: late"));
+        // a process left behind that keeps the pipe open does not hold up the runner
+        let t0 = Instant::now();
+        let r = run("sleep 20 & echo CANNOT RUN: x; exit 77");
+        assert_eq!(r.skipped_reason.as_deref(), Some("CANNOT RUN: x"));
+        assert!(t0.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn killed_by_signal_is_failed() {
+        let d = tempfile::tempdir().unwrap();
+        let r = run_check(&ev("kill -9 $$", &[], None), d.path(), d.path());
+        assert_eq!((r.status.as_str(), r.exit_code, r.skipped_reason), ("failed", None, None));
+    }
+
+    #[test]
+    fn cannot_run_reason_is_last_non_empty_line() {
+        let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(cannot_run_reason(&lines(&["a", " b ", "", "  "])), "b");
+        assert_eq!(cannot_run_reason(&lines(&["", " "])), "exit code 77, no output");
     }
 
     #[test]

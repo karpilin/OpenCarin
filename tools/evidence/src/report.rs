@@ -141,7 +141,8 @@ fn block_types_in(text: &str) -> Vec<String> {
     out
 }
 
-/// Claim counts per block type per status, from the statements.
+/// Claim counts per block type per status, from the statements. No command prints it yet.
+#[allow(dead_code)]
 pub fn block_index(claims: &[LoadedClaim]) -> BTreeMap<String, BTreeMap<&'static str, usize>> {
     let mut m: BTreeMap<String, BTreeMap<&'static str, usize>> = BTreeMap::new();
     for c in claims {

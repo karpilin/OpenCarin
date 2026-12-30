@@ -33,6 +33,16 @@ Each `[[claim]]` table:
 | `timeout_s` | optional |
 | `disc` | optional CD-ID (digits) the check covers, e.g. `"21734"`. Needed when the image file name does not contain the CD-ID (`High_2019_WE_SC_SL.bin` is CD-ID 21734). Without it the runner falls back to matching the CD-ID as a substring of the `needs` file names |
 
+Exit codes of a check: 0 is `passed`, 77 is `skipped`, everything else is `failed`. A check that runs longer than
+`timeout_s` (default 600) is `timeout`; `error` means that the shell could not be started. 77 means "cannot run here" (as
+in automake). It is for what `needs` cannot express, such as Linux or a C compiler. Dataset files belong in `needs`; a
+check may also use 77 when it finds one missing itself. The check prints the reason as its last line; the runner shows it
+in the progress line and stores it as `skipped_reason` in `status.json`, as it does for a missing `needs` file. A skipped
+check is no proof: a `verified` claim with only skipped checks is still listed by `evidence check` ("no passing check (all
+skipped)"). A mistyped path in `cmd` can end as `skipped` too, so run a new claim once on a machine that has everything
+and see it pass. Never use 77 for a check that ran and did not hold, and never exit with a count of failures (333 arrives
+as 77).
+
 `kind = "firmware"`: a pointer into a real binary, never into hand-disassembled text.
 
 | key | meaning |
