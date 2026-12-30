@@ -127,3 +127,10 @@ tools/discverify/target/
 
 # Local evidence run results (regenerate with `evidence run`)
 evidence/status.json
+
+# unit emulator: screens and logs of the firmware, in case they are written next to the sources
+tools/unit_emulator/*.png
+tools/unit_emulator/*.csv
+tools/unit_emulator/*.log
+tools/unit_emulator/*.adpcm
+tools/unit_emulator/*.wav
