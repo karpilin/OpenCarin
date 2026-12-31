@@ -154,6 +154,18 @@ def names_out_of_order(c):
     c.put(at, t)
 
 
+def no_closing_record(c):
+    at, t = c.tile()
+    del t.passive[2][-1]
+    c.put(at, t)
+
+
+def closing_record_of_no_range(c):
+    at, t = c.tile()
+    t.passive[2][-1][3] = ("S", 14, 2)
+    c.put(at, t)
+
+
 def short_image(c):
     del c.data[-SECTOR:]
 
@@ -177,6 +189,8 @@ def wrong_block_map(c):
     (split_street, "runs", "street 'zebra road' of class 4 is in 2 runs"),
     (street_without_place, "place", "segment 0 .* has no place"),
     (names_out_of_order, "names", "section 2 is not sorted"),
+    (no_closing_record, "names", "section 2 does not end with a closing record"),
+    (closing_record_of_no_range, "names", "section 2 does not end with a closing record"),
     (short_image, "iso", "its volume size says 302 sectors"),
     (no_attribution, "files", "does not have 'OpenStreetMap contributors'"),
     (wrong_block_map, "block id", "BLOCK_MAP entry of type 0x00 names"),

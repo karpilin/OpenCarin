@@ -128,13 +128,23 @@ def test_a_street_is_one_run_and_names_are_sorted():
     for s in tiles.values():
         runs = street_runs(s.tile)
         assert len({r.name for r in runs}) == len(runs)
-        text = [s.tile.text(r[0][1]) for r in s.tile.passive[2][2:]]
+        text = [s.tile.text(r[0][1]) for r in s.tile.passive[2][2:-1]]
         assert text == sorted(text) and {r.name for r in runs} == set(text)
         assert all(r[2] for r in s.tile.passive[2])                          # every street record names its region record
     left = {r.name: r for r in street_runs(tiles[0, 0].tile)}
     assert set(left) == {"apple lane", "main street", "ring close", "zebra road"} and left["zebra road"].count == 3
     named = [x for x in tiles[1, 1].tile.segs if x.name != 1]
     assert named == [] and tiles[1, 1].tile.segs                             # the unnamed road keeps the record with the place
+
+
+def test_section_2_ends_with_a_closing_record():
+    tiles, _ = linked(build_graph(elements()))
+    for s in tiles.values():                                                 # (1, 1) has no named street
+        t = Tile00.parse(s.block(), TABLE, 2048)
+        *streets, last = t.passive[2][1:]
+        assert last == [0, 0, ("S", 1, 0), ("S", 14, len(t.passive[14])), 4]
+        assert [b[3][2] - a[3][2] for a, b in zip(streets, streets[1:] + [last])] == [bool(r[0]) for r in streets]
+        assert all(x.name < len(streets) + 1 for x in t.segs)
 
 
 def test_sections_are_aligned_and_links_change_no_size():

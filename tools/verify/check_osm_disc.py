@@ -11,7 +11,7 @@ Always checked:
   database   superblock, block chain, 0x07, grids 0x08 / 0x09, BLOCK_MAP; every BLOCK_ID named anywhere is a block of the
              image with that type and length; every tile is reached through the grid and lies where the grid says
   tiles      0x00: Tile00.check() (node order, level groups, cycles), twins of the edge nodes, bearings, alignment, sorted
-             names, a place for every segment, one run per street and class, size. 0x16: lines and vertices
+             names with a closing record, a place for every segment, one run per street and class, size. 0x16: lines and vertices
   search     when there are blocks 0x0C to 0x0F: from the country letters down to every link of every street; a link lands on
              segments of its own street, and each list links every segment of every street filed under its place
 With --osm (Overpass JSON) or --graph (nodes / segments JSON): names, lengths and geometry against the input, see `Roads`.
@@ -508,6 +508,10 @@ class Disc:
             label = record[3] and record[3][2] < len(tile.passive[14]) and tile.passive[14][record[3][2]][0]
             if record[0] and (not label or t._text(label) != t._text(record[0])):
                 bad("names", f"the record of {t._text(record[0])!r} does not lead to its label in section 14")
+        *_, before, closing = [[0] * 5] * 2 + tile.passive[2]
+        if any(closing[:2]) or not closing[3] or not before[3] or closing[3][2] != before[3][2] + bool(before[0]) or any(
+                s.name == len(tile.passive[2]) - 1 for s in tile.segs):
+            bad("names", "section 2 does not end with a closing record: no text, no segment, and the end of the names in section 14")
 
         runs, last = Counter(), None
         for i, (s, raw) in enumerate(zip(t.segments, tile.segs)):

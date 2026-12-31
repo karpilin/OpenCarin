@@ -46,6 +46,10 @@ All blocks are plain (`COMPRESSION_FLAG` 0). In disc order:
 | `0x09`, `0x08` | 1 each per layer | grids of the street layer and of the layer `0x16` |
 | `0x16` | 2 | the main roads as lines, for 1 km and coarser |
 
+**Section 2 of a `0x00` tile (the name records) ends with a closing record:** no text, first record of section 1, and as section 14 pointer the
+end of the street names (`+8` is 4, as in the other records). The software takes the names of a street from its own pointer up to that of the
+next record, so without it the last street of a tile has no end. The tiles of CD 21462 have it; `check_osm_disc.py` asks for it.
+
 Around them an ISO 9660 image with `/BIBLIOGR`, `/COPYRIGH`, `/ABSTRACT` and `/CARINDB`; there is no `/CARINET`. The code is `carin/osm` (graph, tiles, the
 whole disc) and `carin/serializer` (blocks, placement, search blocks, ISO 9660).
 
@@ -77,13 +81,14 @@ block types, `evidence/checks/osm_disc.py` ends with an error (code 3) until its
 
 | Seen in the emulator, claim about the made-up disc | Command |
 |---|---|
-| The disc is accepted and the map drawn, without a processor exception. So these are enough: the blocks of section 2, all of them plain, an empty `0x13`, and a new `CD-ID` (98066) (FW-0090) | `evidence/checks/unit_disc.py IMG --pos 51.417,0.075 --expect accepted --expect-map yes` |
+| The disc is accepted and the map drawn, without a processor exception. So these are enough: the blocks of section 2, all of them plain, an empty `0x13`, and a new `CD-ID` (96534) (FW-0090) | `evidence/checks/unit_disc.py IMG --pos 51.417,0.075 --expect accepted --expect-map yes` |
 | With blanks in the volume set identifier the disc is refused after one read (FW-0089) | `evidence/checks/unit_disc.py IMG --pos 51.417,0.075 --patch-file @PVD:0xBE=2020202020 --expect refused` |
 | Plain `0x00` tiles are drawn at 100 m to 500 m, with street names at 100 m and 200 m; the two `0x16` tiles at 1 km to 5 km (FW-0092) | `TOOLS/trace_disc.py IMG --pos 51.417,0.075 --step scale:-1 --step scale:-1 --step scale:-1 --step scale:4 --step scale:1` |
 | Up to these maps the database process asks for `0x12`, `0x07`, `0x08`, `0x09`, `0x00`, `0x0B`, `0x0A` and `0x16`, not for `0x13`. The drive delivers the whole database in 4 reads, before the menu is there (FW-0091) | the same; `demand.csv` and `reads.csv` |
 | Destination entry and a route to six streets, 1 to 3.1 km. WARATAH DRIVE and BETTENSON CLOSE cannot be entered on CD 21462; WALDEN ROAD can, and the route is 2.4 km long on both discs. `result=route` says only that a route was calculated, not that it reaches the street: ACACIA WAY, which no road of this map joins to the rest, gives a route of 5.4 km too (FW-0093, FW-0095) | `TOOLS/drive_route.py IMG --pos 51.4115,0.0700 --country "UNITED KINGDOM" --town CHISLEHURST --street "WARATAH DRIVE" --expect result=route` |
 | Guidance to a street that CD 21462 lacks: at 2,529 m the car is on WALDEN RD., next WARATAH DR., 0 km left; at 2,540 m it is on WARATAH DR., and the picture shows the destination symbol. With the voice (`--speech`) 8 announcements of 50 words in all were given; what they say was not checked (FW-0094) | the same with `--streets --speech --track FILE --expect result=driven --expect traps=0`; the track is made from the OSM points of the way there. `result=driven` says only that the car came to the end of the track; the arrival is in the lines with the road and the distance |
 | Guidance over 2.1 km and across a tile edge to the near end of WALDEN ROAD (the track goes on for 0.45 km): the line with the road goes from CAMDEN CL. over SCHOOL RD., ROYAL PARADE, CENTRE COM. RD., HIGH ST. and WILLOW GROVE to WALDEN RD. This drive had no voice | the same with `--street "WALDEN ROAD" --streets --track FILE --expect result=driven --expect traps=0` |
+| Guidance to YORK AVENUE, the last street of its tile: no exception. An image of the same map without the closing record of section 2 gives a processor exception in the module `dbq` on that drive, and a broken road name | the same with `--street "YORK AVENUE" --streets --speed 40 --track FILE --expect result=driven --expect traps=0` |
 | With the car in central London, outside the map: accepted, an empty map, no exception | `evidence/checks/unit_disc.py IMG --pos 51.5074,-0.1278 --expect accepted` |
 
 The 100 m map was also compared with the extract by pixel (tolerance 2 pixels, that is 5 m, at 51.417,0.075): 99.7 % of the pixels of the OSM road lines have a road on

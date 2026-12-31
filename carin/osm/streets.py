@@ -266,6 +266,9 @@ def _names(t: Tile00, streets: Sequence[str], place: Place) -> Dict[str, int]:
                     [0, 0, record(0, 2), record(14, 2), record(14, end)]]
     t.passive[2] = [[0, 0, record(1, 0), 0, 0], [0, 0, record(1, 1), record(14, 2), 4]]
     t.passive[2] += [[text(name), 0, record(1, 1), record(14, 2 + i), 4] for i, name in enumerate(streets)]
+    # The software takes the names of a record from its own first name index up to that of the next record. Without this
+    # closing record the last street of the tile has no end, and guidance onto it runs into a processor exception.
+    t.passive[2].append([0, 0, record(1, 0), record(14, end), 4])
     t.passive[14] = [[text(country), 2, 0], [text(town), 2, 0]] + [[text(name), 2, 8] for name in streets]
     return {name: 2 + i for i, name in enumerate(streets)}
 
