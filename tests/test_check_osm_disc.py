@@ -12,15 +12,18 @@ from carin.osm import disc as osm_disc
 from carin.osm.disc import build_database, build_image, build_map
 from carin.osm.extract import read_extract
 from carin.osm.graph import RoadGraph, build_graph
+from carin.osm.pois import PoisFound
 from carin.osm.rules import Ban
 from carin.parser.cf1.tile00 import Tile00
 from carin.parser.iso import IsoImage, to_carin
 from carin.serializer.database import AREA_LAYERS, FRONT_IDS, NO_LEVEL, SECTOR, CountryRecord, DonorConstants
 from carin.serializer.scale_layer import BUILT_UP, GREEN, MAIN_ROAD, RAILWAY, SHIFTS, Area, Line, build_scale_layer
 from tests.osm_fixture import GRID, NODES, PLACE, TABLE, WAYS, elements, lonlat
+from tests.poi_fixture import poi_on, with_poi_blocks
 from tools.verify import check_osm_disc as checker
-from tools.verify.check_osm_disc import (barrier_of, check_image, house_numbers, main, metres, range_of, read_graph, read_osm, read_roads,
-                                         road_numbers, spelling, who_may_pass)
+from tools.verify.check_osm_disc import (barrier_of, check_image, house_numbers, main, metres, point_categories, point_letters, range_of, read_graph,
+                                         read_osm, read_roads,
+                                         road_numbers, slow_street, spelling, who_may_pass)
 
 TABLE_AT, MAP_AT = 0xA6, 0x21C
 MAP_TYPES = (0x00, 0x16, 0x06, 0x07, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x12, 0x13, 0x04, 0x14, 0x15, 0x1C, 0x1D, 0x1E, 0x03)
@@ -302,7 +305,7 @@ def test_search_chain(tmp_path, good):
 # ------------------------------------------------------------------ a map with every feature
 MORE_NODES = {
     **NODES, 21: (1950, 780), 22: (2000, 900), 23: (700, 700), 24: (1000, 60), 25: (100, 350), 27: (2060, 90), 28: (2150, 400),
-    29: (1500, 1200), 30: (1000, 1300), 31: (500, 800), 50: (1000, 610), 51: (1950, 400), 52: (2300, 500)}
+    29: (1500, 1200), 30: (1000, 1300), 31: (500, 800), 32: (700, 1300), 50: (1000, 610), 51: (1950, 400), 52: (2300, 500)}
 FULL_WAYS = [
     (10, [1, 2, 3], {"highway": "residential", "name": "Zebra Road"}),
     (11, [3, 4], {"highway": "residential", "name": "Zebra Road", "oneway": "yes"}),
@@ -322,6 +325,7 @@ FULL_WAYS = [
     (36, [10, 29], {"highway": "trunk", "name": "Fast Way", "ref": "A2", "maxspeed": "60 mph"}),
     (37, [23, 31], {"highway": "residential", "name": "Back Row"}),                          # behind a private street
     (38, [29, 30], {"highway": "tertiary", "name": "Apple Lane"}),
+    (39, [30, 32], {"highway": "residential", "name": "Slow Row", "maxspeed": "20 mph"}),
 ]
 BARRIERS = {21: {"barrier": "gate"}, 24: {"barrier": "gate"}, 25: {"barrier": "bollard"}, 9: {"barrier": "height_restrictor"}}
 TURNS = [                                                                                    # id, tags, (role, way or node)
@@ -387,7 +391,7 @@ def ground():
 
 def image_of(data, constants, box=None):
     built = build_database(data.graph, constants, PLACE, box=box, grid=GRID, centres=data.centres, rules=data.rules, closed=data.closed,
-                           addresses=data.addresses, area_layers=ground())
+                           addresses=data.addresses, area_layers=ground(), pois=data.pois.pois)
     return build_image(built.data, constants, "Testham", 54321)
 
 
@@ -672,6 +676,8 @@ INPUT_FAULTS = {
                             "private streets", "manor drive.* has class 4, but .* only a destination"),
     "street private": (lambda d: with_roads(d, 35, restricted=True),
                        "private streets", "far side.* has class 6, but .* open to through traffic"),
+    "slow street lost": (lambda d: with_roads(d, 39, maxspeed_mph=None), "slow streets", "slow row.* has class 4, .* the limit 20 mph"),
+    "slow street too many": (lambda d: with_roads(d, 35, maxspeed_mph=20), "slow streets", "far side.* has class 5, .* the limit not known"),
     "one-way lost": (lambda d: with_roads(d, 11, oneway=0), "one-way", "way 11 .* has the direction 0, the way is one-way"),
     "one-way turned": (lambda d: with_roads(d, 11, oneway=-1), "one-way", "way 11 .* the way is one-way"),
     "road number": (lambda d: with_roads(d, 12, ref="A7"), "road numbers", r"way 12 .*'a7'.*, the way \('a1',"),
@@ -767,6 +773,28 @@ def test_finds_numbers_that_run_the_wrong_way(tmp_path, full, full_osm):
     assert [f.kind for f in faults] == ["addresses"] and "run against those of the houses" in faults[0].text
 
 
+@pytest.mark.parametrize("name, speed", [("slow row", 0x8B), ("mill lane", 0x85)])
+def test_finds_a_speed_of_the_other_kind_of_street(tmp_path, full, full_osm, name, speed):
+    c = Copy(tmp_path, full)
+
+    def change(t):
+        for s in t.segs:
+            if t.passive[2][s.name][0] and t.text(t.passive[2][s.name][0][1]) == name:
+                s.raw[0x0A] = speed
+    for i in range(len(c.blocks[0x00])):
+        edited(i, change)(c)
+    faults = c.check(read_osm(full_osm)).faults
+    assert {f.kind for f in faults} == {"slow streets"} and f"has the speed value {speed & 31}, the limit is" in faults[0].text
+
+
+def test_a_slow_main_road_is_no_slow_street(tmp_path, full_data, full_osm, constants, monkeypatch):
+    path = tmp_path / "map.iso"
+    path.write_bytes(image_of(with_roads(full_data, 13, highway="residential", maxspeed_mph=20), constants))
+    slow = read_osm(full_osm)
+    next(r for r in slow.roads if r.id == 13).tags["maxspeed"] = "20 mph"            # Apple Lane, tertiary
+    assert any(f.kind == "slow streets" and "a tertiary with the limit 20 mph" in f.text for f in check_image(path, slow).faults)
+
+
 def test_finds_a_name_that_is_not_in_the_input(tmp_path, full, full_osm):
     c = Copy(tmp_path, full.replace(b"long meadow\0", b"wide meadow\0"))
     faults = c.check(read_osm(full_osm)).faults
@@ -845,7 +873,182 @@ def test_a_part_of_the_input(tmp_path, full_data, full_osm, constants):
     assert {"coverage"} <= {f.kind for f in check_image(path, read_osm(full_osm)).faults}
 
 
+# ------------------------------------------------------------------ points of interest
+SIGHTS = [                                                                                   # way, category, name, place in steps, tags, more
+    (12, 12, "bp", (1450, 603), {"amenity": "fuel", "brand": "BP"}, {"brand": "bp"}),
+    (12, 12, "shell", (2200, 836), {"amenity": "fuel", "name": "Shell"}, {"brand": "shell"}),            # in the next tile
+    (12, 12, "garage", (2200, 830), {"amenity": "fuel", "name": "Garage"}, {}),
+    (32, 14, "car park mill lane", (500, 84), {"amenity": "parking", "access": "yes"}, {}),
+    (13, 37, "ye olde fort", (1903, 400), {"historic": "fort", "name": "Ye Olde Fort"}, {"national": True}),
+    (12, 48, "testham", (1000, 500), None, {}),
+    (10, 57, "the bell, inn", (1000, 108), {"amenity": "pub", "name": "The Bell, Inn"}, {}),
+    (36, 57, "the bell, inn", (2000, 1140), {"amenity": "pub", "name": "The Bell, Inn", "brand": "Inns"}, {"brand": "inns"}),
+    (38, 57, "zum krug", (1300, 1243), {"amenity": "pub", "name": "Zum Krug", "brand": "Zack"}, {"brand": "zack"})]
+
+
+@pytest.fixture(scope="module")
+def sights_osm(tmp_path_factory):
+    path = tmp_path_factory.mktemp("osm") / "sights.json"
+    nodes = [{"type": "node", "id": 400 + i, "lon": lonlat(at)[0], "lat": lonlat(at)[1], "tags": tags}
+             for i, (_, _, _, at, tags, _) in enumerate(SIGHTS) if tags]
+    path.write_text(json.dumps({"elements": full_elements() + nodes}), encoding="utf-8")
+    return path
+
+
+def image_with(data, constants, sights=SIGHTS):
+    pois = tuple(poi_on(data, way, category, name, *at, **more) for way, category, name, at, _, more in sights)
+    return image_of(replace(data, pois=PoisFound(pois)), with_poi_blocks(constants))
+
+
+@pytest.fixture(scope="module")
+def with_sights(full_data, constants):
+    return image_with(full_data, constants)
+
+
+def test_passes_with_points_of_interest(tmp_path, with_sights, sights_osm, capsys):
+    path = tmp_path / "sights.iso"
+    path.write_bytes(with_sights)
+    code = main([str(path), "--osm", str(sights_osm)])
+    out = capsys.readouterr().out
+    print(out)
+    assert code == 0 and "points of interest: 9 in 5 categories" in out and "1 in the list of the country" in out and " 9 symbols" in out
+    assert "12: 3 of 3, 14: 1 of 1, 37: 1 of 1, 48: 1, 57: 3 of 3" in out
+
+
+def test_roads_far_away_may_be_missing_when_a_historic_route_brought_them(tmp_path, full, full_osm):
+    """The disc has none of them. Without that relation, or with one of another kind, their absence is a fault."""
+    path = tmp_path / "map.iso"
+    path.write_bytes(full)
+    far = [{"type": "node", "id": 500 + i, "lon": lonlat(xy)[0], "lat": lonlat(xy)[1]} for i, xy in enumerate(((90000, 90000), (95000, 90000)))]
+    far.append({"type": "way", "id": 600, "nodes": [500, 501], "tags": {"highway": "primary", "name": "Old Street"}})
+
+    def report(**tags):
+        relation = {"type": "relation", "id": 601, "members": [{"type": "way", "ref": 600, "role": ""}], "tags": tags}
+        more = tmp_path / "more.json"
+        more.write_text(json.dumps({"elements": json.loads(full_osm.read_text(encoding="utf-8"))["elements"] + far + [relation]}), encoding="utf-8")
+        return check_image(path, read_osm(more))
+
+    for tags in ({"type": "route", "historic": "roman_road"}, {"type": "multipolygon", "leisure": "park", "name": "Green"}):
+        found = report(**tags)
+        assert not found.faults and any("not on the disc: 1" in fact for fact in found.facts)
+    assert {f.kind for f in report(type="boundary", boundary="administrative").faults} == {"coverage"}
+
+
+def test_a_map_without_points_of_interest_says_so(tmp_path, full):
+    assert "points of interest: none" in Copy(tmp_path, full).check().facts
+
+
+def details(section, record=0, size=0, extra=0):
+    return lambda c: scale_part(c, 0x10, section, record, size) + extra
+
+
+def symbol(record, extra):
+    return lambda c: c.blocks[0x06][0] + 32 + 28 * record + extra
+
+
+def closing_lost(c):
+    block = c.blocks[0x0C][0]
+    at, n = struct.unpack_from(">HH", c.data, block + 20)
+    c.add16(block + at + 12 * n + 10, -12)
+
+
+def side_turned(c):
+    for i in range(struct.unpack_from(">H", c.data, c.blocks[0x10][0] + 26)[0]):
+        at = scale_part(c, 0x10, 4, i, 8) + 6
+        c.data[at + 1] ^= c.data[at + 1] < 2
+
+
+def same_in_all(field, form, change):
+    """Change a value of the first point in all of its records."""
+    def damage(c):
+        block, n = c.blocks[0x10][0], struct.unpack_from(">H", c.data, c.blocks[0x10][0] + 10)[0]
+        records = [scale_part(c, 0x10, 1, i, 40) for i in range(n)]
+        number = c.data[records[0] + 28:records[0] + 32]
+        for at in records:
+            if c.data[at + 28:at + 32] == number:
+                link = block + struct.unpack_from(">H", c.data, at + 8)[0]
+                where = link + 4 if field == "link" else at + field
+                struct.pack_into(form, c.data, where, change(struct.unpack_from(form, c.data, where)[0]))
+    return damage
+
+
+POINT_FAULTS = {
+    "categories offered": (lambda c: c.add16(c.blocks[0x07][0] + 10, -1), "0x07 offers the categories .12, 14, 37, 48., the lists of the towns"),
+    "category of a list": (lambda c: c.add16(scale_part(c, 0x0C, 3) + 8, 100), "the categories of .* are not in order"),
+    "closing record": (closing_lost, "section 3 of block .* has no closing record"),
+    "number of lists": (lambda c: c.add16(scale_part(c, 0x0C, 1) + 10, -1), "its towns or countries name"),
+    "number in one list": (lambda c: c.add16(details(1, 3, 40, 30)(c), 1), "its records differ|it is in the lists of"),
+    "town of a record": (lambda c: c.add16(details(1, 2, 40, 16)(c), 1), "is filed in"),
+    "side": (side_turned, "it says side ., but is on the"),
+    "segment": (same_in_all("link", ">H", lambda v: v + 32), "its street is|m from its segment"),
+    "no segment": (same_in_all("link", ">H", lambda v: v + 2), "is no segment"),
+    "place": (same_in_all(0, ">i", lambda v: v + 64 * 40), "m from its segment"),
+    "symbol moved": (lambda c: c.add16(symbol(0, 6)(c), 1), "its place or brand is not that of"),
+    "symbol without its brand": (put(">H", lambda c: next(symbol(i, 12)(c) for i in range(9) if c.data[symbol(i, 13)(c)]), 0), "its place or brand"),
+    "symbol of another record": (lambda c: c.add16(symbol(0, 4)(c), 8), "does not name the record of that point"),
+    "symbol of another category": (lambda c: c.add16(symbol(0, 10)(c), 1), "does not name the record of that point"),
+    "flag": (lambda c: c.data.__setitem__(symbol(0, 15)(c), c.data[symbol(0, 15)(c)] ^ 1), "its flag is "),
+    "symbol lost": (lambda c: c.add16(c.blocks[0x06][0] + 10, -1), "1 points of interest are not on the map just once"),
+    "chain": (put(">I", lambda c: c.blocks[0x10][0] + 0x28, 0x100), "wrong neighbours in its chain"),
+}
+
+
+@pytest.mark.parametrize("name", POINT_FAULTS)
+def test_finds_the_fault_in_the_points_of_interest(tmp_path, with_sights, name):
+    damage, message = POINT_FAULTS[name]
+    c = Copy(tmp_path, with_sights)
+    damage(c)
+    faults = c.check().faults
+    assert any(f.kind == "points" and re.search(message, f.text) for f in faults), faults
+
+
+def test_finds_a_brand_list_or_name_out_of_order(tmp_path, with_sights):
+    c = Copy(tmp_path, with_sights.replace(b"zum krug\0", b"aum krug\0"))
+    assert any("the names are not in order" in f.text or "leads to" in f.text for f in c.check().faults)
+    c = Copy(tmp_path, with_sights.replace(b"ye olde fort\0", b"ye.olde-fort\0"))
+    assert any("has letters that no name on the donor has" in f.text for f in c.check().faults)
+    c = Copy(tmp_path, with_sights)
+    brands = scale_part(c, 0x0C, 5)
+    a, b = bytes(c.data[brands:brands + 8]), bytes(c.data[brands + 12:brands + 20])
+    c.data[brands:brands + 8], c.data[brands + 12:brands + 20] = b, a                         # the lists of two brands change places
+    assert any("these are not the points of that brand" in f.text for f in c.check().faults)
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda s: [(*s[0][:2], "esso", *s[0][3:]), *s[1:]], "'esso' of category 12 at .* no such object"),
+    (lambda s: [(12, 48, "eastham", *s[5][3:]), *s[:5], *s[6:]], "'eastham' of category 48 .* no such object"),
+    (lambda s: [(13, 11, *s[4][2:]), *s[:4], *s[5:]], "'ye olde fort' of category 11"),
+])
+def test_finds_a_point_that_is_not_in_the_input(tmp_path, full_data, sights_osm, constants, monkeypatch, change, message):
+    path = tmp_path / "map.iso"
+    monkeypatch.setattr(checker.Extract, "RING_REACH", 700.0)
+    path.write_bytes(image_with(full_data, constants, change(SIGHTS)))
+    faults = check_image(path, read_osm(sights_osm)).faults
+    assert {f.kind for f in faults} == {"points of the input"} and re.search(message, faults[0].text), faults
+
+
+def test_finds_a_category_that_lost_its_points(tmp_path, full_data, sights_osm, constants, monkeypatch):
+    path = tmp_path / "map.iso"
+    path.write_bytes(image_with(full_data, constants, SIGHTS[:3] + SIGHTS[8:]))
+    report = check_image(path, read_osm(sights_osm))
+    assert not report.faults and any("does not have: 14: 1, 37: 1" in fact for fact in report.facts)     # may be the wish of the user
+    monkeypatch.setattr(checker.Extract, "FEW", 3)
+    assert [f.text for f in check_image(path, read_osm(sights_osm)).faults] == ["category 57 has 1 points, the input has 3"]
+
+
 # ------------------------------------------------------------------ the reading of the tags
+def test_reading_of_the_tags_of_points_of_interest():
+    kinds = lambda text, **more: sorted(point_categories({**dict(part.split("=") for part in text.split()), **more}))
+    assert kinds("amenity=fuel") == [12] and kinds("amenity=pub") == [] and kinds("amenity=pub name=Bell") == [57]
+    assert kinds("amenity=bank atm=yes name=B") == [23, 30] and kinds("amenity=pharmacy healthcare=pharmacy brand=B") == [46]
+    assert [kinds("amenity=parking " + t) for t in ("", "name=P", "name=P access=private", "fee=yes parking=lane", "park_ride=yes")] == [[], [14], [], [], [15]]
+    assert kinds("tourism=information information=board name=I") == [] and kinds("tourism=information information=office name=I") == [31]
+    assert kinds("historic=memorial name=M") == [] and kinds("historic=memorial name=M wikidata=Q1") == [37]
+    assert kinds("amenity=fuel disused=yes") == [] and kinds("shop=vacant amenity=fuel") == []
+    assert point_letters("Burger\u2122 Bar") == "burger bar" and point_letters("\u02bbOhana") == "ohana"
+    assert point_letters("Queen Mary\u2019s  Caf\u00e9-Bar") == point_letters("queen mary's caf\u00e9 bar") == "queen marys cafe bar"
+
+
 def test_reading_of_tags():
     assert [who_may_pass(t) for t in ({}, {"access": "private"}, {"access": "no", "motor_vehicle": "destination"},
                                       {"access": "agricultural;private"},
@@ -856,6 +1059,9 @@ def test_reading_of_tags():
         "barrier=bollard", "barrier=bollard maxwidth=2", "barrier=bollard bollard=rising", "barrier=gate", "barrier=gate motor_vehicle=no",
         "barrier=gate access=yes", "barrier=bollard locked=yes", "barrier=lift_gate access=private", "barrier=height_restrictor", "barrier=kerb")
             ] == ["closed", "open", "gate", "gate", "closed", "open", "gate", "gate", "open", "open"]
+    slow = lambda limit, highway="residential": slow_street({"highway": highway, "maxspeed": limit})
+    assert all(map(slow, ("20 mph", "20mph", "5 mph", "30", "32"))) and slow("20 mph", "service") and not slow("20 mph", "tertiary")
+    assert not any(map(slow, ("21 mph", "30 mph", "33", "signals", "20 mph;30 mph", ""))) and not slow_street({"highway": "residential"})
     assert road_numbers("A1(M);a20; B 2173 ;NCN 4") == ("a1 m", "a20") and road_numbers("E15") == ()
     assert [house_numbers(t) for t in ("12A", "12-16", "3;5", "Flat 2", "0")] == [{12}, {12, 16}, {3, 5}, set(), set()]
 
