@@ -2061,7 +2061,7 @@ timeout_s = 1200
 id = "FW-0089"
 statement = "Run in the emulator, the V32 software opens the database of a CD only when the volume set identifier in the primary volume descriptor (offset 190) begins with CARIN: with five blanks there it shows \"Incorrect CD/DVD\" after one READ and does not read the database (CDs 21462 and 21425), while CARINX gives the same reads and pictures as the original (21462); on the DVDs 21729 and 21730 the blanks change neither reads nor pictures."
 status = "verified"
-docs = ["docs/fw/06-rr-v32-disc-behaviour.md#2-what-the-software-requires-before-it-accepts-a-disc", "docs/carindb/14-osm-disc.md#3-what-the-software-does-with-it"]
+docs = ["docs/fw/06-rr-v32-disc-behaviour.md#2-what-the-software-requires-before-it-accepts-a-disc", "docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it"]
 source = "own"
 notes = "Run in the emulator tools/unit_emulator, not on a unit; position 51.3905,0.1050 unless --pos says otherwise. All 14 discs of the dataset have CARIN there. CARIX and carin are refused too on CD 21462 (carin: run once, not a check). The last check changes a disc made by evidence/checks/osm_disc.py. What decides seems to be the medium that the drive reports, not the disc: CD 21462 made longer with zeros to 1,176,000,000 bytes, above what a CD can hold, so that the emulated drive reports a DVD, was accepted and drawn with the blanks (once, not a check). DVD 21735 with the blanks: the same as the original (once). Where the software compares the field was not traced. Adds a second identifier to that of FW-0073. Not tried: other software versions, real hardware, the other CDs of the dataset."
 [claim.scope]
@@ -2114,9 +2114,9 @@ timeout_s = 600
 id = "FW-0090"
 statement = "Run in the emulator, the V32 software accepts, without a processor exception, a CD image whose database was written new from a road network and consists of plain (COMPRESSION_FLAG 0) blocks of the types 0x00, 0x07 to 0x0F, 0x12, 0x13 and 0x16 only, with nothing but zeros behind the header of 0x13, also when the car stands outside its map."
 status = "verified"
-docs = ["docs/carindb/14-osm-disc.md#3-what-the-software-does-with-it", "docs/carindb/14-osm-disc.md#2-what-is-written"]
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/carindb/14-osm-disc.md#2-what-is-written"]
 source = "own"
-notes = "Run in the emulator tools/unit_emulator, not on a unit; The disc is made for the check by evidence/checks/osm_disc.py: 13 made-up roads around 54.0,2.0 in the North Sea, where CD 21462 has no 0x00 tile, written by carin/osm and carin/serializer. CD 21462 is the donor of constants (docs/carindb/14-osm-disc.md section 1), so the statement is about a disc with its superblock, record sizes and layer parameters, not about one without a donor. scope.discs is empty because the disc under test is none of the known discs. Types 0x07 to 0x0F: 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F. The check reads the image back and ends with an error when it holds another type or a packed block. That all of these are needed is not claimed. The CD-ID is a new one (90000 to 99999, from the content), /CARINET is not on the disc (FW-0077). unit_disc.py says \"map drawn: no\" for this disc, because its few lines leave one colour on more than 85 % of the picture; that the map is drawn is FW-0092. Run once, not a check: a map of Chislehurst made from OpenStreetMap by tools/build_osm_disc.py (21 street tiles, 3,324 segments, 169 sectors) is accepted at 51.417,0.075 with a drawn map, and at 51.5074,-0.1278 with an empty one. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+notes = "Run in the emulator tools/unit_emulator, not on a unit; The disc is made for the check by evidence/checks/osm_disc.py: 13 made-up roads around 54.0,2.0 in the North Sea, where CD 21462 has no 0x00 tile, written by carin/osm and carin/serializer. CD 21462 is the donor of constants (docs/carindb/14-osm-disc.md section 1), so the statement is about a disc with its superblock, record sizes and layer parameters, not about one without a donor. scope.discs is empty because the disc under test is none of the known discs. The counterpart with more types is FW-0096. Types 0x07 to 0x0F: 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F. The check reads the image back and ends with an error when it holds another type or a packed block. That all of these are needed is not claimed. The CD-ID is a new one (90000 to 99999, from the content), /CARINET is not on the disc (FW-0077). unit_disc.py says \"map drawn: no\" for this disc, because its few lines leave one colour on more than 85 % of the picture; that the map is drawn is FW-0092. Run once, not a check: a map of Chislehurst made from OpenStreetMap by tools/build_osm_disc.py (21 street tiles, 3,324 segments, 169 sectors) is accepted at 51.417,0.075 with a drawn map, and at 51.5074,-0.1278 with an empty one. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
 [claim.scope]
 discs = []
 db_rel = [34]
@@ -2136,9 +2136,9 @@ timeout_s = 600
 id = "FW-0091"
 statement = "Run in the emulator, the V32 software asks a disc with a newly written plain database for whole blocks of the types 0x12, 0x07, 0x08, 0x09, 0x00, 0x0B, 0x0A, 0x08, 0x09, 0x16 in this order of the first request up to the map, not for 0x13, and at 2 km and 5 km for no further block when the disc has no area layer but 0x16."
 status = "verified"
-docs = ["docs/carindb/14-osm-disc.md#3-what-the-software-does-with-it", "docs/fw/06-rr-v32-disc-behaviour.md#3-what-the-software-reads"]
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/fw/06-rr-v32-disc-behaviour.md#3-what-the-software-reads"]
 source = "own"
-notes = "Run in the emulator tools/unit_emulator, not on a unit; The disc is made for the check by evidence/checks/osm_disc.py: 13 made-up roads around 54.0,2.0 in the North Sea, where CD 21462 has no 0x00 tile, written by carin/osm and carin/serializer. CD 21462 is the donor of constants (docs/carindb/14-osm-disc.md section 1), so the statement is about a disc with its superblock, record sizes and layer parameters, not about one without a donor. scope.discs is empty because the disc under test is none of the known discs. The counterpart of FW-0083: the same types as on CD 21462, with 0x0A before the second 0x08; whether that place is stable against small time shifts was not tried. How requests are counted is in the notes of FW-0083. The checked steps are 500 m (one more 0x00 tile), 200 m, 100 m, 2 km and 5 km (nothing); the original discs are asked for 0x15 at 5 km (FW-0084). The drive delivers the whole database in one READ. Run once, not a check: the disc of Chislehurst (FW-0090) was asked for the same types, 0x13 not among them, and delivered in 4 READs. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+notes = "Run in the emulator tools/unit_emulator, not on a unit; The disc is made for the check by evidence/checks/osm_disc.py: 13 made-up roads around 54.0,2.0 in the North Sea, where CD 21462 has no 0x00 tile, written by carin/osm and carin/serializer. CD 21462 is the donor of constants (docs/carindb/14-osm-disc.md section 1), so the statement is about a disc with its superblock, record sizes and layer parameters, not about one without a donor. scope.discs is empty because the disc under test is none of the known discs. The counterpart of FW-0083: the same types as on CD 21462, with 0x0A before the second 0x08; whether that place is stable against small time shifts was not tried. How requests are counted is in the notes of FW-0083. The checked steps are 500 m (one more 0x00 tile), 200 m, 100 m, 2 km and 5 km (nothing); the original discs are asked for 0x15 at 5 km (FW-0084), and so is a newly written disc with all six area layers (FW-0097). The drive delivers the whole database in one READ. Run once, not a check: the disc of Chislehurst (FW-0090) was asked for the same types, 0x13 not among them, and delivered in 4 READs. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
 [claim.scope]
 discs = []
 db_rel = [34]
@@ -2153,7 +2153,7 @@ timeout_s = 600
 id = "FW-0092"
 statement = "Run in the emulator, the V32 software draws the streets of newly written plain 0x00 tiles at 100 m, 200 m and 500 m, at 100 m and 200 m with their names, and the roads of newly written plain 0x16 tiles at 1 km, 2 km and 5 km: a street or road left out of the database, or a street with another name, changes the map at 100 m or 1 km where it lies and nowhere else."
 status = "verified"
-docs = ["docs/carindb/14-osm-disc.md#3-what-the-software-does-with-it", "docs/fw/06-rr-v32-disc-behaviour.md#4-what-the-software-draws-from-edited-blocks"]
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/fw/06-rr-v32-disc-behaviour.md#4-what-the-software-draws-from-edited-blocks"]
 source = "own"
 notes = "Run in the emulator tools/unit_emulator, not on a unit; The disc is made for the check by evidence/checks/osm_disc.py: 13 made-up roads around 54.0,2.0 in the North Sea, where CD 21462 has no 0x00 tile, written by carin/osm and carin/serializer. CD 21462 is the donor of constants (docs/carindb/14-osm-disc.md section 1), so the statement is about a disc with its superblock, record sizes and layer parameters, not about one without a donor. scope.discs is empty because the disc under test is none of the known discs. Three discs are compared: the network, one with Zebra Road called Lemur Road and without the tertiary Harbour Road, one without the residential Ferret Close. The places are checked at 100 m and 1 km, where the scale of the picture is known (2.5 m and 20 m per pixel); at 200 m, 500 m, 2 km and 5 km only that the picture changes. Ferret Close is not in a 0x16 tile, and at 1 km to 5 km the pictures with and without it are equal. The letters and the scale texts were read by eye once. Colours and line widths follow the road class and were not checked. Run once, not a check: on the disc of Chislehurst (FW-0090) at 100 m, 99.7 % of the pixels of the OpenStreetMap road lines have a road within 2 pixels. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
 [claim.scope]
@@ -2170,9 +2170,9 @@ timeout_s = 900
 id = "FW-0093"
 statement = "Run in the emulator, destination entry works with newly written plain search blocks (0x0A to 0x0F) of one country and one town: the country, the town and a street of a made-up network are found through the speller of the V32 software, which then shows a route with a distance."
 status = "verified"
-docs = ["docs/carindb/14-osm-disc.md#3-what-the-software-does-with-it", "docs/fw/06-rr-v32-disc-behaviour.md#5-destination-route-and-guidance"]
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/fw/06-rr-v32-disc-behaviour.md#5-destination-route-and-guidance"]
 source = "own"
-notes = "Run in the emulator tools/unit_emulator, not on a unit; The disc is made for the check by evidence/checks/osm_disc.py: 13 made-up roads around 54.0,2.0 in the North Sea, where CD 21462 has no 0x00 tile, written by carin/osm and carin/serializer. CD 21462 is the donor of constants (docs/carindb/14-osm-disc.md section 1), so the statement is about a disc with its superblock, record sizes and layer parameters, not about one without a donor. scope.discs is empty because the disc under test is none of the known discs. The street is WALRUS WAY in TESTHAM, the car stands at 54.0,2.0, and the distance shown was 0.9 km; it was not compared with another router and is not in the check. A route shown does not mean that the street can be reached (FW-0095). Not tried: a second town or country, house numbers, crossings, points of interest, a destination without a street in the check. Run once each, not a check: six streets of the disc of Chislehurst (FW-0090), 1 to 3.1 km, among them WARATAH DRIVE and BETTENSON CLOSE, which cannot be entered on CD 21462; the route to WALDEN ROAD is 2.4 km long on both discs. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+notes = "Run in the emulator tools/unit_emulator, not on a unit; The disc is made for the check by evidence/checks/osm_disc.py: 13 made-up roads around 54.0,2.0 in the North Sea, where CD 21462 has no 0x00 tile, written by carin/osm and carin/serializer. CD 21462 is the donor of constants (docs/carindb/14-osm-disc.md section 1), so the statement is about a disc with its superblock, record sizes and layer parameters, not about one without a donor. scope.discs is empty because the disc under test is none of the known discs. The street is WALRUS WAY in TESTHAM, the car stands at 54.0,2.0, and the distance shown was 0.9 km; it was not compared with another router and is not in the check. A route shown does not mean that the street can be reached (FW-0095). Two towns, a district and a town without a street are in FW-0104, house numbers in FW-0103. Not tried: a second country, crossings, points of interest. Run once each, not a check: six streets of the disc of Chislehurst (FW-0090), 1 to 3.1 km, among them WARATAH DRIVE and BETTENSON CLOSE, which cannot be entered on CD 21462; the route to WALDEN ROAD is 2.4 km long on both discs. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
 [claim.scope]
 discs = []
 db_rel = [34]
@@ -2187,7 +2187,7 @@ timeout_s = 600
 id = "FW-0094"
 statement = "Run in the emulator, the V32 software guides along the streets of a newly written plain database: while the car drives 1.7 km to a street entered as the destination, with two turns and over two tile edges, the guidance page names the three streets of the way in the order in which the car takes them."
 status = "verified"
-docs = ["docs/carindb/14-osm-disc.md#3-what-the-software-does-with-it", "docs/fw/06-rr-v32-disc-behaviour.md#5-destination-route-and-guidance"]
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/fw/06-rr-v32-disc-behaviour.md#5-destination-route-and-guidance"]
 source = "own"
 notes = "Run in the emulator tools/unit_emulator, not on a unit; The disc is made for the check by evidence/checks/osm_disc.py: 13 made-up roads around 54.0,2.0 in the North Sea, where CD 21462 has no 0x00 tile, written by carin/osm and carin/serializer. CD 21462 is the donor of constants (docs/carindb/14-osm-disc.md section 1), so the statement is about a disc with its superblock, record sizes and layer parameters, not about one without a donor. scope.discs is empty because the disc under test is none of the known discs. The way is Mill Street, Quarry Highway, Walrus Way. The car follows the points of the made-up roads, not the instructions, so the check shows that the software places the car on the streets of the disc and ends on the destination street, not that its instructions are right. Seen, not in the check: on Mill Street the next road shown is Quarry Highway, on that one Walrus Way, and the distance left falls to 0 km. No voice is installed. Run once, not a check: two drives on the disc of Chislehurst (FW-0090), to WALDEN ROAD (2.1 km over a tile edge) and, with 8 announcements, to WARATAH DRIVE (2.5 km). Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
 [claim.scope]
@@ -2204,7 +2204,7 @@ timeout_s = 900
 id = "FW-0095"
 statement = "Run in the emulator, a route with a distance on the page of the V32 software does not mean that the destination can be reached: it shows one to a street that no road of the database joins to the others."
 status = "verified"
-docs = ["docs/carindb/14-osm-disc.md#3-what-the-software-does-with-it"]
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it"]
 source = "own"
 notes = "Run in the emulator tools/unit_emulator, not on a unit; The disc is made for the check by evidence/checks/osm_disc.py: 13 made-up roads around 54.0,2.0 in the North Sea, where CD 21462 has no 0x00 tile, written by carin/osm and carin/serializer. CD 21462 is the donor of constants (docs/carindb/14-osm-disc.md section 1), so the statement is about a disc with its superblock, record sizes and layer parameters, not about one without a donor. scope.discs is empty because the disc under test is none of the known discs. The street is ISLAND CLOSE, whose two nodes belong to no other road; the distance shown from 54.0,2.0 was 1.8 km (not in the check). Presumably the route ends on a road near the street; where it ends was not looked at. So result=route of tools/unit_emulator/drive_route.py is no proof of a connection. Run once, not a check: the same on the disc of Chislehurst (FW-0090) with ACACIA WAY, 5.4 km. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
 [claim.scope]
@@ -2216,3 +2216,290 @@ kind = "check"
 cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'ISLAND CLOSE' --expect result=route --expect 'street=ISLAND CLOSE' --expect traps=0"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 timeout_s = 600
+
+[[claim]]
+id = "FW-0096"
+statement = "Run in the emulator, the V32 software accepts, without a processor exception, a CD image with a newly written database of plain (COMPRESSION_FLAG 0) blocks of the types 0x00, 0x03, 0x04, 0x07 to 0x0F, 0x12 to 0x16 and 0x1C to 0x1E only, with nothing but zeros behind the header of 0x13, also when the car stands outside its map."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/carindb/14-osm-disc.md#2-what-is-written"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map full: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with CD 21462 as the donor of constants (docs/carindb/14-osm-disc.md section 1). scope.discs is empty because the disc under test is none of the known discs. The counterpart of FW-0090 for a map with house numbers (0x04), the coarse road level 0x03 and all six scale layers. The check reads the image back and ends with an error when it holds another type or a packed block. That all of these are needed is not claimed. unit_disc.py says \"map drawn: no\" for this disc, because one colour covers more than 85 % of the picture; that it is drawn is FW-0098. Run once, not a check: the map of Chislehurst made by tools/build_osm_disc.py (54 street tiles, 12,431 segments, 782 sectors) is accepted at 51.417,0.075 with a drawn map, and at 51.5074,-0.1278. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full unit_disc.py --expect accepted"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full unit_disc.py --pos 51.5074,-0.1278 --expect accepted"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+
+[[claim]]
+id = "FW-0097"
+statement = "Run in the emulator, the V32 software takes every map scale of a disc with six newly written plain scale layers from one of them: 0x16 up to 1 km, 0x15 at 2 and 5 km, 0x1C at 10 km, 0x14 at 20 and 50 km, 0x1D at 100 and 200 km, 0x1E at 500 and 1000 km, each asked for after its 0x08 grid and its 0x09 cell."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/fw/06-rr-v32-disc-behaviour.md#3-what-the-software-reads"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map full: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with CD 21462 as the donor of constants (docs/carindb/14-osm-disc.md section 1). scope.discs is empty because the disc under test is none of the known discs. The scales are changed one after the other, down to 100 m and then up; a step at which no layer is asked for uses the one before it (at 500 m the software asks for more 0x00 tiles only). The map is asked for the types 12 07 08 09 00 0B 0A 08 09 16 first, as in FW-0091; 0x04 and 0x03 are not among them, since no destination is entered. Agrees with FW-0084 (original discs, one change from 1 km); there 0x1C is asked for at 20 km too. With 0x16 as the only layer the software asks for nothing at 2 and 5 km (FW-0091). Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full trace_disc.py --step scale:-1 --step scale:-1 --step scale:-1 --step scale:4 --step scale:1 --step scale:1 --step scale:1 --step scale:1 --step scale:1 --step scale:1 --step scale:1 --step scale:1 --expect 'map=12 07 08 09 00 0B 0A 08 09 16' --expect 1=00 --expect 2= --expect 3= --expect '4=08 09 15' --expect 5= --expect '6=08 09 1C' --expect '7=08 09 14' --expect 8= --expect '9=08 09 1D' --expect 10= --expect '11=08 09 1E' --expect 12="
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 900
+
+[[claim]]
+id = "FW-0098"
+statement = "Run in the emulator, the V32 software draws what newly written plain scale layers hold: a built-up area at every scale from 100 m to 100 km, a park at 100 m and 1 km, and a railway, a place name and road numbers at 1 km; without the park, the railway or the name the map changes where that thing lies and nowhere else."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/fw/06-rr-v32-disc-behaviour.md#4-what-the-software-draws-from-edited-blocks"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map full: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with CD 21462 as the donor of constants (docs/carindb/14-osm-disc.md section 1). scope.discs is empty because the disc under test is none of the known discs. Six discs are compared: the map, and the map without the built-up area (9 x 9 km), the park, the railway, the name FOXHOLE or all road numbers. Where the change lies is checked at 1 km for park, railway and name and at 100 m for the park; for the built-up area and the road numbers only that the picture changes. The place name is an area with one corner. Colours, the dashes of the railway, the shields of the road numbers and the words were read by eye once. In the comparison without the railway the label of a street came and went at 200 m, with nothing changed there; 200 m and 500 m are therefore not in the check for the small things. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full ground"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 1200
+
+[[claim]]
+id = "FW-0099"
+statement = "Run in the emulator, the V32 software plans around turns that are banned in section 10 of newly written 0x00 tiles (flags 0 and 1), also around one whose target segment lies in another tile than the owner and is reached over a road in between: to a street behind the banned turn it shows 3.6 instead of 0.8 km, and 4.8 instead of 1.9 km."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/carindb/03-road-network.md#67-types-0x000x03--road-graph-routing-2026-09-28"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map full: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with CD 21462 as the donor of constants (docs/carindb/14-osm-disc.md section 1). scope.discs is empty because the disc under test is none of the known discs. FERRET CLOSE lies behind a turn banned at a node, NEWT CLOSE behind one banned over a road in between (Magpie Street, 128 m, cut by a tile edge); each turn is banned from both directions of the main road. The comparison is the same map without the turn restrictions. The two lengths are 0.1 to 0.2 km more than those measured on the made-up roads. The distance on the page is all that is checked, not the line of the route, and no car was driven. ROAD-0024 says that the entry has the BLOCK_ID of its own tile and that the target meets the owner; here the software obeys an entry of which neither is true, so that statement is too narrow. The road in between has junction type 9 (+0x11 = 0x29), as on CD 21462; what happens with another value was not tried here. Not tried in a check: turning back into the same road. Run once each, not a check: on the map of Chislehurst 4.8 instead of 2.9 km to FARRINGTON PLACE and 2.2 instead of 1.3 km to BARHAM ROAD; two bans of turning back into the same road changed neither route nor arrow. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'FERRET CLOSE' --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=FERRET CLOSE' --expect route_km=3.6 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full --without restrictions drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'FERRET CLOSE' --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=FERRET CLOSE' --expect route_km=0.8 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'NEWT CLOSE' --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=NEWT CLOSE' --expect route_km=4.8 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full --without restrictions drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'NEWT CLOSE' --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=NEWT CLOSE' --expect route_km=1.9 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+
+[[claim]]
+id = "FW-0100"
+statement = "Run in the emulator, a pair of entries with flags 2 and 3 in section 10 of a newly written 0x00 tile, one for each of the two segments that meet at a node, closes the passage between them for the route planning of the V32 software: to a street behind it it shows 4 instead of 1.2 km."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/carindb/03-road-network.md#67-types-0x000x03--road-graph-routing-2026-09-28"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map full: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with CD 21462 as the donor of constants (docs/carindb/14-osm-disc.md section 1). scope.discs is empty because the disc under test is none of the known discs. The passage is a bollard in Zebra Road, 100 m from the main road, and the destination is BADGER ROW behind it. The comparison is the same map with the bollard open; Walrus Way, private in the one map, is an ordinary street in the other, but no way to BADGER ROW gets shorter by that. The two lengths are 0.1 to 0.2 km more than those measured on the made-up roads. The distance on the page is all that is checked, not the line of the route, and no car was driven. ROAD-0025 calls the meaning of flags 2 and 3 unknown; this shows what the software does with them on a disc of ours, not why the entries are on the original discs. Both directions are closed; one alone was not tried. Run once each, not a check: on the map of Chislehurst 0.6 instead of 0.3 km to HAINAULT STREET and 0.7 instead of 0.4 km to IVOR GROVE, behind closed gates. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'BADGER ROW' --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=BADGER ROW' --expect route_km=4 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full --without barriers drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'BADGER ROW' --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=BADGER ROW' --expect route_km=1.2 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+
+[[claim]]
+id = "FW-0101"
+statement = "Run in the emulator, a segment of road class 6 is a destination for the V32 software but no way through: with a street of class 6 on the short way it shows 5.2 instead of 2.4 km to the street behind it, and 2.1 km to the street itself."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/carindb/03-road-network.md#67-types-0x000x03--road-graph-routing-2026-09-28"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map full: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with CD 21462 as the donor of constants (docs/carindb/14-osm-disc.md section 1). scope.discs is empty because the disc under test is none of the known discs. The street of class 6 is WALRUS WAY (S4 +0x10 = 0x36, class 6 and subtype 3, as private streets have it on CD 21462), the street behind it CACTUS CLOSE, which can be reached the other way round too. The comparison is the same map with Walrus Way as an ordinary residential street and an open bollard elsewhere. The two lengths are 0.1 to 0.2 km more than those measured on the made-up roads. The distance on the page is all that is checked, not the line of the route, and no car was driven. Whether the class or the subtype decides was not tried. The 2.1 km are the length of the way over the nearest entrance, but a route on the page is no proof that the software would lead the car in (FW-0095). For the road class see ROAD-0014. Run once each, not a check: on the map of Chislehurst 2.4 instead of 1.5 km to ALBYFIELD, and a drive that ended in the private QUEENBOROUGH GARDENS. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'CACTUS CLOSE' --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=CACTUS CLOSE' --expect route_km=5.2 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full --without barriers drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'CACTUS CLOSE' --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=CACTUS CLOSE' --expect route_km=2.4 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'WALRUS WAY' --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=WALRUS WAY' --expect route_km=2.1 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+
+[[claim]]
+id = "FW-0102"
+statement = "Run in the emulator, the V32 software plans around the forbidden direction of a one-way street of a newly written 0x00 tile: to a street behind it it shows 4.4 instead of 1.6 km."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/carindb/03-road-network.md#67-types-0x000x03--road-graph-routing-2026-09-28"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map full: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with CD 21462 as the donor of constants (docs/carindb/14-osm-disc.md section 1). scope.discs is empty because the disc under test is none of the known discs. The one-way street is Lemur Lane, the destination PIGEON ROW; the comparison is the same map without the tag oneway. The two lengths are 0.1 to 0.2 km more than those measured on the made-up roads. The distance on the page is all that is checked, not the line of the route, and no car was driven. The direction bits are those of ROAD-0011. Run once each, not a check: on the map of Chislehurst 0.5 instead of 0.1 km to HADLOW ROAD and to ALBANY ROAD. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'PIGEON ROW' --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=PIGEON ROW' --expect route_km=4.4 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full --without oneway drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'PIGEON ROW' --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=PIGEON ROW' --expect route_km=1.6 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+
+[[claim]]
+id = "FW-0103"
+statement = "Run in the emulator, house numbers from newly written plain 0x04 blocks, with their ranges in 0x0E, can be entered in the V32 software and lead to different ends of a street (number 2: 1.2 km, 75: 1.9 km, 150: 2.6 km); a number above the highest one is not refused but becomes the highest of the same (odd or even) side: 151 becomes 149, and 700 becomes 150."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/carindb/14-osm-disc.md#2-what-is-written"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map full: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with CD 21462 as the donor of constants (docs/carindb/14-osm-disc.md section 1). scope.discs is empty because the disc under test is none of the known discs. The street is PLOVER ROAD, 1.6 km long, with the odd numbers 1 to 149 on one side and the even numbers 2 to 150 on the other. Without its house numbers the software offers junctions only (last check). A number that is missing inside a range was not tried here. The destination is the end of a segment, not a point in it (seen on the map of Chislehurst, not checked). Run once each, not a check: there OLD FARM AVENUE 222 is taken as typed, 999 becomes 385 and 700 becomes 354, although 385 is nearer. For the blocks see ROAD-0039 and ROAD-0049. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'PLOVER ROAD' --number 2 --speech --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=PLOVER ROAD' --expect 'number=HOUSE NUMBER 2' --expect route_km=1.2 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'PLOVER ROAD' --number 75 --speech --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=PLOVER ROAD' --expect 'number=HOUSE NUMBER 75' --expect route_km=1.9 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'PLOVER ROAD' --number 150 --speech --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=PLOVER ROAD' --expect 'number=HOUSE NUMBER 150' --expect route_km=2.6 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'PLOVER ROAD' --number 151 --speech --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=PLOVER ROAD' --expect 'number=HOUSE NUMBER 149' --expect route_km=2.6 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'PLOVER ROAD' --number 700 --speech --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=PLOVER ROAD' --expect 'number=HOUSE NUMBER 150' --expect route_km=2.6 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full --without numbers drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'PLOVER ROAD' --number 2 --speech --expect result=name-not-found --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+
+[[claim]]
+id = "FW-0104"
+statement = "Run in the emulator, destination entry of the V32 software works with newly written search blocks of two towns and a district: the same street name leads to a different place in each town, a street of the district is found under the district and, with the district behind its name, under the town, and a town without a street gives a route to its centre."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/fw/06-rr-v32-disc-behaviour.md#5-destination-route-and-guidance"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map full: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with CD 21462 as the donor of constants (docs/carindb/14-osm-disc.md section 1). scope.discs is empty because the disc under test is none of the known discs. HIGH STREET is 0.4 km away in TESTHAM and 2.7 km in WALRUSBY; GULL LANE is in GULLWICK, a district of TESTHAM. The route to a town without a street is 0.1 km long for TESTHAM and 2.7 km for WALRUSBY; the segment named as the centre of WALRUSBY is part of the main road, 2.3 to 2.6 km from the car, near the start of its HIGH STREET. A distance alone does not show at which segment the route ends. Extends FW-0093 (one town). With more than one town in the list the page adds the region or, for the district, the town: TESTHAM, NOWHERE; GULLWICK, TESTHAM. Run once, not a check: all 56 towns and districts of the map of Chislehurst are offered, and HIGH STREET leads to four places. Not tried: two countries, two towns of one name. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'HIGH STREET' --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=HIGH STREET' --expect route_km=0.4 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full drive_route.py --country 'UNITED KINGDOM' --town WALRUSBY --street 'HIGH STREET' --expect result=route --expect 'town=WALRUSBY, NOWHERE' --expect 'street=HIGH STREET' --expect route_km=2.7 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full drive_route.py --country 'UNITED KINGDOM' --town GULLWICK --street 'GULL LANE' --expect result=route --expect 'town=GULLWICK, TESTHAM' --expect 'street=GULL LANE' --expect route_km=2.6 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'GULL LANE' --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=GULL LANE, GULLWICK' --expect route_km=2.6 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect route_km=0.1 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full drive_route.py --country 'UNITED KINGDOM' --town WALRUSBY --expect result=route --expect 'town=WALRUSBY, NOWHERE' --expect route_km=2.7 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+
+[[claim]]
+id = "FW-0105"
+statement = "Run in the emulator, on a disc that has street tiles only, the header words +0x60, +0x64 and +0x68 of the 0x00 tiles decide whether the V32 software plans a route of 10 km: with 0x0020C49B in all three it shows one, with 1000 in all three it does not."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/carindb/14-osm-disc.md#2-what-is-written"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map line: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with CD 21462 as the donor of constants (docs/carindb/14-osm-disc.md section 1). scope.discs is empty because the disc under test is none of the known discs. The words are the metres to the road levels 0x01, 0x02 and 0x03 (docs/carindb/14-osm-disc.md section 2). The map is one road of 36 km with a short street every kilometre and has no coarse level. The page without a route says \"Route planning not possible. Please change destination.\" (seen once, with other false distances, not in the check). With the false distances a trip of 0.2 km on this map, and trips of 3.8 and 5.1 km on the map of FW-0106, still got a route (once each). Which of the three words decides was not found; 0x0020C49B in the first two and 939 in the third is refused as well (once). 0x0020C49B is what the coarse tiles of CD 21462 have for a level that is not there; none of its street tiles has it. Run once, not a check: on the map of Chislehurst most trips of more than 6 km were refused with the words of a street tile of CD 21462, and planned with 0x0020C49B. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map line --without coarse drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'BADGER ROW' --expect result=route --expect 'town=TESTHAM' --expect 'street=BADGER ROW' --expect route_km=10 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map line --without coarse --without level-marks drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'BADGER ROW' --expect result=no-route --expect 'town=TESTHAM' --expect 'street=BADGER ROW' --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+
+[[claim]]
+id = "FW-0106"
+statement = "Run in the emulator, the V32 software uses a newly written plain 0x03 level for long routes: for a trip of 20 km over a dense grid of streets the guidance page shows a distance and a manoeuvre when the disc has the level, and without it the same distance but no manoeuvre within 60 s."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/carindb/14-osm-disc.md#2-what-is-written"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map dense: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with CD 21462 as the donor of constants (docs/carindb/14-osm-disc.md section 1). scope.discs is empty because the disc under test is none of the known discs. The map is a main road of 36 km in a grid of streets, one every 100 m; the 0x03 tiles hold the main road only. Without the level the page is no refusal: the line of the route and the distance are there, the arrow is not, and it was still missing after 15 minutes with the car at rest (once). Presumably the software goes on calculating; what it does when the car drives on was not tried. In a grid with a street every 200 m a trip of 36 km has a manoeuvre with and without the level, but is 38 km long with it and 45 km without (once), and on the road of FW-0105 the level changes nothing: it depends on the number of streets, not only on the distance. 0x03 is the only coarse level written. Run once each, not a check: on four copies of the map of Chislehurst side by side trips of 22 to 39 km have a manoeuvre with the level only. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map dense drive_route.py --pos 54.0,1.7260 --country 'UNITED KINGDOM' --town TESTHAM --street 'BADGER ROW' --expect result=route --expect 'town=TESTHAM' --expect 'street=BADGER ROW' --expect route_km=20 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 900
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map dense --without coarse drive_route.py --pos 54.0,1.7260 --country 'UNITED KINGDOM' --town TESTHAM --street 'BADGER ROW' --expect result=no-route --expect 'town=TESTHAM' --expect 'street=BADGER ROW' --expect route_km=20 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 900

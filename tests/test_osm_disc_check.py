@@ -3,6 +3,8 @@
 No disc and no firmware: the donor's constants are made up, and the emulator is replaced where a run is needed. That the
 script ends with 77 without the package mk4emu is tested in test_mk4emu_dep.py.
 """
+import heapq
+import math
 import sys
 from pathlib import Path
 
@@ -13,6 +15,7 @@ pytest.importorskip("mk4emu", reason="needs the package mk4emu: pip install -r t
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO / "tools" / "unit_emulator"), str(REPO / "evidence" / "checks")]
 
+import invented_map  # noqa: E402
 import osm_disc  # noqa: E402
 import unit_disc  # noqa: E402
 from mk4emu.unit import Frame  # noqa: E402
@@ -33,7 +36,10 @@ def machine(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("argv", [[], ["donor.img"], ["donor.img", "unit_disc.py"], ["donor.img", "drawn", "--expect"],
-                                  ["donor.img", "drive_route.py", "--town", "TESTHAM"], ["donor.img", "edit_roundtrip.py", "--expect", "x"]])
+                                  ["donor.img", "drive_route.py", "--town", "TESTHAM"], ["donor.img", "edit_roundtrip.py", "--expect", "x"],
+                                  ["donor.img", "ground"], ["donor.img", "--map", "full", "drawn"], ["donor.img", "--map", "full", "--without", "park", "ground"],
+                                  ["donor.img", "--map", "full"], ["donor.img", "--map", "other", *ACCEPT], ["donor.img", "--without", "park", *ACCEPT],
+                                  ["donor.img", "--map", "full", "--without", "roads", *ACCEPT]])
 def test_usage(argv, capsys):
     """A tool without --expect proves nothing."""
     assert osm_disc.main(argv) == 2
@@ -96,6 +102,94 @@ def test_another_kind_of_disc_is_no_proof(tmp_path, constants, block_type, at, v
 def test_a_network_that_cannot_be_built(tmp_path, constants):
     with pytest.raises(osm_disc.NotBuilt, match="cannot be built"):
         osm_disc.build(constants, tmp_path / "a.iso", without=[tags["name"] for _, _, tags in osm_disc.WAYS])
+
+
+# ---------------------------------------------------------------- the maps of invented_map.py
+def map_without(*things):
+    """The full map without these things, and the names of the roads (source, target) of its banned turns."""
+    data = osm_disc.leave_out(osm_disc.read_extract(invented_map.elements(invented_map.FULL, [t for t in things if t in invented_map.LEAVE])), things)
+    return data, {(data.graph.roads[b.source].name, data.graph.roads[b.target].name) for b in data.rules}
+
+
+def test_the_full_map():
+    data, bans = map_without()
+    assert bans == {("Quarry Highway", "Otter Lane"), ("Quarry Highway", "Raven Street")} and not data.rules_left_out
+    assert len(data.closed) == 1 and {r.name for r in data.graph.roads if r.restricted} == {"Walrus Way"}
+    assert {r.name for r in data.graph.roads if r.oneway} == {"Lemur Lane"}
+    assert {(r.filed.town, r.filed.district) for r in data.graph.roads} == {("Testham", ""), ("Testham", "Gullwick"), ("Walrusby", "")}
+    assert {r.filed.town for r in data.graph.roads if r.name == "High Street"} == {"Testham", "Walrusby"}
+    assert sorted(a.number for a in data.addresses) == list(range(1, 151))
+    assert not map_without("restrictions")[1] and not map_without("barriers")[0].closed
+    assert not any(r.oneway for r in map_without("oneway")[0].graph.roads)
+
+
+def way(data, name):
+    """Metres from the car to the middle of the short street `name`, by a search of our own that knows the rules of the map."""
+    roads, car = data.graph.roads, invented_map.lonlat((0, 0))
+    long = [sum(math.dist((a[0] * 65433, a[1] * 111200), (b[0] * 65433, b[1] * 111200)) for a, b in zip(r.points, r.points[1:])) for r in roads]
+    banned = {(b.source, b.via, b.target) for b in data.rules}
+    wanted = [i for i, r in enumerate(roads) if r.name == name]
+    middle, = [i for i, r in enumerate(roads) if car in r.points]
+    west = (car[0] - roads[middle].points[0][0]) * 65433
+    queue = [(west if back else long[middle] - west, (middle,), roads[middle].start if back else roads[middle].end) for back in (0, 1)]
+    done = set()
+    while queue:
+        metres, last, node = heapq.heappop(queue)
+        if last[-1] in wanted:
+            return metres
+        if (last, node) in done or node in data.closed:
+            continue
+        done.add((last, node))
+        for i, r in enumerate(roads):
+            if node in (r.start, r.end) and i != last[-1] and r.leaves(node) and (last[-1], (), i) not in banned and (last[0], last[1:], i) not in banned:
+                if r.restricted and i not in wanted:
+                    continue
+                heapq.heappush(queue, (metres + long[i], (*last[-1:], i), r.end if r.start == node else r.start))
+    return None
+
+
+@pytest.mark.parametrize("street, thing, shown, without", [
+    ("Ferret Close", "restrictions", 3.6, 0.8), ("Newt Close", "restrictions", 4.8, 1.9), ("Badger Row", "barriers", 4, 1.2),
+    ("Cactus Close", "barriers", 5.2, 2.4), ("Pigeon Row", "oneway", 4.4, 1.6)])
+def test_the_lengths_in_the_claims(street, thing, shown, without):
+    """What the software showed is the length of the way that keeps, or need not keep, the rule; it measures a little more."""
+    for data, km in ((map_without()[0], shown), (map_without(thing)[0], without)):
+        assert 0 <= km - way(data, street) / 1000 < 0.3
+
+
+@pytest.mark.parametrize("name, without, has, has_not", [
+    ("full", (), {0x03, 0x04, 0x14, 0x15, 0x16, 0x1C, 0x1D, 0x1E}, set()), ("full", ("numbers", "coarse"), {0x15}, {0x03, 0x04}),
+    ("full", ("ground",), {0x03, 0x04, 0x16}, {0x15}), ("full", ("park", "railway"), {0x15}, set()),
+    ("line", ("coarse",), {0x16}, {0x03, 0x04}), ("line", (), {0x03}, {0x04})])
+def test_an_invented_map_is_built(tmp_path, constants, name, without, has, has_not):
+    if name == "full" and "ground" not in without:
+        pytest.importorskip("shapely")
+    text = osm_disc.build_invented(constants, tmp_path / "a.iso", name, without)
+    types = {int(part.split(" x ")[0], 16) for part in text.split(", ")}
+    assert types == set(osm_disc.expected_types(name, without)) and has <= types and not has_not & types
+
+
+def test_a_ban_over_a_tile_edge(constants):
+    built = osm_disc.build_map(map_without("ground")[0], constants, osm_disc.PLACE)
+    turns = [(built.block_ids[key], turn) for key, street in built.tiles.items() for s in street.tile.segs for turn in s.turns]
+    assert sorted(turn[2] for _, turn in turns) == [0, 0, 1, 1, 2, 3]
+    assert sorted(turn[2] for own, turn in turns if turn[0] != own) == [0, 1]
+
+
+def test_level_marks(tmp_path, constants):
+    """The words +0x60 to +0x68 of every street tile."""
+    for without, value in ((("coarse",), 0x0020C49B), (("coarse", "level-marks"), osm_disc.FALSE_LEVEL)):
+        osm_disc.build_invented(constants, tmp_path / "a.iso", "line", without)
+        image = osm_disc.IsoImage(str(tmp_path / "a.iso"))
+        volume = osm_disc.CarinVolume(image)
+        words = {osm_disc.struct.unpack_from(">3I", volume.read_sectors(b.sector, 1), 0x60) for b in volume.walk() if b.type == 0}
+        image.close()
+        assert words == {(value,) * 3}
+
+
+def test_the_dense_map():
+    ways = {w["tags"].get("name") for w in invented_map.elements(invented_map.DENSE) if w["type"] == "way"}
+    assert ways == {None, "Quarry Highway", "Badger Row", "Walrus Way"}
 
 
 # ---------------------------------------------------------------- the tools
@@ -172,6 +266,43 @@ def test_drawn(machine, monkeypatch, constants, capsys):
         monkeypatch.setattr(osm_disc, "maps", lambda fw, flash, image, log: (pictures[image.stem], traps))
         assert osm_disc.main(["dataset/donor.img", "drawn"]) == code
         assert ("SUMMARY PASS" if code == 0 else "SUMMARY FAIL 1") in capsys.readouterr().out
+
+
+def ground_views(**less):
+    """Pictures of the full map; what is missing in them is False."""
+    def box(view, points):
+        return [osm_disc.pixel(osm_disc.PIXEL_VIEW[view], osm_disc.CENTRE, *invented_map.lonlat(p)) for p in points]
+
+    out = {}
+    for name, _ in osm_disc.ALL_VIEWS:
+        lines = [((100, 105), (110, 105))] if less.get("town", True) else []
+        if name in osm_disc.PIXEL_VIEW and less.get("park", True):
+            (x0, y0), _, (x1, y1), *_ = box(name, invented_map.PARK)
+            lines += [((x0, y), (x1 - 3, y)) for y in range(y1, y0)]
+        if name == "1 km" and less.get("railway", True):
+            points = [(0, box(name, invented_map.RAILWAY)[1][1]), (219, box(name, invented_map.RAILWAY)[1][1])]
+            lines += [tuple(points)]
+        if name == "1 km" and less.get("name", True):
+            (x, y), = box(name, [invented_map.FOXHOLE])
+            lines += [((x - 25, y + k), (x + 25, y + k)) for k in (-2, 0, 2, 4)]
+        if name == "1 km" and less.get("numbers", True):
+            lines += [((20, 60), (40, 60))]
+        lines += [((10, 20), (20, 20))] if less.get("stray") else []
+        out[name] = picture(*lines)
+    return out
+
+
+def test_judge_ground():
+    less = {"town-area": ground_views(town=False), "park": ground_views(park=False), "railway": ground_views(railway=False),
+            "map-name": ground_views(name=False), "road-numbers": ground_views(numbers=False)}
+    assert tuple(less) == osm_disc.GROUND
+    checks = osm_disc.judge_ground(ground_views(), less)
+    assert all(holds for holds, _ in checks), checks
+    for thing in osm_disc.GROUND:
+        assert not all(holds for holds, _ in osm_disc.judge_ground(ground_views(), {**less, thing: ground_views()}))
+    for thing in ("park", "railway", "name"):
+        key = "map-name" if thing == "name" else thing
+        assert not all(holds for holds, _ in osm_disc.judge_ground(ground_views(), {**less, key: ground_views(stray=True, **{thing: False})}))
 
 
 def test_the_names_are_of_one_length():

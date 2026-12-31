@@ -6,12 +6,21 @@
     python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img drive_route.py --country "UNITED KINGDOM" --town TESTHAM \\
         --street "WALRUS WAY" --track TRACK --streets --expect result=driven
     python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img drawn
+    python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full ground
+    python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full --without barriers drive_route.py --country "UNITED KINGDOM" \\
+        --town TESTHAM --street "BADGER ROW" --expect route_km=1.2
 
 The first argument is the donor: a 2013/14 BMW CD (DB-REL 34), read for constants only, as tools/build_osm_disc.py does. The
-image is made in the work directory by the code of that tool (carin/osm, carin/serializer) and removed afterwards. Its roads
-are NODES and WAYS below: 13 made-up roads around CENTRE, a place in the North Sea, so no road, name or position on
+image is made in the work directory by the code of that tool (carin/osm, carin/serializer) and removed afterwards. Without
+--map its roads are NODES and WAYS below: 13 made-up roads around CENTRE, a place in the North Sea, so no road, name or position on
 the map can come from the donor or from OpenStreetMap. Before anything runs, the image is read back: it must hold blocks of the
 types in TYPES and no other, all plain (COMPRESSION_FLAG 0), and a 0x13 block of zeros behind its header.
+
+--map takes another made-up map, out of invented_map.py, built as tools/build_osm_disc.py builds the map of an extract: "full" has ground,
+two towns, house numbers and a street for every rule about driving; "line" is a road of 36 km, "dense" the same in a grid of streets.
+--without THING, repeatable, leaves something out of it: a FEATURE of the build tool, one of invented_map.LEAVE, or "level-marks":
+then the street tiles name a distance of FALSE_LEVEL metres to the three coarse road levels instead of "no such level". The image must have the
+types that belong to such a map (`expected_types`).
 
 What comes next:
   unit_disc.py, trace_disc.py, drive_route.py   that program with the image; the options go to it as they are, at least one
@@ -19,6 +28,7 @@ What comes next:
                  the way WAY_TO_WALRUS: Mill Street, Quarry Highway, Walrus Way
   drawn          boots three discs: the network; one in which Zebra Road is called Lemur Road and Harbour Road is missing; one
                  without Ferret Close. The maps must differ where that street lies and nowhere else, see judge()
+  ground         only with --map full: boots six discs, the map and the map without one of GROUND, and compares their pictures, see judge_ground()
 
 Exit codes, as in unit_disc.py and unit_tool.py: 0 every expectation holds, 1 one does not, 2 usage, 3 an error, also when the image cannot be
 built or is not made of the blocks named above: that says nothing about the software. 77 the check cannot run here (not
@@ -27,12 +37,12 @@ Linux, mk4emu not installed, no compiler, no update CD, no donor). A result is "
 
 from __future__ import annotations
 
-import math
 import struct
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Collection, Dict, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
@@ -46,18 +56,21 @@ except ImportError as e:
         raise
     print(f"CANNOT RUN: {e}")
     sys.exit(77)
-from carin.osm.disc import build_database, build_image, default_cd_id  # noqa: E402
+import invented_map  # noqa: E402
+from carin.osm.disc import build_database, build_image, build_map, default_cd_id  # noqa: E402
+from carin.osm.extract import read_extract  # noqa: E402
 from carin.osm.graph import build_graph  # noqa: E402
 from carin.osm.streets import Place  # noqa: E402
 from carin.parser.cf1.tile00 import TileError  # noqa: E402
 from carin.parser.iso import CarinVolume, IsoImage  # noqa: E402
-from carin.serializer.database import read_constants  # noqa: E402
+from carin.serializer.database import AREA_LAYERS, LEVEL_WORDS, STREET_WORDS, read_constants  # noqa: E402
 from run_disc import count_traps  # noqa: E402
+from tools.build_osm_disc import FEATURES, leave_out  # noqa: E402
 from trace_disc import change_scale  # noqa: E402
 from unit_flash import make_flash  # noqa: E402
 
 # ---------------------------------------------------------------- the invented network
-CENTRE = (54.0, 2.0)                             # lat, lon: open sea
+CENTRE = invented_map.CENTRE                     # lat, lon: open sea
 PLACE = Place("Testham", "Nowhere", "United Kingdom", 223)
 NODES = {                                        # metres east and north of CENTRE; the numbers are the OSM node ids
     1: (-1500, -100), 2: (-600, -60), 3: (-150, -40), 4: (100, -40), 5: (240, -30), 6: (700, 0), 7: (1500, 60),
@@ -83,12 +96,15 @@ WAY_TO_WALRUS = (13, 25, 3, 4, 5, 6, 30)         # nodes
 TYPES = (0x00, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x12, 0x13, 0x16)
 BUILD_INFO = 0x13
 TOOLS = ("unit_disc.py", "trace_disc.py", "drive_route.py")
-DRAWN, TRACK = "drawn", "TRACK"
+DRAWN, GROUND_DRAWN, TRACK = "drawn", "ground", "TRACK"
+ROADS, FULL = "roads", "full"                    # values of --map; "roads" is the network above
+COARSE, NUMBERS = 0x03, 0x04
+LEVEL_MARKS, FALSE_LEVEL = "level-marks", 1000
+THINGS = (*FEATURES, *invented_map.LEAVE, LEVEL_MARKS)
 
 
 def lonlat(node: int) -> Tuple[float, float]:
-    east, north = NODES[node]
-    return CENTRE[1] + east / (111320 * math.cos(math.radians(CENTRE[0]))), CENTRE[0] + north / 111200
+    return invented_map.lonlat(NODES[node])
 
 
 def elements(rename: Optional[Dict[str, str]] = None, without: Sequence[str] = ()) -> List[dict]:
@@ -125,8 +141,34 @@ def build(constants, path: Path, **changes) -> str:
     return contents(path)
 
 
-def contents(path: Path) -> str:
-    """The blocks of the image, "0x00 x 6, 0x07 x 1, ..."; NotBuilt when they are not those of TYPES, all plain."""
+def expected_types(name: str, without: Collection[str]) -> Tuple[int, ...]:
+    """The block types of an invented map without these THINGS."""
+    more = {*TYPES} | ({COARSE} if "coarse" not in without else set())
+    if name == FULL:
+        more |= ({NUMBERS} if "numbers" not in without else set()) | ({*AREA_LAYERS} if "ground" not in without else set())
+    return tuple(sorted(more))
+
+
+def build_invented(constants, path: Path, name: str, without: Collection[str] = ()) -> str:
+    """The same as `build` for a map of invented_map.py, without these THINGS."""
+    if LEVEL_MARKS in without:
+        words = bytearray(constants.street_words)
+        struct.pack_into(">3I", words, LEVEL_WORDS - STREET_WORDS[0], *[FALSE_LEVEL] * 3)
+        constants = replace(constants, street_words=bytes(words))
+    try:
+        found = read_extract(invented_map.elements(invented_map.MAPS[name], [t for t in without if t in invented_map.LEAVE]))
+        built = build_map(leave_out(found, without), constants, PLACE, coarse_level="coarse" not in without)
+        path.write_bytes(build_image(built.data, constants, PLACE.name, default_cd_id(built.data)))
+    except (ValueError, TileError) as e:
+        raise NotBuilt(f"the image cannot be built: {e}") from None
+    lost = [*found.rules_left_out, *built.placed.left_out]
+    if lost:
+        raise NotBuilt(f"a rule of the map is not on the disc: {lost}")
+    return contents(path, expected_types(name, without))
+
+
+def contents(path: Path, types: Tuple[int, ...] = TYPES) -> str:
+    """The blocks of the image, "0x00 x 6, 0x07 x 1, ..."; NotBuilt when they are not those of `types`, all plain."""
     image = IsoImage(str(path))
     try:
         volume = CarinVolume(image)
@@ -137,8 +179,8 @@ def contents(path: Path) -> str:
         image.close()
     count = {t: sum(b.type == t for b in blocks) for t in sorted({b.type for b in blocks})}
     text = ", ".join(f"{t:#04x} x {n}" for t, n in count.items())
-    if tuple(count) != TYPES or not whole:
-        raise NotBuilt(f"the image has blocks {text}; the claims are about {' '.join('%#04x' % t for t in TYPES)}")
+    if tuple(count) != types or not whole:
+        raise NotBuilt(f"the image has blocks {text}; the claims are about {' '.join('%#04x' % t for t in types)}")
     packed = [b for b in blocks if b.comp]
     if packed:
         raise NotBuilt(f"the block at sector {packed[0].sector} is not plain")
@@ -154,14 +196,14 @@ SHORTER = {"without": ("Ferret Close",)}
 LETTERS = 4                                      # that differ between Zebra and Lemur: Z-L, b-m, r-u, a-r; the e stays
 
 
-def maps(fw, flash: Path, disc: Path, log: Path) -> Tuple[Dict[str, Frame], int]:
-    """The pictures of VIEWS and the number of processor exceptions."""
+def maps(fw, flash: Path, disc: Path, log: Path, views: Sequence[Tuple[str, int]] = VIEWS) -> Tuple[Dict[str, Frame], int]:
+    """The pictures of `views`, the first of which is the map as it starts, and the number of processor exceptions."""
     out: Dict[str, Frame] = {}
     with Unit(fw, flash, disc=disc, gps=CENTRE, log_dir=log) as unit:
         unit.boot_to_menu()
         unit.open_navigation()
-        out[VIEWS[0][0]] = unit.open_map()
-        for name, detents in VIEWS[1:]:
+        out[views[0][0]] = unit.open_map()
+        for name, detents in views[1:]:
             change_scale(unit, detents)
             out[name] = unit.settle(stable=3000, timeout=60000)
     return out, count_traps(log / "console.txt")
@@ -203,13 +245,61 @@ def drawn(donor: Path, fw, work: Path) -> int:
             image = Path(folder) / f"{name}.iso"
             print(f"INFO {name}: blocks {build(constants, image, **changes)}")
             results.append(maps(fw, flash, image, Path(folder) / name))
-    checks = judge(*(pictures for pictures, _ in results))
-    checks.append((not any(n for _, n in results), f"processor exceptions: {', '.join(str(n) for _, n in results)}"))
+    return verdict(judge(*(pictures for pictures, _ in results)), [n for _, n in results])
+
+
+def verdict(checks: List[Tuple[bool, str]], traps: Sequence[int]) -> int:
+    checks = [*checks, (not any(traps), f"processor exceptions: {', '.join(map(str, traps))}")]
     for holds, text in checks:
         print("PASS" if holds else "FAIL", text)
     failed = sum(not holds for holds, _ in checks)
     print("SUMMARY", "FAIL" if failed else "PASS", failed, "failed assertions (run in the emulator)")
     return FAILS if failed else HOLDS
+
+
+# ---------------------------------------------------------------- "ground"
+FAR = ("2 km", "5 km", "10 km", "20 km", "50 km", "100 km")
+ALL_VIEWS = (*VIEWS[:5], *((name, 1) for name in FAR[1:]))
+GROUND = ("town-area", "park", "railway", "map-name", "road-numbers")
+LABEL = (60, 9)                                  # pixels from the point of a map name to the ends of its text, with some room
+PIXEL_VIEW = {"1 km": "map_1km", "100 m": "map_100m"}          # the views whose scale is known, as edit_roundtrip.py calls them
+
+
+def judge_ground(plain: Dict[str, Frame], less: Dict[str, Dict[str, Frame]]) -> List[Tuple[bool, str]]:
+    """(holds, sentence): `less` has the pictures of the map without one of GROUND."""
+    out = []
+
+    def number(view: str, thing: str) -> int:
+        return changed(plain[view], less[thing][view])["pixels"]
+
+    def where(thing: str, view: str, points, least: int, margin: Tuple[int, int], line=None) -> None:
+        points = [pixel(PIXEL_VIEW[view], CENTRE, *invented_map.lonlat(p)) for p in points]
+        faults = not_as_predicted(Prediction(PIXEL_VIEW[view], box_around(points, *margin), least, line and points)._asdict(), plain[view], less[thing][view])
+        out.append((not faults, f"{view}: {'; '.join(faults) or thing + ': drawn where it lies, and nothing else changes without it'}"))
+
+    for view, _ in ALL_VIEWS:
+        n = number(view, "town-area")
+        out.append((n > 0, f"{view}: {n} pixels differ without the built-up area"))
+    where("park", "100 m", invented_map.PARK, 3000, (4, 4))
+    where("park", "1 km", invented_map.PARK, 40, (4, 4))
+    where("railway", "1 km", invented_map.RAILWAY, 100, (0, 4))
+    where("map-name", "1 km", [invented_map.FOXHOLE], 7 * PER_LETTER, LABEL)
+    n = number("1 km", "road-numbers")
+    out.append((n > 0, f"1 km: {n} pixels differ without road numbers"))
+    return out
+
+
+def ground(donor: Path, fw, work: Path) -> int:
+    constants = donor_constants(donor)
+    with tempfile.TemporaryDirectory(prefix="osm-", dir=work) as folder:
+        flash = make_flash(fw, work, "en", CENTRE)
+        results = {}
+        for thing in ("", *GROUND):
+            image = Path(folder) / f"without {thing or 'nothing'}.iso"
+            print(f"INFO {image.stem}: blocks {build_invented(constants, image, FULL, [thing] if thing else [])}")
+            results[thing] = maps(fw, flash, image, Path(folder) / image.stem, ALL_VIEWS if thing in ("", "town-area") else VIEWS[:4])
+    pictures = {thing: found for thing, (found, _) in results.items()}
+    return verdict(judge_ground(pictures.pop(""), pictures), [n for _, n in results.values()])
 
 
 # ---------------------------------------------------------------- a tool with the disc
@@ -221,19 +311,43 @@ def tool_options(options: Sequence[str], track: Path) -> List[str]:
     return out
 
 
-def with_tool(donor: Path, tool: str, options: Sequence[str], work: Path) -> int:
+def with_tool(donor: Path, tool: str, options: Sequence[str], work: Path, name: str = ROADS, without: Collection[str] = ()) -> int:
     with tempfile.TemporaryDirectory(prefix="osm-", dir=work) as folder:
         image, track = Path(folder) / "invented.iso", Path(folder) / "track.txt"
-        print(f"INFO blocks {build(donor_constants(donor), image)}", flush=True)
+        constants = donor_constants(donor)
+        print(f"INFO blocks {build(constants, image) if name == ROADS else build_invented(constants, image, name, without)}", flush=True)
         track.write_text("".join("%.7f,%.7f\n" % lonlat(n)[::-1] for n in WAY_TO_WALRUS))
         options = tool_options(options, track)
         return unit_disc.main([str(image), *options]) if tool == "unit_disc.py" else unit_tool.main([tool, str(image), *options])
 
 
+def parse_map(argv: Sequence[str]) -> Tuple[str, List[str], List[str]]:
+    """(map, things left out, the rest) of what follows the donor; ValueError for an unknown map or thing."""
+    rest, name, without = list(argv), ROADS, []
+    while len(rest) > 1 and rest[0] in ("--map", "--without"):
+        option, value = rest.pop(0), rest.pop(0)
+        if value not in (invented_map.MAPS if option == "--map" else THINGS):
+            raise ValueError(f"{option} {value}")
+        if option == "--map":
+            name = value
+        else:
+            without.append(value)
+    if without and name == ROADS:
+        raise ValueError("--without goes with --map")
+    return name, without, rest
+
+
 def main(argv: Sequence[str]) -> int:
-    usage = f"usage: osm_disc.py DONOR {DRAWN} | DONOR {'|'.join(TOOLS)} OPTIONS (at least one --expect)"
-    if len(argv) < 2 or not (argv[1] == DRAWN and len(argv) == 2
-                             or argv[1] in TOOLS and any(o.startswith("--expect") for o in argv[2:])):
+    usage = (f"usage: osm_disc.py DONOR {DRAWN} | DONOR --map {FULL} {GROUND_DRAWN} | "
+             f"DONOR [--map {'|'.join(invented_map.MAPS)} [--without THING]...] {'|'.join(TOOLS)} OPTIONS (at least one --expect)\n"
+             f"THING: {', '.join(THINGS)}")
+    try:
+        name, without, rest = parse_map(argv[1:])
+    except ValueError as e:
+        print(f"{e}\n{usage}", file=sys.stderr)
+        return USAGE
+    pictures = {(DRAWN,): (drawn, ROADS), (GROUND_DRAWN,): (ground, FULL)}.get(tuple(rest))
+    if not (pictures and pictures[1] == name and not without or rest and rest[0] in TOOLS and any(o.startswith("--expect") for o in rest[1:])):
         print(usage, file=sys.stderr)
         return USAGE
     work = unit_disc.work_dir(None)
@@ -242,7 +356,7 @@ def main(argv: Sequence[str]) -> int:
         if donor is None:
             raise CannotRun("a donor disc is needed")
         fw = unit_disc.prepare(work, unit_disc.update_cd(None))
-        return drawn(donor, fw, work) if argv[1] == DRAWN else with_tool(donor, argv[1], argv[2:], work)
+        return pictures[0](donor, fw, work) if pictures else with_tool(donor, rest[0], rest[1:], work, name, without)
     except CannotRun as e:
         print(f"CANNOT RUN: {e}")
         return CANNOT_RUN

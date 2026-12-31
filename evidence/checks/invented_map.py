@@ -1,0 +1,160 @@
+"""Made-up maps for evidence/checks/osm_disc.py: the input of tools/build_osm_disc.py, without a line of OpenStreetMap in it.
+
+    elements(FULL)                      the `elements` of an Overpass answer, for carin.osm.extract.read_extract
+    elements(FULL, leave=("railway",))  the same without one of the things in LEAVE
+
+The maps lie around CENTRE in the North Sea, where the donor has no street tile. All positions below are metres east and north of it.
+
+FULL has one place for every rule. Quarry Highway runs east from the car; streets go north from it to Harbour Road, 1.2 km away,
+and Mill Street, 400 m west of the car, joins the two roads as well. In each of these streets something is in the way close to
+Quarry Highway, and a short dead end behind it is the destination. So the way there is short when the software does not know the
+rule, and leads over Mill Street and Harbour Road, some 3 km longer, when it obeys it:
+
+    east of the car   street                              in the way                                                     destination
+    300 m             Otter Lane                          no turn into it, from either side                               Ferret Close
+    700 m             Zebra Road                          a bollard                                                      Badger Row
+    1100 m            Lemur Lane                          one-way, towards Quarry Highway                                Pigeon Row
+    1350 m            Magpie Street, then Raven Street    no turn from Quarry Highway over Magpie Street into Raven Street Newt Close
+    1900 m            Walrus Way, then Heron Way          Walrus Way is private                                          Cactus Close
+
+A tile edge crosses Magpie Street, so the turn into Raven Street is forbidden across it.
+
+Plover Road has houses with the numbers 1 to 150. There are two towns, Testham and Walrusby, with a High Street each, and a part of
+Testham, Gullwick. The ground is a built-up area of 9 x 9 km, a park, a railway and a name on the map (Foxhole).
+
+LINE is one main road of 36 km, 18 km to either side of the car, with a short street every kilometre. Badger Row is 10 km west of the car.
+
+DENSE is a main road of the same length in the middle of a grid of streets without names, one every 100 m, 1.5 km to either side.
+Badger Row and Walrus Way are short streets at its north edge, 18 and 36 km from the west end.
+"""
+from __future__ import annotations
+
+import math
+from typing import Dict, Iterator, List, NamedTuple, Sequence, Tuple
+
+CENTRE = (54.0, 2.0)                             # lat, lon: open sea
+Point = Tuple[float, float]
+
+
+def lonlat(point: Point) -> Tuple[float, float]:
+    return CENTRE[1] + point[0] / (111320 * math.cos(math.radians(CENTRE[0]))), CENTRE[0] + point[1] / 111200
+
+
+class Invented(NamedTuple):
+    ways: Tuple[Tuple[str, Tuple[Point, ...], dict], ...]            # key, points, tags; ways meet where they have the same point
+    nodes: Tuple[Tuple[Point, dict], ...] = ()                       # tags of points
+    bans: Tuple[Tuple[str, str, object, str], ...] = ()              # restriction, from, via (a point or a way), to
+
+
+# ---------------------------------------------------------------- the map with everything
+MAIN, HARBOUR = {"highway": "primary", "name": "Quarry Highway", "ref": "A999"}, {"highway": "tertiary", "name": "Harbour Road"}
+CROSSINGS = (-2600, -2300, -800, -400, 200, 300, 700, 1100, 1350, 1900, 2600)        # Quarry Highway is a way from each to the next
+
+
+def street(name: str, **tags) -> dict:
+    return {"highway": "residential", "name": name, **tags}
+
+
+def _main_road() -> Iterator[Tuple[str, Tuple[Point, ...], dict]]:
+    for a, b in zip(CROSSINGS, CROSSINGS[1:]):
+        yield f"main{a}", ((a, 0), (0, 0), (b, 0)) if a < 0 < b else ((a, 0), (b, 0)), MAIN
+
+
+def _houses() -> Iterator[Tuple[Point, dict]]:
+    """Plover Road from Quarry Highway to the south: odd numbers on its east side, even ones on its west side."""
+    for n in range(1, 151):
+        yield (-785 if n % 2 else -815, -20 - 10 * n), {"addr:housenumber": str(n), "addr:street": "Plover Road"}
+
+
+def _rectangle(west: float, south: float, east: float, north: float) -> Tuple[Point, ...]:
+    return (west, south), (east, south), (east, north), (west, north), (west, south)
+
+
+PARK = _rectangle(-240, -200, -50, -50)
+RAILWAY = ((-3800, -650), (0, -600), (3800, -650))
+FOXHOLE = (900, -1100)
+FULL = Invented(
+    ways=(*_main_road(),
+          ("harbour", ((-1000, 1200), (-400, 1200), (300, 1200), (700, 1200), (1100, 1200), (1450, 1200), (1900, 1200)), HARBOUR),
+          ("mill", ((-400, 0), (-400, 1200)), {"highway": "secondary", "name": "Mill Street", "ref": "B999"}),
+          ("otter", ((300, 0), (300, 250), (300, 1200)), street("Otter Lane")),
+          ("ferret", ((300, 250), (420, 250)), street("Ferret Close")),
+          ("zebra", ((700, 0), (700, 100), (700, 250), (700, 1200)), street("Zebra Road")),
+          ("badger", ((700, 250), (820, 250)), street("Badger Row")),
+          ("lemur", ((1100, 1200), (1100, 250), (1100, 0)), street("Lemur Lane", oneway="yes")),
+          ("pigeon", ((1100, 250), (1220, 250)), street("Pigeon Row")),
+          ("walrus", ((1900, 0), (1900, 250)), street("Walrus Way", access="private")),
+          ("heron", ((1900, 250), (1900, 1200)), street("Heron Way")),
+          ("cactus", ((1900, 250), (2020, 250)), street("Cactus Close")),
+          ("magpie", ((1350, 0), (1450, 80)), street("Magpie Street")),
+          ("raven", ((1450, 80), (1450, 250), (1450, 1200)), street("Raven Street")),
+          ("newt", ((1450, 250), (1570, 250)), street("Newt Close")),
+          ("plover", ((-800, 0), (-800, -1600)), street("Plover Road")),
+          ("high", ((200, 0), (200, -300)), street("High Street")),
+          ("high2", ((-2300, 0), (-2300, -400)), street("High Street")),
+          ("gull", ((-1000, 1200), (-1000, 1700)), street("Gull Lane")),
+          ("town area", _rectangle(-4500, -4500, 4500, 4500), {"landuse": "residential"}),
+          ("park", PARK, {"leisure": "park", "name": "Gannet Park"}),
+          ("railway", RAILWAY, {"railway": "rail"})),
+    nodes=((((700, 100)), {"barrier": "bollard"}),
+           ((0, 300), {"place": "town", "name": "Testham", "population": "20000"}),
+           ((-2400, -300), {"place": "town", "name": "Walrusby", "population": "10000"}),
+           ((-1100, 1900), {"place": "suburb", "name": "Gullwick"}),
+           (FOXHOLE, {"place": "quarter", "name": "Foxhole"}),
+           *_houses()),
+    bans=(("no_left_turn", "main200", (300, 0), "otter"), ("no_right_turn", "main300", (300, 0), "otter"),
+          ("no_left_turn", "main1100", "magpie", "raven"), ("no_right_turn", "main1350", "magpie", "raven")))
+
+# ---------------------------------------------------------------- the long maps
+HALF, ROWS, STEP = 18_000, 15, 100               # metres to either end; streets on either side of the main road; metres between them
+_BENDS = [(x, 150 * (x // 1000 % 2)) for x in range(-HALF, HALF + 1, 1000)]
+
+
+def _side_streets() -> Iterator[Tuple[str, Tuple[Point, ...], dict]]:
+    for i, (x, y) in enumerate(_BENDS[:-1]):
+        name = {-10_000: "Badger Row", HALF - 1000: "Walrus Way"}.get(x) or f"Lane {chr(97 + i // 6)}{chr(97 + i % 6)}"
+        yield name, ((x, y), (x + 100, y + 500)), street(name)
+
+
+def _grid() -> Iterator[Tuple[str, Tuple[Point, ...], dict]]:
+    xs, ys = range(-HALF, HALF + 1, STEP), range(-ROWS * STEP, ROWS * STEP + 1, STEP)
+    yield from ((f"row {y}", tuple((x, y) for x in xs), {"highway": "residential"} if y else MAIN) for y in ys)
+    yield from ((f"column {x}", tuple((x, y) for y in ys), {"highway": "residential"}) for x in xs)
+    for name, x in (("Badger Row", 0), ("Walrus Way", HALF)):
+        yield name, ((x, ys[-1]), (x + 90, ys[-1] + 90)), street(name)
+
+
+LINE = Invented(ways=(("main", tuple(_BENDS), MAIN), *_side_streets()))
+DENSE = Invented(ways=tuple(_grid()))
+MAPS = {"full": FULL, "line": LINE, "dense": DENSE}
+
+# ---------------------------------------------------------------- as an Overpass answer
+LEAVE = {                                        # what can be missing: does this way, tags and point stay?
+    "oneway": lambda key, tags: {k: v for k, v in tags.items() if k != "oneway"},
+    "road-numbers": lambda key, tags: {k: v for k, v in tags.items() if k != "ref"},
+    "town-area": lambda key, tags: None if key == "town area" else tags,
+    "park": lambda key, tags: None if key == "park" else tags,
+    "railway": lambda key, tags: None if key == "railway" else tags,
+    "map-name": lambda key, tags: None if tags.get("name") == "Foxhole" else tags,
+}
+
+
+def elements(invented: Invented, leave: Sequence[str] = ()) -> List[dict]:
+    """The map as the `elements` of an Overpass answer, without the things named in `leave` (keys of LEAVE)."""
+    def left(key: str, tags: dict):
+        for name in leave:
+            tags = LEAVE[name](key, tags) if tags is not None else None
+        return tags
+
+    ways = [(key, points, left(key, tags)) for key, points, tags in invented.ways]
+    tagged = {point: left("", tags) or {} for point, tags in invented.nodes}
+    points = list(dict.fromkeys([p for _, line, tags in ways if tags is not None for p in line] + [p for p, tags in tagged.items() if tags]))
+    node: Dict[Point, int] = {p: i for i, p in enumerate(points, 1)}
+    way = {key: 1001 + i for i, (key, _, _) in enumerate(invented.ways)}
+    out = [{"type": "node", "id": i, "lon": lonlat(p)[0], "lat": lonlat(p)[1], "tags": tagged.get(p, {})} for p, i in node.items()]
+    out += [{"type": "way", "id": way[key], "nodes": [node[p] for p in line], "tags": tags} for key, line, tags in ways if tags is not None]
+    for i, (word, came, via, to) in enumerate(invented.bans, 5001):
+        middle = {"type": "way", "ref": way[via]} if isinstance(via, str) else {"type": "node", "ref": node[via]}
+        out.append({"type": "relation", "id": i, "tags": {"type": "restriction", "restriction": word},
+                    "members": [{"type": "way", "ref": way[came], "role": "from"}, {**middle, "role": "via"}, {"type": "way", "ref": way[to], "role": "to"}]})
+    return out
