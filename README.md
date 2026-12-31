@@ -123,7 +123,7 @@ Before diving into code, browse the published visual documentation or consult th
 │   │       ├── decoder_0e.py # Street directory (0x0E) + name blobs
 │   │       ├── decoder_14.py # Background feature layers (0x14-0x16, 0x1C-0x1E)
 │   │       └── encoder_14.py # The same layers written back after an edit of field values
-│   ├── osm/                 # OpenStreetMap ingestion tools (osmium pipeline)
+│   ├── osm/                 # OpenStreetMap (Overpass JSON) to a small map disc
 │   ├── serializer/          # CARiN binary serialization & block packer
 │   └── cli.py               # Python CLI interface
 ├── carindb-rs/              # High-performance Rust CLI toolkit
@@ -145,6 +145,7 @@ Before diving into code, browse the published visual documentation or consult th
 │   ├── export/              # GeoPackage / GeoJSON / OSM exporters
 │   ├── firmware/            # Firmware extractors and disassemblers
 │   ├── common/              # Helpers shared by the groups above
+│   ├── build_osm_disc.py    # Builds a small map CD image from an OpenStreetMap extract
 │   ├── unit_emulator/       # Runs the V32 software of the RoadRunner unit on a disc image (Python; emulator: package mk4emu)
 │   └── evidence/            # Rust runner for the evidence registry
 ├── evidence/                # Evidence registry: claims, status and proof (single source of truth)
