@@ -13,6 +13,9 @@ soon as its size is known:
     db.append_layer(AREA_LAYERS[0x16], root, [(box, block), ...])        # tiles that are ready: append them, then add_layer
     carindb = db.build()                    # writes 0x07 and the BLOCK_MAP of 0x12
 
+The menus of the points of interest offer the categories that section 0 of 0x07 lists. `Database(constants, categories)` lists those
+that the map has; without `categories` the list is the donor's.
+
 What cannot be computed is read from a donor disc when the disc is built (`read_constants`): the superblock with its
 RECORD_SIZE_TABLE, the country records of 0x0A, and parameters of 0x07 and of the street tiles. Every block is plain (CF=0).
 As in the plain blocks of the GB CD 21462 (38,100 of them), header byte +7 is 0.
@@ -28,7 +31,7 @@ from __future__ import annotations
 import re
 import struct
 from dataclasses import dataclass, field
-from typing import Dict, List, Mapping, NamedTuple, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from carin.parser.iso import CarinVolume, to_carin
 from carin.parser.spatial import (DIR_OFFSET, DIR_RECORD_SIZE, DIR_RECORDS, SpatialIndex, TYPE_CELL, TYPE_DIRECTORY,
@@ -47,6 +50,8 @@ COUNTRY_RECORD = 56                                 # 0x0A section 1
 UNMAPPED = (TYPE_GRID, TYPE_CELL)                   # block types without a BLOCK_MAP entry
 LAYER_PARAMS = 20                                   # 0x07 layer record: four u16 after BLOCK_ID and root square
 DIR_TAIL = DIR_OFFSET + DIR_RECORDS * DIR_RECORD_SIZE
+CATEGORY = struct.Struct(">HHH")                     # 0x07 section 0: category of points of interest, its name (all are empty), 0
+EXTRA_CATEGORIES = (28,)                            # the software knows it ("MILITARY BASE"), but the CDs do not list it
 STREET_WORDS = (0x54, 0x74)                         # street tile header, after the bbox
 LEVEL_WORDS, NO_LEVEL = 0x60, 0x0020C49B             # in it: metres to the road levels 0x01, 0x02, 0x03; the value for "no such level"
 AREA_LAYERS = {0x14: 5, 0x15: 6, 0x16: 7, 0x1C: 9, 0x1D: 10, 0x1E: 11}       # tile type -> record in 0x07
@@ -125,6 +130,13 @@ def read_constants(vol: CarinVolume, lon: float, lat: float) -> DonorConstants:
         countries)
 
 
+def donor_categories(constants: DonorConstants) -> Dict[int, int]:
+    """The categories of points of interest that the donor lists -> offset of their names in 0x07."""
+    at, count = struct.unpack_from(">HH", constants.directory_head)
+    records = constants.directory_tail[at - DIR_TAIL:][:CATEGORY.size * count] if count else b""
+    return {code: name for code, name, _ in CATEGORY.iter_unpack(records)}
+
+
 def bibliography_with_id(text: bytes, cd_id: int) -> bytes:
     """/BIBLIOGR with another CD-ID. The unit keeps blocks of a disc in a cache by CD-ID, so every disc needs its own."""
     match = re.match(rb"(CD-ID\s+)(\d+)", text)
@@ -170,14 +182,30 @@ def build_cell(root: Tuple[int, int, int], tiles: Mapping[int, Box]) -> bytes:
 
 # ------------------------------------------------------------------ the database
 class Database:
-    def __init__(self, constants: DonorConstants):
+    def __init__(self, constants: DonorConstants, categories: Optional[Iterable[int]] = None):
+        """`categories` are those of the points of interest on the map; without points, None."""
         self.constants = constants
+        self._categories = None if categories is None else sorted(set(categories))
+        self._category_list()                                 # refuses categories that the donor does not have
         self._types: Dict[int, int] = {}                      # BLOCK_ID -> type, in disc order
         self._data: Dict[int, bytes] = {}                     # BLOCK_ID -> whole sectors
         self._layers: Dict[int, Tuple[int, int, Tuple[int, int, int]]] = {}      # 0x07 index -> 0x08 id, tile type, root
         self._next = 0
         for block_type in FRONT_IDS:
             self.reserve(block_type, SECTOR)
+
+    def _category_list(self) -> bytes:
+        """The records of section 0 of 0x07 for the categories of the map, as many bytes as the donor has."""
+        if self._categories is None:
+            return b""
+        categories, donors = self._categories, donor_categories(self.constants)
+        unknown = set(categories) - set(donors) - set(EXTRA_CATEGORIES)
+        if unknown:
+            raise ValueError(f"the donor lists no category {min(unknown)} of points of interest")
+        if len(categories) > len(donors):
+            raise ValueError(f"the list of categories has room for {len(donors)}, not {len(categories)}")
+        no_name = next(iter(donors.values()), 0)
+        return b"".join(CATEGORY.pack(c, donors.get(c, no_name), 0) for c in categories).ljust(CATEGORY.size * len(donors), b"\0")
 
     @property
     def sectors(self) -> int:
@@ -243,7 +271,12 @@ class Database:
             struct.pack_into(">8s", out, DIR_OFFSET + DIR_RECORD_SIZE * index + LAYER_PARAMS, c.layer_params[index])
         for index, (grid, _, (x0, y0, side)) in self._layers.items():
             struct.pack_into(">I4i", out, DIR_OFFSET + DIR_RECORD_SIZE * index, grid, x0, y0, x0 + side, y0 + side)
-        return bytes(out + c.directory_tail)
+        out += c.directory_tail
+        if self._categories is not None:
+            at, records = struct.unpack_from(">H", out, 8)[0], self._category_list()
+            struct.pack_into(">H", out, 10, len(self._categories))
+            out[at:at + len(records)] = records
+        return bytes(out)
 
     def _superblock(self) -> bytes:
         out = bytearray(self.constants.superblock)

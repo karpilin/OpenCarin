@@ -27,8 +27,11 @@ that leads to all of them, and one more per district. Rules kept:
   the record says whether any link has one (carin.serializer.numbers).
 - The blocks of 0x0C, and those of 0x0E, are one chain: +0x28 names the next block, +0x2C the previous one.
 
-Not written: names with the words in another order ("road walden", flag 0x1000 on the CDs), alternative names, points of
-interest of a town or a country.
+With points of interest (`carin.serializer.poi.PoiLists`) a town names its categories, section 3 of 0x0C, and a category its brands,
+section 5; a country names its categories in section 3 of 0x0A. The brands of a category go up to the first one of the next
+record, so section 3 has a closing record that is not counted, in 0x0A too, as on the GB CD 21462.
+
+Not written: names with the words in another order ("road walden", flag 0x1000 on the CDs), alternative names.
 
 The record layouts were cross-checked with OpenLion's `carin_search.py` (https://github.com/hyprninja/OpenLion, MIT); no code
 is taken from it.
@@ -38,15 +41,20 @@ from __future__ import annotations
 import struct
 import unicodedata
 from itertools import groupby
-from typing import Callable, Dict, Iterable, List, Mapping, NamedTuple, Sequence, Tuple, TypeVar
+from typing import TYPE_CHECKING, Callable, Dict, Hashable, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple, TypeVar
 
 from carin.serializer.database import COUNTRIES, FRONT_IDS, LETTERS, SECTOR, CountryRecord, Database
 from carin.serializer.numbers import NO_NUMBER, Range
 
+if TYPE_CHECKING:
+    from carin.serializer.poi import PoiLists
+
 TOWN_LETTERS, TOWNS, STREET_LETTERS, STREETS = 0x0D, 0x0C, 0x0F, 0x0E
 HEADER = 48                          # of 0x0A, 0x0C and 0x0E; their section 0, the names, follows it
+SECTION_3 = 8 + 4 * 3                # in it: offset and number of the records of section 3
+COUNTRY_POINTS = 0x18                # the same for one country, in its record
 TREE_HEADER = 12                     # of the letter trees
-NAME, TREE, STREET, LINK, TOWN = 8, 12, 6, 24, 24                    # record sizes, DB-REL 34
+NAME, TREE, STREET, LINK, TOWN, POINTS = 8, 12, 6, 24, 24, 12        # record sizes, DB-REL 34
 MAX_BLOCK = 8 * SECTOR
 MAX_LINKS = 0xFF                     # the count in a street record is a byte
 FULL_NAME = 0x0002                   # name flags: a name as people write it
@@ -172,6 +180,13 @@ class Link(NamedTuple):
     numbers: Range = NO_NUMBERS      # house numbers: carin.serializer.numbers.envelope of the segments
 
 
+class PointList(NamedTuple):
+    """The points of interest of one category in a town or country."""
+    category: int
+    root: Tuple[int, int, int]       # BLOCK_ID, offset and count of the root of its letter tree 0x11
+    brands: Sequence[Tuple[str, Tuple[int, int, int]]] = ()              # and of those of its brands, in the order of their names
+
+
 def _text(name: str) -> bytes:
     return name.encode("latin-1") + b"\0"
 
@@ -202,8 +217,11 @@ def _streets_size(entries: Sequence[Tuple[Street, int]]) -> int:
     return _size(sum(NAME + STREET + LINK * links for _, links in entries), (n for street, _ in entries for n in street))
 
 
-def _towns_size(towns: Sequence[Town]) -> int:
-    return _size((NAME + TOWN) * len(towns), (n for town in towns for n in town))
+def _towns_size(towns: Sequence[Town], points: Optional[Sequence[Sequence[PointList]]] = None) -> int:
+    records, brands = (NAME + TOWN) * len(towns), [name for lists in points or () for p in lists for name, _ in p.brands]
+    if points is not None:
+        records += POINTS * (sum(map(len, points)) + 1 + len(brands))
+    return _size(records, [*(n for town in towns for n in town), *brands])
 
 
 def spread(groups: Iterable[Sequence], size: Callable[[Sequence], int]) -> List[List]:
@@ -247,25 +265,48 @@ def build_streets(entries: Sequence[Tuple[Street, Sequence[Link]]], after: int =
     return (head + first + second).ljust(links_at, b"\0") + third + text.data
 
 
-def build_towns(entries: Sequence[Tuple[Town, Tuple[int, int, int], Tuple[int, int]]], after: int = 0, before: int = 0) -> bytes:
+def build_towns(entries: Sequence[Tuple[Town, Tuple[int, int, int], Tuple[int, int]]], after: int = 0, before: int = 0,
+                points: Optional[Sequence[Sequence[PointList]]] = None) -> bytes:
     """0x0C. An entry is a town, the BLOCK_ID, offset and count of the root of its letter tree (zeros when it has no streets), and
-    its centre: BLOCK_ID of a street tile and offset of a segment in it, for a town that is chosen without a street."""
+    its centre: BLOCK_ID of a street tile and offset of a segment in it, for a town that is chosen without a street. `points` are the
+    lists of points of interest of each entry; None on a disc without any, which has no sections 3 and 5."""
     records_at = HEADER + NAME * len(entries)
-    text = _Texts(records_at + TOWN * len(entries))
-    first, second = bytearray(), bytearray()
+    points_at = brands_at = end = records_at + TOWN * len(entries)
+    if points is not None:
+        brands_at = points_at + POINTS * (sum(map(len, points)) + 1)
+        end = brands_at + POINTS * sum(len(p.brands) for lists in points for p in lists)
+    text = _Texts(end)
+    first, second, third, fifth = bytearray(), bytearray(), bytearray(), bytearray()
     for i, (town, root, centre) in enumerate(entries):
+        lists = points[i] if points is not None else ()
         first += struct.pack(">4H", text(town.name), FULL_NAME, text(town.region), records_at + TOWN * i)
-        second += struct.pack(">IHHHHIH6x", *root, 0, 0, *centre)
-    return _head(TOWNS, len(entries), records_at, 0, 0, after, before) + bytes(first + second + text.data)
+        second += struct.pack(">IHHHHIH6x", *root, points_at + len(third) if lists else 0, len(lists), *centre)
+        for p in lists:
+            third += struct.pack(">IHHHH", *p.root, p.category, brands_at + len(fifth))
+            for brand, brand_root in p.brands:
+                fifth += struct.pack(">IHHHH", *brand_root, text(brand), 0)
+    head = bytearray(_head(TOWNS, len(entries), records_at, 0, 0, after, before))
+    if points is not None:
+        struct.pack_into(">6H", head, SECTION_3, points_at, len(third) // POINTS, 0, 0, brands_at, len(fifth) // POINTS)
+        third += struct.pack(">10xH", end)                              # closes the brands of the last category
+    return bytes(head + first + second + third + fifth + text.data)
 
 
-def build_country(name: str, country: CountryRecord, towns: Tuple[int, int, int]) -> bytes:
-    """0x0A with one country. `towns` = BLOCK_ID, offset and count of the root of the letter tree of its towns."""
+def build_country(name: str, country: CountryRecord, towns: Tuple[int, int, int], points: Sequence[PointList] = ()) -> bytes:
+    """0x0A with one country. `towns` = BLOCK_ID, offset and count of the root of the letter tree of its towns; `points` are its lists of
+    points of interest, which have no brands."""
     record = HEADER + NAME
-    text = record + len(country.record)
-    out = struct.pack(">IHBB4H", 0, COUNTRIES, 0, 0, HEADER, 1, record, 1).ljust(HEADER, b"\0")
-    out += struct.pack(">HHI", text, country.language, record)
-    return out + struct.pack(">IHH", *towns) + country.record[8:] + _text(name)
+    points_at = record + len(country.record)
+    text = points_at + (POINTS * (len(points) + 1) if points else 0)
+    out = bytearray(struct.pack(">IHBB4H", 0, COUNTRIES, 0, 0, HEADER, 1, record, 1).ljust(HEADER, b"\0"))
+    out += struct.pack(">HHI", text, country.language, record) + struct.pack(">IHH", *towns) + country.record[8:]
+    if points:
+        for at in (SECTION_3, record + COUNTRY_POINTS):
+            struct.pack_into(">HH", out, at, points_at, len(points))
+        for p in points:
+            out += struct.pack(">IHHHH", *p.root, p.category, text)
+        out += struct.pack(">10xH", text)
+    return bytes(out) + _text(name)
 
 
 # ------------------------------------------------------------------ the chain
@@ -305,14 +346,29 @@ def _around(ids: Sequence[int]) -> List[Tuple[int, int, int]]:
     return list(zip(ids, [*ids[1:], 0], [0, *ids[:-1]]))
 
 
-class SearchChain:
-    """The blocks 0x0D, 0x0C, 0x0F, 0x0E of the towns of one country in `db`, in this order, and the country list in the start
-    blocks."""
+def _refuse_unfiled(pois: PoiLists, lists: Mapping[Town, Mapping[Street, int]]) -> None:
+    """The software looks up the town and the street of a point of interest in the lists of the streets."""
+    lost = [town for town in pois.towns if town not in lists]
+    if lost:
+        raise ValueError(f"there are points of interest in {', '.join(filter(None, lost[0]))!r}, which is in no list of towns")
+    names = {town: {street.name for street in lists[town]} for town in pois.towns}
+    for p in pois.pois:
+        if p.street and p.street not in names[Town(p.town, p.region)]:
+            raise ValueError(f"point of interest {p.number} ({p.name!r}) is in {p.street!r}, which is not in the list of {p.town!r}")
 
-    def __init__(self, db: Database, lists: Mapping[Town, Mapping[Street, int]]):
-        """Reserve the blocks. `lists` gives every town its streets with their number of links; a town may have no streets."""
+
+class SearchChain:
+    """The blocks 0x0D, 0x0C, 0x0F, 0x0E of the towns of one country in `db`, then 0x11 and 0x10 of its points of interest, in this order,
+    and the country list in the start blocks."""
+
+    def __init__(self, db: Database, lists: Mapping[Town, Mapping[Street, int]], pois: Optional[PoiLists] = None):
+        """Reserve the blocks. `lists` gives every town its streets with their number of links; a town may have no streets.
+        `pois` are filed under these towns and streets."""
         if not lists:
             raise ValueError("a country needs a town")
+        self.pois = pois
+        if pois is not None:
+            _refuse_unfiled(pois, lists)
         towns = sorted(lists, key=_by_name)
         groups = []                                                     # (town, street, links), one stream over all towns
         for town in towns:
@@ -323,7 +379,8 @@ class SearchChain:
             groups += [[(town, *e) for e in group] for _, group in groupby(streets, key=lambda e: sort_key(e[0].name)[0])]
         blocks = spread(groups, lambda entries: _streets_size([e[1:] for e in entries]))
         self.streets: List[List[Tuple[Town, Street]]] = [[e[:2] for e in entries] for entries in blocks]
-        self.towns: List[List[Town]] = spread((list(g) for _, g in groupby(towns, key=lambda t: sort_key(t.name)[0])), _towns_size)
+        towns_size = lambda some: _towns_size(some, self._points(some))
+        self.towns: List[List[Town]] = spread((list(g) for _, g in groupby(towns, key=lambda t: sort_key(t.name)[0])), towns_size)
 
         items: Dict[Town, List[Item]] = {}
         for b, entries in enumerate(self.streets):
@@ -335,21 +392,31 @@ class SearchChain:
             [Item(town.name, b, i) for b, entries in enumerate(self.towns) for i, town in enumerate(entries)])])
 
         self.town_tree.reserve(db)
-        self.town_ids = [db.reserve(TOWNS, _towns_size(entries)) for entries in self.towns]
+        self.town_ids = [db.reserve(TOWNS, towns_size(entries)) for entries in self.towns]
         self.street_trees.reserve(db)
         self.street_ids = [db.reserve(STREETS, _streets_size([e[1:] for e in entries])) for entries in blocks]
+        if pois is not None:
+            pois.reserve(db)
+
+    def _points(self, towns: Sequence[Town]) -> Optional[List[List[PointList]]]:
+        return None if self.pois is None else [self.pois.of(town) for town in towns]
 
     def fill(self, db: Database, country: str, record: CountryRecord, centres: Mapping[Town, Tuple[int, int]],
-             links: Mapping[Town, Mapping[Street, Sequence[Link]]]) -> None:
-        """Write all blocks, now that the BLOCK_IDs and offsets of the tiles are known. `centres` as in `build_towns`."""
+             links: Mapping[Town, Mapping[Street, Sequence[Link]]], tile_ids: Optional[Mapping[Hashable, int]] = None) -> None:
+        """Write all blocks, now that the BLOCK_IDs and offsets of the tiles are known. `centres` as in `build_towns`. With points of
+        interest `tile_ids` gives the BLOCK_IDs of the street tiles by their key."""
+        if self.pois is not None:
+            if tile_ids is None:
+                raise ValueError("points of interest need the BLOCK_IDs of the street tiles")
+            self.pois.fill(db, tile_ids)
         letters = TreeBlocks(LETTERS, [letter_tree([Item(country, 0, 0)])])
         letters.ids = [FRONT_IDS[LETTERS]]
         letters.fill(db, [FRONT_IDS[COUNTRIES]])
-        db.fill(FRONT_IDS[COUNTRIES], build_country(country, record, self.town_tree.at(0)))
+        db.fill(FRONT_IDS[COUNTRIES], build_country(country, record, self.town_tree.at(0), self.pois.of(None) if self.pois else ()))
         self.town_tree.fill(db, self.town_ids)
         root = lambda town: self.street_trees.at(self.tree_of[town]) if town in self.tree_of else (0, 0, 0)
         for towns, (block_id, after, before) in zip(self.towns, _around(self.town_ids)):
-            db.fill(block_id, build_towns([(town, root(town), centres[town]) for town in towns], after, before))
+            db.fill(block_id, build_towns([(town, root(town), centres[town]) for town in towns], after, before, self._points(towns)))
         self.street_trees.fill(db, self.street_ids)
         for streets, (block_id, after, before) in zip(self.streets, _around(self.street_ids)):
             db.fill(block_id, build_streets([(street, links[town][street]) for town, street in streets], after, before))

@@ -12,8 +12,9 @@ from carin.parser.countries import parse_country_block
 from carin.parser.iso import CarinVolume, IsoImage, to_carin
 from carin.serializer import search
 from carin.serializer.database import SECTOR, Database, read_countries
-from carin.serializer.search import (MAX_BLOCK, NO_NUMBERS, Item, Link, SearchChain, Street, Town, TreeBlocks, TreeEntry, build_streets, fitting,
-                                     build_towns, letter_tree, sort_key, spread)
+from carin.serializer.poi import Poi, PoiLists
+from carin.serializer.search import (MAX_BLOCK, NO_NUMBERS, Item, Link, PointList, SearchChain, Street, Town, TreeBlocks, TreeEntry, build_country,
+                                     build_streets, build_towns, fitting, letter_tree, sort_key, spread)
 from tests.osm_fixture import GRID, NODES, PLACE, elements, lonlat
 from tests.test_small_disc import made_up_constants
 
@@ -244,6 +245,59 @@ def test_town_records():
     assert (text(d, name), flags, text(d, region), record) == ("wood", 0x0002, "orp", 88)
     assert struct.unpack_from(">IHHHHIH6x", d, 64) == (0x501, 12, 3, 0, 0, 0x901, 0x74)
     assert struct.unpack_from(">IHHHHIH6x", d, 88) == (0, 0, 0, 0, 0, 0x902, 0x94)
+
+
+def test_town_records_with_points_of_interest():
+    """Sections 3 and 5, and the record behind section 3 that is not counted: it closes the brands of the last category."""
+    entries = [(Town("orp", "kent"), (0x501, 12, 3), (0x901, 0x74)), (Town("sea", "kent"), (0, 0, 0), (0x902, 0x94)),
+               (Town("wood", "orp"), (0, 0, 0), (0x903, 0x94))]
+    points = [[PointList(12, (0x1101, 12, 2), [("bp", (0x1101, 60, 1)), ("esso", (0x1101, 72, 1))]), PointList(41, (0x1101, 36, 1))], [],
+              [PointList(12, (0x1101, 48, 1), [("bp", (0x1101, 84, 1)), ("jet", (0x1101, 96, 4))])]]
+    d = build_towns(entries, 7, 8, points)
+    third, fifth, words = 48 + 3 * 8 + 3 * 24, 48 + 3 * 8 + 3 * 24 + 4 * 12, 48 + 3 * 8 + 3 * 24 + 8 * 12
+    text_at = lambda name: words + sum(len(t) + 1 for t in all_texts[:all_texts.index(name)])
+    all_texts = ["orp", "kent", "bp", "esso", "sea", "wood", "jet"]
+    assert d == b"".join((
+        struct.pack(">IHBB12H8xII", 0, 0x0C, 0, 0, 48, 3, 72, 3, 0, 0, third, 3, 0, 0, fifth, 4, 7, 8),
+        struct.pack(">12H", text_at("orp"), 2, text_at("kent"), 72, text_at("sea"), 2, text_at("kent"), 96, text_at("wood"), 2, text_at("orp"), 120),
+        struct.pack(">IHHHHIH6x", 0x501, 12, 3, third, 2, 0x901, 0x74), struct.pack(">IHHHHIH6x", 0, 0, 0, 0, 0, 0x902, 0x94),
+        struct.pack(">IHHHHIH6x", 0, 0, 0, third + 24, 1, 0x903, 0x94),
+        struct.pack(">IHHHH", 0x1101, 12, 2, 12, fifth), struct.pack(">IHHHH", 0x1101, 36, 1, 41, fifth + 24),
+        struct.pack(">IHHHH", 0x1101, 48, 1, 12, fifth + 24), struct.pack(">IHHHH", 0, 0, 0, 0, fifth + 48),
+        struct.pack(">IHHHH", 0x1101, 60, 1, text_at("bp"), 0), struct.pack(">IHHHH", 0x1101, 72, 1, text_at("esso"), 0),
+        struct.pack(">IHHHH", 0x1101, 84, 1, text_at("bp"), 0), struct.pack(">IHHHH", 0x1101, 96, 4, text_at("jet"), 0),
+        b"".join(t.encode() + b"\0" for t in all_texts)))
+    assert len(d) == search._towns_size([e[0] for e in entries], points)
+    without = build_towns(entries, 7, 8)
+    assert len(without) == search._towns_size([e[0] for e in entries]) and struct.unpack_from(">4H", without, 8 + 12) == (0, 0, 0, 0)
+    assert build_towns(entries, 7, 8, [[], [], []])[8 + 12:8 + 24] == struct.pack(">6H", third, 0, 0, 0, third + 12, 0)
+
+
+def test_country_record_with_points_of_interest():
+    record = made_up_constants().countries[223]
+    plain = build_country("uk", record, (0x501, 12, 3))
+    d = build_country("uk", record, (0x501, 12, 3), [PointList(20, (0x1101, 12, 2)), PointList(37, (0x1101, 36, 1))])
+    third, end = 48 + 8 + 56, 48 + 8 + 56 + 3 * 12
+    assert plain[8:48] == struct.pack(">4H", 48, 1, 56, 1).ljust(40, b"\0") and plain[third:] == b"uk\0"
+    assert d[8:48] == struct.pack(">8H", 48, 1, 56, 1, 0, 0, third, 2).ljust(40, b"\0")
+    assert struct.unpack_from(">HHI", d, 48) == (end, 2, 56)
+    assert d[56:third] == plain[56:56 + 0x18] + struct.pack(">HH", third, 2) + plain[56 + 0x1C:third]
+    assert d[third:] == struct.pack(">IHHHH", 0x1101, 12, 2, 20, end) + struct.pack(">IHHHH", 0x1101, 36, 1, 37, end) + struct.pack(">10xH", end) + b"uk\0"
+
+
+def test_points_need_the_towns_and_streets_of_the_lists():
+    poi = Poi(12, "bp", 0, 0, (1, 2, 3), number=1, tile="tile", street="high street", town="testham", region="nowhere")
+    streets = {TESTHAM: {Street("high street", "wood"): 1}}
+    chain = lambda poi, streets=streets: SearchChain(Database(made_up_constants()), streets, PoiLists([poi], "madeupland"))
+    chain(poi), chain(poi._replace(street=""))
+    with pytest.raises(ValueError, match="in 'elsewhere, nowhere', which is in no list"):
+        chain(poi._replace(town="elsewhere"))
+    with pytest.raises(ValueError, match="'wood, testham', which is in no list"):
+        chain(poi._replace(district="wood"))
+    with pytest.raises(ValueError, match="'bp'.* is in 'low road', which is not in the list of 'testham'"):
+        chain(poi._replace(street="low road"))
+    with pytest.raises(ValueError, match="need the BLOCK_IDs"):
+        chain(poi).fill(Database(made_up_constants()), "madeupland", made_up_constants().countries[223], {}, {})
 
 
 def chain_of(lists):
