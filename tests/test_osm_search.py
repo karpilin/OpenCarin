@@ -12,12 +12,18 @@ from carin.parser.countries import parse_country_block
 from carin.parser.iso import CarinVolume, IsoImage, to_carin
 from carin.serializer import search
 from carin.serializer.database import SECTOR, Database, read_countries
-from carin.serializer.search import (MAX_BLOCK, Link, SearchChain, TreeEntry, build_letter_tree, build_streets, letter_tree,
-                                     sort_key, spread_streets)
+from carin.serializer.search import (MAX_BLOCK, NO_NUMBERS, Item, Link, SearchChain, Street, Town, TreeBlocks, TreeEntry, build_streets, fitting,
+                                     build_towns, letter_tree, sort_key, spread)
 from tests.osm_fixture import GRID, NODES, PLACE, elements, lonlat
 from tests.test_small_disc import made_up_constants
 
 BELOW = {0x0B: 0x0A, 0x0D: 0x0C, 0x0F: 0x0E}
+TESTHAM = Town("testham", "nowhere")
+
+
+def tree_of(*blocks):
+    """The letter tree over one list, given as its names are spread over blocks."""
+    return letter_tree([Item(name, b, i) for b, names in enumerate(blocks) for i, name in enumerate(names)])
 
 
 # ------------------------------------------------------------------ reading the chain
@@ -53,7 +59,7 @@ def names_under(data, root, offset, count, prefix=""):
 
 
 def read_chain(data):
-    """{country: {town: (region, centre, {street: links})}} by way of the superblock, with the rules of the lists checked."""
+    """{country: {town: (centre, {street: links})}} by way of the superblock, with the rules of the lists checked."""
     letters = struct.unpack_from(">IHH", data, 0x0C)
     assert letters == struct.unpack_from(">IHH", data, 0x44)
     out = {}
@@ -64,28 +70,34 @@ def read_chain(data):
         for _, town, town_block, town_at in reach(data, *root):
             raw = block(data, town_block)
             region, record = struct.unpack_from(">HH", raw, town_at + 4)
+            entry = Town(town, text(raw, region))
+            assert entry not in out[country]
             fields = struct.unpack_from(">IHHHHIH", raw, record)
             streets = {}
             for _, street, street_block, street_at in reach(data, *fields[:3]) if fields[0] else []:
                 raw_e = block(data, street_block)
-                link_at, count, numbers = struct.unpack_from(">HBB", raw_e, struct.unpack_from(">H", raw_e, street_at + 6)[0])
-                assert link_at % 4 == 0 and count and not numbers
-                streets[street] = [struct.unpack_from(">ii4HIHH", raw_e, link_at + 24 * i) for i in range(count)]
-            out[country][town] = (text(raw, region), fields[5:7], streets)
+                locality, record = struct.unpack_from(">HH", raw_e, street_at + 4)
+                link_at, count, numbers = struct.unpack_from(">HBB", raw_e, record)
+                links = [struct.unpack_from(">ii4HIHH", raw_e, link_at + 24 * i) for i in range(count)]
+                assert link_at % 4 == 0 and count and Street(street, text(raw_e, locality)) not in streets
+                assert numbers == any(l[2:6] != NO_NUMBERS for l in links)
+                streets[Street(street, text(raw_e, locality))] = [Link(l[0], l[1], *l[6:], l[2:6]) for l in links]
+            out[country][entry] = (fields[5:7], streets)
     return out
 
 
 def reach(data, root, offset, count):
-    """names_under, once per name, with the check that the name is found by its letters."""
+    """names_under, once per record, with the check that the name is found by its letters."""
     seen, reached = {}, set()
     for typed, name, holder, at in names_under(data, root, offset, count):
         plain = sort_key(name)[0] + "@"
         assert plain.startswith(sort_key(typed)[0]), (typed, name)
         if name.ljust(len(typed), "@").startswith(typed):
-            reached.add(name)                                   # also under the letters it is written with
-        seen[name] = (typed, name, holder, at)
+            reached.add((holder, at))                           # also under the letters it is written with
+        seen[holder, at] = (typed, name, holder, at)
     assert reached == set(seen)
-    assert list(seen) == sorted(seen, key=sort_key)
+    names = [name for _, name, _, _ in seen.values()]
+    assert names == sorted(names, key=sort_key)
     return list(seen.values())
 
 
@@ -94,14 +106,14 @@ def check_links(data, table, streets, tile_ids):
     tiles = {i: Tile00.parse(block(data, i), table, sector=SECTOR) for i in tile_ids}
     linked = defaultdict(set)
     for street, links in streets.items():
-        for x, y, *numbers, tile_id, offset, count in links:
+        for x, y, tile_id, offset, count, numbers in links:
             tile = tiles[tile_id]
             x0, y0, x1, y1 = struct.unpack_from(">4i", block(data, tile_id), 0x44)
-            assert (x, y) == ((x0 + x1) // 2, (y0 + y1) // 2) and numbers == [0x7FFF] * 4
+            assert (x, y) == ((x0 + x1) // 2, (y0 + y1) // 2) and numbers == NO_NUMBERS
             at = {o: i for i, o in enumerate(tile.offsets()[0][id(s)] for s in tile.segs)}
             for i in range(at[offset], at[offset] + count):
                 record = tile.passive[2][tile.segs[i].name]
-                assert record[0] and tile.text(record[0][1]) == street
+                assert record[0] and tile.text(record[0][1]) == street.name
                 assert i not in linked[tile_id]
                 linked[tile_id].add(i)
     for tile_id, tile in tiles.items():
@@ -114,11 +126,10 @@ def test_whole_chain(tmp_path):
     graph, constants = build_graph(elements()), made_up_constants()
     built = build_database(graph, constants, PLACE, grid=GRID)
     chain = read_chain(built.data)
-    assert list(chain) == ["madeupland"] and list(chain["madeupland"]) == ["testham"]
-    region, centre, streets = chain["madeupland"]["testham"]
-    assert region == "nowhere"
-    assert set(streets) == {disc_text(r.name) for r in graph.roads if r.name and on_disc(r)} == set(built.links)
-    assert "zebra road" in streets and len({l[6] for l in streets["zebra road"]}) == 2       # in two tiles
+    assert list(chain) == ["madeupland"] and list(chain["madeupland"]) == [TESTHAM]
+    centre, streets = chain["madeupland"][TESTHAM]
+    assert {s.name for s in streets} == {disc_text(r.name) for r in graph.roads if r.name and on_disc(r)} == set(built.links)
+    assert not any(s.locality for s in streets) and len({l.tile for l in streets[Street("zebra road")]}) == 2      # in two tiles
     tiles = check_links(built.data, constants.table, streets, built.block_ids.values())
     # the centre is on the main road
     tile = tiles[centre[0]]
@@ -150,7 +161,7 @@ def test_centre_can_be_chosen():
 def test_map_without_street_names():
     graph = build_graph(elements(ways=[(1, [1, 2], {"highway": "residential"})]))
     built = build_database(graph, made_up_constants(), PLACE, grid=GRID)
-    region, centre, streets = read_chain(built.data)["madeupland"]["testham"]
+    centre, streets = read_chain(built.data)["madeupland"][TESTHAM]
     assert streets == {} and centre[0] == built.block_ids[0, 0]
 
 
@@ -160,14 +171,15 @@ def test_country_must_be_on_the_donor():
 
 
 def test_letter_tree_splits_only_what_is_spread():
-    blocks = [["ash", "ash lane", "bath road"], ["beech way", "birch way"], ["elm row", "élan", "öland"]]
-    assert letter_tree([["ash", "ash lane", "elm"]]) == [[TreeEntry("a", True, 0, 0, 2), TreeEntry("e", True, 0, 2, 1)]]
-    root, b = letter_tree(blocks)
+    assert tree_of(["ash", "ash lane", "elm"]) == [[TreeEntry("a", True, 0, 0, 2), TreeEntry("e", True, 0, 2, 1)]]
+    root, b = tree_of(["ash", "ash lane", "bath road"], ["beech way", "birch way"], ["elm row", "élan", "öland"])
     assert root == [TreeEntry("a", True, 0, 0, 2), TreeEntry("b", False, 1, 0, 3), TreeEntry("e", True, 2, 0, 2),
                     TreeEntry("é", True, 2, 0, 2), TreeEntry("ö", True, 2, 2, 1)]
     assert b == [TreeEntry("a", True, 0, 2, 1), TreeEntry("e", True, 1, 0, 1), TreeEntry("i", True, 1, 1, 1)]
-    lists = letter_tree([["ash"], ["ash lane", "asher close"]])                                # a name that ends in the split
+    lists = tree_of(["ash"], ["ash lane", "asher close"])                                      # a name that ends in the split
     assert [[e.letter for e in entries] for entries in lists] == [["a"], ["s"], ["h"], ["@", " ", "e"]]
+    with pytest.raises(ValueError, match="'ash' are in two blocks"):
+        tree_of(["ash"], ["ash"])
 
 
 def test_order_ignores_accents():
@@ -176,49 +188,126 @@ def test_order_ignores_accents():
 
 
 def test_every_latin_1_letter_can_be_a_street():
-    letters = sorted({disc_text(chr(i)) for i in range(1, 256)}, key=sort_key)
-    assert len(letters) == 255 - 26 - 30                                                       # A to Z, and the accented capitals
-    lists = letter_tree([[c + " road" for c in letters]])
-    raw = build_letter_tree(0x0F, lists, 0x501, [0x601])
-    assert set(raw[12 + 4:12 + 12 * len(lists[0]):12]) == {ord(c) for c in letters}
+    letters = sorted({disc_text(chr(i)) for i in range(1, 256)} - {""}, key=sort_key)
+    assert len(letters) == 255 - 26 - 30 - 12                                       # A to Z, the accented capitals, all kinds of blanks
+    lists = tree_of([c + " road" for c in letters])
+    db = Database(made_up_constants())
+    trees = TreeBlocks(0x0F, [lists])
+    trees.reserve(db)
+    trees.fill(db, [0x601])
+    data = db.build()
+    raw = block(data, trees.ids[0])
+    assert set(raw[12 + 4:12 + 12 * len(lists[0]):12]) == {ord(c) for c in letters} | {ord(" ")}      # plain letter of a lone accent
 
 
-def test_street_record():
-    d = build_streets(["ash lane", "elm row"], {"ash lane": [Link(1, 2, 0x501, 116, 3)], "elm row": [Link(4, 5, 0x601, 148, 1)] * 2})
+def test_trees_go_over_several_blocks_but_a_list_does_not(monkeypatch):
+    monkeypatch.setattr(search, "MAX_BLOCK", 12 + 3 * 12 + 5)                                  # room for three entries
+    trees = TreeBlocks(0x0F, [tree_of(["ab"], ["ac", "b"]), tree_of(["c", "d"]), tree_of(["e"])])
+    assert [[(t, e.letter) for t, e in entries] for entries in trees.blocks] == [[(0, "a"), (0, "b")], [(0, "b"), (0, "c")],
+                                                                                 [(1, "c"), (1, "d"), (2, "e")]]
+    trees.ids = [0x501, 0x601, 0x701]
+    assert (trees.at(0), trees.at(0, 1), trees.at(2)) == ((0x501, 12, 2), (0x601, 12, 2), (0x701, 36, 1))
+
+
+def test_a_list_is_cut_to_what_its_records_hold():
+    links = {Street("high street"): [1] * 300, Street("low road"): [1, 2, 3], Street("mews", "west"): [1]}
+    links[Street("high street")][7] = links[Street("high street")][290] = 5
+    out = fitting(links, lambda n: n)
+    assert out == {Street("high street"): [1] * 7 + [5] + [1] * 246 + [5], Street("low road"): [1, 2, 3], Street("mews", "west"): [1]}
+    parts = {Street("high street", f"part {i}"): [1] * 140 for i in range(5)}                  # more than a block for one name
+    out = fitting({**parts, Street("high street"): [1] * 200}, lambda n: n)
+    assert set(out) == set(parts) and len({len(found) for found in out.values()}) == 1 and 130 < len(out[Street("high street", "part 0")]) < 140
+    streets = {street: len(found) for street, found in out.items()}
+    SearchChain(Database(made_up_constants()), {Town("testham"): streets})                     # fits, and with one link more each it does not
+    with pytest.raises(ValueError, match="do not fit"):
+        SearchChain(Database(made_up_constants()), {Town("testham"): {street: n + 1 for street, n in streets.items()}})
+
+
+def test_street_records():
+    d = build_streets([(Street("ash lane"), [Link(1, 2, 0x501, 116, 3)]),
+                       (Street("elm row", "wood"), [Link(4, 5, 0x601, 148, 1), Link(4, 5, 0x601, 212, 1, (2, 84, 1, 87))]),
+                       (Street("wood"), [Link(4, 5, 0x601, 180, 1)])], after=7, before=8)
     s0, names, s1, records, s2, links = struct.unpack_from(">6H", d, 8)
-    assert (names, records, links) == (2, 2, 3)
-    text_at, flags, zero, record = struct.unpack_from(">4H", d, s0 + 8)
-    assert (text(d, text_at), flags, zero, record) == ("elm row", 0x0002, 0, s1 + 6)           # 2: a name as people write it
-    assert struct.unpack_from(">HBB", d, record) == (s2 + 24, 2, 0)
+    assert (names, records, links) == (3, 3, 4) and s2 % 4 == 0 and struct.unpack_from(">II", d, 0x28) == (7, 8)
+    text_at, flags, locality, record = struct.unpack_from(">4H", d, s0 + 8)
+    assert (text(d, text_at), flags, text(d, locality), record) == ("elm row", 0x0002, "wood", s1 + 6)   # 2: a name as people write it
+    assert struct.unpack_from(">4H", d, s0 + 16)[0] == locality and d.count(b"wood\0") == 1             # a text is written once
+    assert struct.unpack_from(">HBBHHBB", d, s1) == (s2, 1, 0, 0, s2 + 24, 2, 1)                        # +3: a link has numbers
+    assert struct.unpack_from(">ii4HIHH", d, s2 + 24) == (4, 5, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x601, 148, 1)
+    assert struct.unpack_from(">ii4HIHH", d, s2 + 48) == (4, 5, 2, 84, 1, 87, 0x601, 212, 1)
+
+
+def test_town_records():
+    d = build_towns([(Town("wood", "bro"), (0x501, 12, 3), (0x901, 0x74)), (Town("wood", "orp"), (0, 0, 0), (0x902, 0x94))], 7, 8)
+    assert struct.unpack_from(">4H", d, 8) == (48, 2, 64, 2) and struct.unpack_from(">II", d, 0x28) == (7, 8)
+    name, flags, region, record = struct.unpack_from(">4H", d, 56)
+    assert (text(d, name), flags, text(d, region), record) == ("wood", 0x0002, "orp", 88)
+    assert struct.unpack_from(">IHHHHIH6x", d, 64) == (0x501, 12, 3, 0, 0, 0x901, 0x74)
+    assert struct.unpack_from(">IHHHHIH6x", d, 88) == (0, 0, 0, 0, 0, 0x902, 0x94)
+
+
+def chain_of(lists):
+    """(chain, the disc read back) of {town: {street: links}}."""
+    db = Database(made_up_constants())
+    chain = SearchChain(db, {town: {street: len(links) for street, links in streets.items()} for town, streets in lists.items()})
+    centres = {town: (0x9999_01, 116 + 32 * i) for i, town in enumerate(lists)}
+    chain.fill(db, "madeupland", made_up_constants().countries[223], centres, lists)
+    data = db.build()
+    towns = read_chain(data)["madeupland"]
+    assert towns == {town: (centres[town], streets) for town, streets in lists.items()}
+    return chain, data
+
+
+def test_several_towns_with_districts():
+    link = lambda i: [Link(i, i, 0x9999_01, 116 + 32 * i, 1)]
+    high = Street("high street")
+    chain, data = chain_of({
+        Town("orp", "kent"): {high: link(1) + link(2), Street("high street", "orp"): link(1), Street("high street", "wood"): link(2),
+                              Street("elm road", "wood"): link(3)},
+        Town("wood", "orp"): {high: link(2), Street("elm road"): link(3)},
+        Town("wood", "bro"): {high: link(4)},                                                 # the same name, another town
+        Town("empty", "kent"): {}})
+    assert [t for towns in chain.towns for t in towns] == [("empty", "kent"), ("orp", "kent"), ("wood", "bro"), ("wood", "orp")]
+    assert [tuple(s) for t, s in chain.streets[0] if t.name == "orp"] == [
+        ("elm road", "wood"), ("high street", ""), ("high street", "orp"), ("high street", "wood")]
+    # read by the letters: both towns named wood are behind one letter
+    raw = block(data, chain.town_ids[0])
+    assert raw.count(b"wood\0") == 1 and raw.count(b"kent\0") == 1
 
 
 def test_many_streets_over_several_blocks():
-    """3,000 streets: links, trees of several levels and the chain of the street blocks."""
+    """3,000 streets in one town and a few in towns around it: links, trees of several levels and the chain of the street blocks."""
     counts = {f"{a}{b}{c} {kind}": 1 + (ord(b) + ord(c)) % 4 for a in "abmsz" for b in "aeiouhtr" for c in "bdlnrsty '-é1aä"
               for kind in ("road", "lane", "close", "court", "way")}
-    db = Database(made_up_constants())
-    chain = SearchChain(db, "testham", "", counts)
-    links = {name: [Link(j, i, 0x9999_01, 116 + 32 * j, 1) for j in range(n)] for i, (name, n) in enumerate(counts.items())}
-    chain.fill(db, "madeupland", made_up_constants().countries[223], (0x9999_01, 116), links)
-    data = db.build()
-    region, _, streets = read_chain(data)["madeupland"]["testham"]
-    assert region == "" and len(streets) == len(counts) == 3000
-    assert all([tuple(l[:2]) + tuple(l[6:]) for l in streets[name]] == [tuple(l) for l in links[name]] for name in counts)
-    assert len(chain.streets) > 5 and len(chain.street_tree) > 3
+    many = {Street(name): [Link(j, i, 0x9999_01, 116 + 32 * j, 1) for j in range(n)] for i, (name, n) in enumerate(counts.items())}
+    few = dict(list(many.items())[:40])
+    chain, data = chain_of({Town("testham"): many, Town("aston", "x"): few, Town("zeal", "x"): few})
+    assert len(many) == 3000 and len(chain.streets) > 5 and len(chain.street_trees.trees[1]) > 3
     ids = chain.street_ids
     assert all((i & 0xFF) * SECTOR <= MAX_BLOCK for i in ids)
     assert [struct.unpack_from(">II", block(data, i), 0x28) for i in ids] == list(zip(ids[1:] + [0], [0] + ids[:-1]))
+    assert {t.name for t, _ in chain.streets[0]} == {"aston", "testham"}                        # a block can hold several towns
 
 
-def test_what_does_not_fit_is_refused(monkeypatch):
+def test_many_towns_over_several_blocks(monkeypatch):
+    monkeypatch.setattr(search, "MAX_BLOCK", 1000)
+    link = [Link(1, 2, 0x9999_01, 116, 1)]
+    chain, data = chain_of({Town(f"{a}{b}ham", region): {Street("high street"): link} for a in "abcdef" for b in "aeiou1234"
+                            for region in ("east", "west")})
+    ids = chain.town_ids
+    assert len(ids) > 2 and len(chain.town_tree.trees[0]) > 1 and len(chain.town_tree.blocks) == 1
+    assert [struct.unpack_from(">II", block(data, i), 0x28) for i in ids] == list(zip(ids[1:] + [0], [0] + ids[:-1]))
+
+
+def test_what_does_not_fit_is_refused():
     with pytest.raises(ValueError, match="256 runs"):
-        spread_streets({"long road": 256})
-    with pytest.raises(ValueError, match="do not fit"):
-        spread_streets({"é" * i + "e" * (4 - i): 200 for i in range(5)})                     # no letter can tell them apart
-    monkeypatch.setattr(search, "MAX_BLOCK", 100)
-    monkeypatch.setattr(search, "spread_streets", lambda links: [sorted(links)])
-    with pytest.raises(ValueError, match="letter tree"):
-        SearchChain(Database(made_up_constants()), "t", "", {f"{c} road": 1 for c in "abcdefghij"})
+        SearchChain(Database(made_up_constants()), {TESTHAM: {Street("long road"): 256}})
+    with pytest.raises(ValueError, match="do not fit"):                                       # no letter can tell them apart
+        SearchChain(Database(made_up_constants()), {TESTHAM: {Street("é" * i + "e" * (4 - i)): 200 for i in range(5)}})
+    with pytest.raises(ValueError, match="needs a town"):
+        SearchChain(Database(made_up_constants()), {})
+    size = lambda entries: MAX_BLOCK // 4 * len(entries)
+    assert [len(b) for b in spread([["a"] * 3, ["b"] * 2, ["c"]], size)] == [3, 3]             # a group stays together
 
 
 def test_country_records_lose_their_links():

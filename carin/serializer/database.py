@@ -10,18 +10,25 @@ soon as its size is known:
     db.fill(a, block_that_names_b)
     db.fill(FRONT_IDS[0x0A], countries)     # start blocks that are never filled stay empty: a header and zeros
     db.add_layer(0, root, {tile_id: tile_box, ...})
+    db.append_layer(AREA_LAYERS[0x16], root, [(box, block), ...])        # tiles that are ready: append them, then add_layer
     carindb = db.build()                    # writes 0x07 and the BLOCK_MAP of 0x12
 
 What cannot be computed is read from a donor disc when the disc is built (`read_constants`): the superblock with its
 RECORD_SIZE_TABLE, the country records of 0x0A, and parameters of 0x07 and of the street tiles. Every block is plain (CF=0).
 As in the plain blocks of the GB CD 21462 (38,100 of them), header byte +7 is 0.
+
+Each layer record of 0x07 ends with four parameters, also that of a layer the disc does not have. Run in the emulator: the
+software draws areas and railways, and takes for each scale the layer made for it, only when the parameters of the absent area
+layers are there too. When those are zero it draws the roads of a 0x16 layer at every scale from 1 km up, and no areas. So a
+disc whose only area layer is 0x16 with roads gets the parameters of its own layers, and a disc with more area layers gets
+those of all 12 records.
 """
 from __future__ import annotations
 
 import re
 import struct
 from dataclasses import dataclass, field
-from typing import Dict, List, Mapping, NamedTuple, Tuple
+from typing import Dict, List, Mapping, NamedTuple, Sequence, Tuple
 
 from carin.parser.iso import CarinVolume, to_carin
 from carin.parser.spatial import (DIR_OFFSET, DIR_RECORD_SIZE, DIR_RECORDS, SpatialIndex, TYPE_CELL, TYPE_DIRECTORY,
@@ -41,6 +48,9 @@ UNMAPPED = (TYPE_GRID, TYPE_CELL)                   # block types without a BLOC
 LAYER_PARAMS = 20                                   # 0x07 layer record: four u16 after BLOCK_ID and root square
 DIR_TAIL = DIR_OFFSET + DIR_RECORDS * DIR_RECORD_SIZE
 STREET_WORDS = (0x54, 0x74)                         # street tile header, after the bbox
+LEVEL_WORDS, NO_LEVEL = 0x60, 0x0020C49B             # in it: metres to the road levels 0x01, 0x02, 0x03; the value for "no such level"
+AREA_LAYERS = {0x14: 5, 0x15: 6, 0x16: 7, 0x1C: 9, 0x1D: 10, 0x1E: 11}       # tile type -> record in 0x07
+ROADS_ONLY = 0x16                                   # the area layer that can stand alone, with roads
 
 Box = Tuple[int, int, int, int]
 
@@ -59,7 +69,7 @@ class DonorConstants:
     directory_head: bytes                           # 0x07 +0x08..+0x13
     layer_params: Tuple[bytes, ...]                 # 0x07, last 8 bytes of each layer record
     directory_tail: bytes                           # 0x07 +0x164 to the end: trailer, POI categories, country record
-    street_words: bytes                             # street tile header +0x54..+0x73, without the BLOCK_IDs in it
+    street_words: bytes                             # street tile header +0x54..+0x73, without BLOCK_IDs and distances to coarse levels
     bibliography: bytes                             # /BIBLIOGR: CD-ID, DB-REL and the software releases
     taken: Tuple[str, ...] = ()
     countries: Mapping[int, CountryRecord] = field(default_factory=dict)     # COUNTRY_ID -> what 0x0A says about it
@@ -90,6 +100,10 @@ def read_constants(vol: CarinVolume, lon: float, lat: float) -> DonorConstants:
     sector = tile >> 8 if tile else next(b.sector for b in vol.walk() if b.type == 0)
     words = bytearray(vol.read_sectors(sector, 1)[slice(*STREET_WORDS)])     # the header is not packed
     struct.pack_into(">II", words, 0, 0, 0)                                  # +0x54 its 0x04 block, +0x58 its 0x03 tile
+    # The distances say where the donor has a coarse road level. Run in the emulator: with them on a disc without such a level the
+    # planner refuses most trips of more than 6 km. NO_LEVEL is what the coarse tiles of the CDs have there; no street tile of the GB CD
+    # has it, so that it works in a street tile is seen in the emulator only.
+    struct.pack_into(">3I", words, LEVEL_WORDS - STREET_WORDS[0], NO_LEVEL, NO_LEVEL, NO_LEVEL)
     struct.pack_into(">I", words, 0x70 - STREET_WORDS[0], 0x00010000)        # as on tiles without a 0x04 block
     params = tuple(d[at + LAYER_PARAMS:at + DIR_RECORD_SIZE]
                    for at in range(DIR_OFFSET, DIR_TAIL, DIR_RECORD_SIZE))
@@ -101,9 +115,10 @@ def read_constants(vol: CarinVolume, lon: float, lat: float) -> DonorConstants:
     return DonorConstants(
         vol.layout, superblock, d[8:DIR_OFFSET], params, d[DIR_TAIL:], bytes(words), bibliography,
         ("block 0x12 (sector 0): 2048 bytes, the BLOCK_MAP and the size of the country list in it are replaced",
-         f"block 0x07 (sector {directory.sector}): +0x08..+0x13, the 4 x u16 parameters of the layers written, "
+         f"block 0x07 (sector {directory.sector}): +0x08..+0x13, the 4 x u16 parameters of the layers written "
+         f"(of all {DIR_RECORDS} records when there are area layers besides {ROADS_ONLY:#x}), "
          f"and +{DIR_TAIL:#x} to the end ({len(d) - DIR_TAIL} bytes)",
-         f"street tile at sector {sector}: header +0x5c..+0x6f (20 bytes)",
+         f"street tile at sector {sector}: header +0x5c and +0x6c (8 bytes)",
          f"/BIBLIOGR: {len(bibliography)} bytes, the CD-ID in it is replaced",
          f"block 0x0A (sector {FRONT_IDS[COUNTRIES] >> 8}): the {COUNTRY_RECORD}-byte record of the map's country, "
          f"without its links"),
@@ -197,24 +212,37 @@ class Database:
     def add_layer(self, index: int, root: Tuple[int, int, int], tiles: Mapping[int, Box]) -> int:
         """Append the 0x09 and 0x08 blocks that lead to `tiles` {BLOCK_ID: box} and list them as layer `index` of 0x07.
 
-        `root` = (x0, y0, side) is one cell, which is enough for a small map. Index 0 is the street layer, 7 is 0x16.
+        `root` = (x0, y0, side) is one cell, which is enough for a small map. Index 0 is the street layer, 4 the coarse road
+        level 0x03; for the area layers see AREA_LAYERS.
         """
         types = {self._types[t] for t in tiles}
         if len(types) != 1:
             raise ValueError("a layer has tiles of one type, and at least one tile")
         if index in self._layers:
             raise ValueError(f"layer {index} is there already")
+        block_type = types.pop()
+        if AREA_LAYERS.get(block_type, index) != index:
+            raise ValueError(f"tiles of type {block_type:#04x} belong to layer {AREA_LAYERS[block_type]}, not {index}")
         cell = self.append(build_cell(root, tiles))
         grid = self.append(build_grid(root[2], [cell]))
-        self._layers[index] = (grid, types.pop(), root)
+        self._layers[index] = (grid, block_type, root)
         return grid
+
+    def append_layer(self, index: int, root: Tuple[int, int, int], tiles: Sequence[Tuple[Box, bytes]]) -> Dict[int, Box]:
+        """Append finished tiles, given with their boxes, and the blocks that lead to them; -> {BLOCK_ID: box}."""
+        boxes = {self.append(data): box for box, data in tiles}
+        self.add_layer(index, root, boxes)
+        return boxes
 
     def _directory(self) -> bytes:
         c = self.constants
         out = bytearray(struct.pack(">IHBB", 0, TYPE_DIRECTORY, 0, 0) + c.directory_head).ljust(DIR_TAIL, b"\0")
+        types = {block_type for _, block_type, _ in self._layers.values()}
+        every = bool(types & set(AREA_LAYERS) - {ROADS_ONLY})             # see the top of this file
+        for index in range(DIR_RECORDS) if every else self._layers:
+            struct.pack_into(">8s", out, DIR_OFFSET + DIR_RECORD_SIZE * index + LAYER_PARAMS, c.layer_params[index])
         for index, (grid, _, (x0, y0, side)) in self._layers.items():
-            struct.pack_into(">I4i8s", out, DIR_OFFSET + DIR_RECORD_SIZE * index,
-                             grid, x0, y0, x0 + side, y0 + side, c.layer_params[index])
+            struct.pack_into(">I4i", out, DIR_OFFSET + DIR_RECORD_SIZE * index, grid, x0, y0, x0 + side, y0 + side)
         return bytes(out + c.directory_tail)
 
     def _superblock(self) -> bytes:
