@@ -5,6 +5,7 @@ script ends with 77 without the package mk4emu is tested in test_mk4emu_dep.py.
 """
 import heapq
 import math
+import subprocess
 import sys
 from pathlib import Path
 
@@ -19,9 +20,12 @@ import invented_map  # noqa: E402
 import osm_disc  # noqa: E402
 import unit_disc  # noqa: E402
 from mk4emu.unit import Frame  # noqa: E402
+from carin.osm.streets import attributes  # noqa: E402
+from tests.poi_fixture import with_poi_blocks  # noqa: E402
 from tests.test_small_disc import made_up_constants  # noqa: E402
 
 ACCEPT = ["unit_disc.py", "--expect", "accepted"]
+needs_a_table = pytest.mark.skipif(sys.version_info < (3, 11), reason="the table of the points of interest is read with tomllib")
 
 
 @pytest.fixture
@@ -38,7 +42,8 @@ def machine(tmp_path, monkeypatch):
 @pytest.mark.parametrize("argv", [[], ["donor.img"], ["donor.img", "unit_disc.py"], ["donor.img", "drawn", "--expect"],
                                   ["donor.img", "drive_route.py", "--town", "TESTHAM"], ["donor.img", "edit_roundtrip.py", "--expect", "x"],
                                   ["donor.img", "ground"], ["donor.img", "--map", "full", "drawn"], ["donor.img", "--map", "full", "--without", "park", "ground"],
-                                  ["donor.img", "--map", "full"], ["donor.img", "--map", "other", *ACCEPT], ["donor.img", "--without", "park", *ACCEPT],
+                                  ["donor.img", "symbols"], ["donor.img", "--map", "full", "symbols"], ["donor.img", "--map", "points", "--without", "slow", "symbols"],
+                                  ["donor.img", "--map", "points", "poi_route.py", "--category", "BANKS"], ["donor.img", "--map", "full"], ["donor.img", "--map", "other", *ACCEPT], ["donor.img", "--without", "park", *ACCEPT],
                                   ["donor.img", "--map", "full", "--without", "roads", *ACCEPT]])
 def test_usage(argv, capsys):
     """A tool without --expect proves nothing."""
@@ -64,7 +69,7 @@ def test_a_donor_that_is_none(machine, monkeypatch, capsys):
 # ---------------------------------------------------------------- the image
 @pytest.fixture(scope="module")
 def constants():
-    return made_up_constants()
+    return with_poi_blocks(made_up_constants(), (11, 12, 14, 20, 22, 23, 37, 39, 41, 44, 46, 47, 48, 51, 57, 61))
 
 
 def test_the_network(tmp_path, constants):
@@ -105,9 +110,9 @@ def test_a_network_that_cannot_be_built(tmp_path, constants):
 
 
 # ---------------------------------------------------------------- the maps of invented_map.py
-def map_without(*things):
-    """The full map without these things, and the names of the roads (source, target) of its banned turns."""
-    data = osm_disc.leave_out(osm_disc.read_extract(invented_map.elements(invented_map.FULL, [t for t in things if t in invented_map.LEAVE])), things)
+def map_without(*things, invented=invented_map.FULL):
+    """The map without these things, and the names of the roads (source, target) of its banned turns."""
+    data = osm_disc.leave_out(osm_disc.read_extract(invented_map.elements(invented, [t for t in things if t in invented_map.LEAVE])), things)
     return data, {(data.graph.roads[b.source].name, data.graph.roads[b.target].name) for b in data.rules}
 
 
@@ -157,12 +162,108 @@ def test_the_lengths_in_the_claims(street, thing, shown, without):
         assert 0 <= km - way(data, street) / 1000 < 0.3
 
 
+def test_the_slow_road():
+    """The two lengths of the claim: over the slow road, and around it. The slow road is class 5 only with its limit."""
+    points = invented_map.POINTS
+    around = points._replace(ways=tuple(w for w in points.ways if w[0] != "puffin"))
+    for invented, km in ((points, 2.1), (around, 3.4)):
+        assert 0 <= km - way(map_without(invented=invented)[0], "Eider Close") / 1000 < 0.3
+    for things, road_class in (((), 5), (("slow",), 4)):
+        data, _ = map_without(*things, invented=points)
+        assert {attributes(r).road_class for r in data.graph.roads if r.name == "Puffin Road"} == {road_class}
+        assert 5 not in {attributes(r).road_class for r in data.graph.roads if r.name != "Puffin Road"}
+
+
+@needs_a_table
+def test_the_points(constants):
+    """What the claims say about the points: where they are listed, which one is of the country, on which side they lie."""
+    table = osm_disc.poi_table("points")
+    assert not next(c.on for c in table.categories if c.code == osm_disc.SPEED_CAMERAS) and osm_disc.poi_table("full") is None
+    data = osm_disc.read_extract(invented_map.elements(invented_map.POINTS), table)
+    pois = {p.name: p for p in osm_disc.build_map(data, constants, osm_disc.PLACE).pois}
+    in_town = {(p.town, p.district): set() for p in pois.values()}
+    for p in pois.values():
+        in_town[p.town, p.district].add(p.name)
+    assert in_town["walrusby", ""] == {"bittern", "walrus hospital"} and in_town["testham", "gullwick"] == {"godwit", "gullwick halt"}
+    assert [p.name for p in pois.values() if p.national] == ["kraken cave"] and [p.name for p in pois.values() if p.category == 48] == ["testham"]
+    assert {name: pois[name].side for name in ("dunlin", "curlew", "avocet", "testham")} == {"dunlin": 0, "curlew": 0, "avocet": 1, "testham": 2}
+    more = osm_disc.read_extract(invented_map.elements(invented_map.CAMERAS), osm_disc.poi_table("cameras")).pois.pois
+    assert sorted(p.category for p in more) == sorted([28, 28, *(p.category for p in pois.values())])
+
+
+def test_an_old_python(monkeypatch):
+    monkeypatch.setattr(osm_disc.sys, "version_info", (3, 10))
+    with pytest.raises(osm_disc.CannotRun, match="3.11"):
+        osm_disc.poi_table("points")
+
+
+def listed(path):
+    """The categories in block 0x07."""
+    image = osm_disc.IsoImage(str(path))
+    data = osm_disc.CarinVolume(image).read_sectors(2, 1)
+    image.close()
+    start, count = osm_disc.struct.unpack_from(">HH", data, 8)
+    return [osm_disc.struct.unpack_from(">H", data, start + 6 * i)[0] for i in range(count)]
+
+
+@needs_a_table
+def test_a_category_taken_off_the_list(tmp_path, constants):
+    path = tmp_path / "a.iso"
+    osm_disc.build_invented(constants, path, "points", ["ground"])
+    everything = listed(path)
+    assert {12, 48} <= set(everything) and 28 not in everything
+    for thing, code in osm_disc.UNLISTED.items():
+        osm_disc.build_invented(constants, path, "points", ["ground", thing])
+        assert listed(path) == [c for c in everything if c != code]
+    with pytest.raises(osm_disc.NotBuilt, match="not in the list"):
+        osm_disc.unlist(path, 12)
+
+
+@needs_a_table
+def test_the_checks_of_the_records(tmp_path, constants):
+    """poi_records.py and road_class5.py, which the claims run on the original discs, on a disc of our own, and on the same one damaged."""
+    path = tmp_path / "a.iso"
+    osm_disc.build_invented(constants, path, "points", ["ground"])
+    good = path.read_bytes()
+
+    def run(program, *options):
+        done = subprocess.run([sys.executable, str(REPO / "evidence" / "checks" / program), str(path), *options], capture_output=True, text=True)
+        assert done.returncode == ("FAIL" in done.stdout), done.stdout + done.stderr
+        return done.stdout
+
+    points, roads = ("poi_records.py", "--national", "1", "--stride", "1"), ("road_class5.py", "--stride", "1")
+    assert "FAIL" not in run(*points) and "FAIL" not in run(*roads)
+    image = osm_disc.IsoImage(str(path))
+    volume = osm_disc.CarinVolume(image)
+    at = {b.type: (volume.parts[0].lba + b.sector) * 2048 for b in volume.walk()}
+    image.close()
+    word = lambda where: osm_disc.struct.unpack_from(">H", good, where)[0]
+    links, flags = at[0x10] + word(at[0x10] + 8 + 16), at[0x06] + word(at[0x06] + 8)
+    towns = at[0x0C] + word(at[0x0C] + 20) + 12 * word(at[0x0C] + 22)
+    damage = {"side": [(links + 8 * i + 7, 1 - good[links + 8 * i + 7]) for i in range(word(at[0x10] + 26)) if good[links + 8 * i + 7] < 2],
+              "in the lists": [(flags + 15, 1 - good[flags + 15])], "0x0C": [(towns + 11, good[towns + 11] ^ 4)]}
+    for what, changes in damage.items():
+        data = bytearray(good)
+        for where, value in changes:
+            data[where] = value
+        path.write_bytes(data)
+        faults = [line for line in run(*points).splitlines() if line.startswith("FAIL")]
+        assert len(faults) == 1 and what in faults[0]
+
+
+@needs_a_table
+@pytest.mark.parametrize("name, without, has, has_not", [
+    ("points", (), {0x06, 0x10, 0x11, 0x15}, set()), ("points", ("pois",), {0x04, 0x15}, {0x06, 0x10, 0x11}), ("cameras", ("rings-listed",), {0x06}, set())])
+def test_an_invented_map_with_points_is_built(tmp_path, constants, name, without, has, has_not):
+    test_an_invented_map_is_built(tmp_path, constants, name, without, has, has_not)
+
+
 @pytest.mark.parametrize("name, without, has, has_not", [
     ("full", (), {0x03, 0x04, 0x14, 0x15, 0x16, 0x1C, 0x1D, 0x1E}, set()), ("full", ("numbers", "coarse"), {0x15}, {0x03, 0x04}),
     ("full", ("ground",), {0x03, 0x04, 0x16}, {0x15}), ("full", ("park", "railway"), {0x15}, set()),
     ("line", ("coarse",), {0x16}, {0x03, 0x04}), ("line", (), {0x03}, {0x04})])
 def test_an_invented_map_is_built(tmp_path, constants, name, without, has, has_not):
-    if name == "full" and "ground" not in without:
+    if name not in ("line", "dense") and "ground" not in without:
         pytest.importorskip("shapely")
     text = osm_disc.build_invented(constants, tmp_path / "a.iso", name, without)
     types = {int(part.split(" x ")[0], 16) for part in text.split(", ")}
@@ -194,14 +295,15 @@ def test_the_dense_map():
 
 # ---------------------------------------------------------------- the tools
 def test_options(tmp_path):
-    track = tmp_path / "t"
+    track = {"TRACK": tmp_path / "t", "EASTWARD": tmp_path / "e"}
     assert osm_disc.tool_options(["--expect", "accepted"], track) == ["--pos", "54.0,2.0", "--expect", "accepted"]
     for given in (["--pos", "1,2"], ["--pos=1,2"]):
         assert osm_disc.tool_options(given, track) == given
-    assert osm_disc.tool_options(["--track", "TRACK", "--town", "TRACK"], track) == ["--track", str(track), "--town", "TRACK"]
+    assert osm_disc.tool_options(["--track", "TRACK", "--town", "TRACK"], track) == ["--track", str(tmp_path / "t"), "--town", "TRACK"]
+    assert osm_disc.tool_options(["--track", "EASTWARD"], track) == ["--track", str(tmp_path / "e")]
 
 
-@pytest.mark.parametrize("tool, module", [("unit_disc.py", "unit_disc"), ("drive_route.py", "unit_tool")])
+@pytest.mark.parametrize("tool, module", [("unit_disc.py", "unit_disc"), ("drive_route.py", "unit_tool"), ("poi_route.py", "unit_tool")])
 def test_the_code_of_the_tool_is_returned(machine, monkeypatch, constants, tool, module):
     seen = []
 
@@ -303,6 +405,30 @@ def test_judge_ground():
     for thing in ("park", "railway", "name"):
         key = "map-name" if thing == "name" else thing
         assert not all(holds for holds, _ in osm_disc.judge_ground(ground_views(), {**less, key: ground_views(stray=True, **{thing: False})}))
+
+
+def symbol_views(*symbols, far=False, stray=False):
+    """Maps with a square at each of these places, at 100 m where it lies and at 200 m and 500 m somewhere; at 1 km only when `far`."""
+    def squares(points):
+        return picture(*(((x - 10, y + k), (x + 8, y + k)) for x, y in points for k in range(-10, 11)))
+
+    centre = invented_map.lonlat(osm_disc.LOOK)[::-1]
+    here = [osm_disc.pixel("map_100m", centre, *invented_map.lonlat(p)) for p in symbols] + ([(60, 180)] if stray else [])
+    some = squares([(30 + 40 * i, 50) for i, _ in enumerate(symbols)])
+    return {"1 km": some if far else picture(), "500 m": some, "200 m": some, "100 m": squares(here)}
+
+
+def test_judge_symbols():
+    ring, petrol, camera = osm_disc.RING, osm_disc.DUNLIN, osm_disc.CAMERA
+    none, rings = symbol_views(), symbol_views(ring)
+    good = {"points": (rings, symbol_views(ring, petrol, far=True)), "none": (none, {}), "unlisted": (none, symbol_views(far=True)),
+            "cameras": (rings, symbol_views(ring, camera, far=True))}
+    checks = osm_disc.judge_symbols(*good.values())
+    assert all(holds for holds, _ in checks), checks
+    for name, wrong in (("points", (none, symbol_views(petrol, far=True))), ("points", (rings, rings)), ("points", (rings, symbol_views(ring, petrol, far=True, stray=True))),
+                        ("points", (symbol_views(ring, petrol), symbol_views(ring, petrol, far=True))), ("unlisted", (rings, none)), ("unlisted", (none, symbol_views(petrol))),
+                        ("cameras", (rings, rings)), ("cameras", (symbol_views(ring, camera), symbol_views(ring, camera))), ("cameras", (rings, symbol_views(ring, petrol)))):
+        assert not all(holds for holds, _ in osm_disc.judge_symbols(*{**good, name: wrong}.values())), (name, wrong)
 
 
 def test_the_names_are_of_one_length():

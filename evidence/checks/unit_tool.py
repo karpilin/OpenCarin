@@ -9,14 +9,14 @@
 The first argument is the tool, the second the disc image, the rest goes to the tool as it is. The tools end
 with 1 when something is missing; this script looks for it first, as unit_disc.py does, and tells "cannot run here" from
 "does not hold". It needs what unit_disc.py needs, the package mk4emu (tools/unit_emulator/requirements.txt) among it. Checks
-that run at the same time do not disturb each other: trace_disc.py and drive_route.py write to a directory of their own, which is removed afterwards, and edit_roundtrip.py runs once at a time for an image.
+that run at the same time do not disturb each other: trace_disc.py, drive_route.py and poi_route.py write to a directory of their own, which is removed afterwards, and edit_roundtrip.py runs once at a time for an image.
 
-Exit codes: 0 the tool ended with 0, 1 it ended with another code (printed), 2 usage, 3 trace_disc.py or drive_route.py ended with
+Exit codes: 0 the tool ended with 0, 1 it ended with another code (printed), 2 usage, 3 trace_disc.py, drive_route.py or poi_route.py ended with
 1, an error, which says nothing about the statement, 77 the check cannot run here (not Linux, mk4emu not installed, no compiler,
 no update CD, no image). edit_roundtrip.py ends with 1 for an error and for a scenario that failed, so there 1 can mean either;
 its output, which stands above the summary, tells which. A reset of the unit by the software is no error but an outcome in which the statement
-does not hold: trace_disc.py and drive_route.py end with 12 then, which gives 1 here (drive_route.py: 0 when "result=reset" is what
---expect asks for), and in edit_roundtrip.py the scenario fails. Without --expect (trace_disc.py, drive_route.py) or --strict (edit_roundtrip.py)
+does not hold: these three end with 12 then, which gives 1 here (drive_route.py and poi_route.py: 0 when "result=reset" is what
+--expect asks for), and in edit_roundtrip.py the scenario fails. Without --expect (trace_disc.py, drive_route.py, poi_route.py) or --strict (edit_roundtrip.py)
 the exit code of a tool proves little, so that option is required here.
 A result is "run in the emulator", never "run on a unit".
 """
@@ -40,7 +40,7 @@ except ImportError as e:
 from run_disc import RESET_CODE  # noqa: E402  (unit_disc has put tools/unit_emulator on sys.path)
 from unit_firmware import locked, work_dir  # noqa: E402
 
-PROOF = {"trace_disc.py": "--expect", "drive_route.py": "--expect", "edit_roundtrip.py": "--strict"}
+PROOF = {"trace_disc.py": "--expect", "drive_route.py": "--expect", "poi_route.py": "--expect", "edit_roundtrip.py": "--strict"}
 
 
 def run(tool: str, image: Path, options: Sequence[str], iso: Path, work: Path) -> int:

@@ -5,7 +5,7 @@
       "partial": 17,
       "refuted": 2,
       "unknown": 3,
-      "verified": 83
+      "verified": 84
     },
     "CODEC": {
       "hypothesis": 0,
@@ -19,21 +19,21 @@
       "partial": 27,
       "refuted": 5,
       "unknown": 1,
-      "verified": 72
+      "verified": 79
     },
     "GEO": {
       "hypothesis": 3,
       "partial": 12,
       "refuted": 1,
       "unknown": 2,
-      "verified": 28
+      "verified": 30
     },
     "ROAD": {
       "hypothesis": 3,
       "partial": 29,
       "refuted": 8,
       "unknown": 2,
-      "verified": 18
+      "verified": 19
     },
     "TMC": {
       "hypothesis": 1,
@@ -1154,6 +1154,16 @@
       "has_proof": false,
       "id": "ARCH-0107",
       "status": "hypothesis"
+    },
+    {
+      "area": "ARCH",
+      "discs": [
+        "21462",
+        "21425"
+      ],
+      "has_proof": true,
+      "id": "ARCH-0108",
+      "status": "verified"
     },
     {
       "area": "CODEC",
@@ -2352,6 +2362,55 @@
       "status": "verified"
     },
     {
+      "area": "FW",
+      "discs": [],
+      "has_proof": true,
+      "id": "FW-0107",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [],
+      "has_proof": true,
+      "id": "FW-0108",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [],
+      "has_proof": true,
+      "id": "FW-0109",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [],
+      "has_proof": true,
+      "id": "FW-0110",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [],
+      "has_proof": true,
+      "id": "FW-0111",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [],
+      "has_proof": true,
+      "id": "FW-0112",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [],
+      "has_proof": true,
+      "id": "FW-0113",
+      "status": "verified"
+    },
+    {
       "area": "GEO",
       "discs": [
         "21708"
@@ -2757,6 +2816,26 @@
       "has_proof": false,
       "id": "GEO-0046",
       "status": "partial"
+    },
+    {
+      "area": "GEO",
+      "discs": [
+        "21462",
+        "21425"
+      ],
+      "has_proof": true,
+      "id": "GEO-0047",
+      "status": "verified"
+    },
+    {
+      "area": "GEO",
+      "discs": [
+        "21462",
+        "21425"
+      ],
+      "has_proof": true,
+      "id": "GEO-0048",
+      "status": "verified"
     },
     {
       "area": "ROAD",
@@ -3238,6 +3317,16 @@
       ],
       "has_proof": true,
       "id": "ROAD-0060",
+      "status": "verified"
+    },
+    {
+      "area": "ROAD",
+      "discs": [
+        "21462",
+        "21729"
+      ],
+      "has_proof": true,
+      "id": "ROAD-0061",
       "status": "verified"
     },
     {

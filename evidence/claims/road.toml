@@ -802,3 +802,27 @@ cmd = "cargo run --release --quiet --manifest-path tools/discverify/Cargo.toml -
 needs = ["HIGH_2019_13092018_POI_20210715.iso"]
 disc = "21735"
 timeout_s = 900
+
+[[claim]]
+id = "ROAD-0061"
+statement = "Road class 5 is that of slow streets: on CD 21462 and DVD 21729 every class 5 segment of the sampled 0x00 tiles has a speed category (+0x0A bits 0-4) from 1 to 5, less than 0.5 % of the length of class 4 has one, and around Chislehurst no class 4 segment has one while at least 99 % of class 5 has category 5."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#31-road-classes", "docs/carindb/03-road-network.md#67-types-0x000x03--road-graph-routing-2026-09-28"]
+source = "own"
+notes = "Category 5 is that of 20 mph or 30 km/h (ROAD-0009, partial). Sample: every 40th tile of 21462 (1,028 km of class 5; 22.7 of 9,000 km of class 4 have such a category) and every 200th of 21729 (8,305 km; 1.8 of 11,733 km). Box 51.377 to 51.458 north, 0.011 to 0.139 east, whole tiles: 83.0 of 83.0 km of class 5 with category 5 and 0 of 618 km of class 4 on 21462, 173.8 of 174.6 km and 0 of 686 km on 21729. Outside Britain category 2 is frequent in class 5. Run once each, not a check, every 100th tile of the other CDs of 2013/14: all of class 5 has such a category everywhere; of class 4 at most 0.2 %, but 2.5 % on the CD of Greece and Italy. ROAD-0014 (partial) names the classes only roughly. What the software does with class 5: FW-0113."
+[claim.scope]
+discs = ["21462", "21729"]
+db_rel = [34]
+units = []
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/road_class5.py dataset/GBR_IR_13_14.img --stride 40 --box 0.011,51.377,0.139,51.458"
+needs = ["GBR_IR_13_14.img"]
+disc = "21462"
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/road_class5.py dataset/NAV_DB_21729.ISO --stride 200 --least 99 --box 0.011,51.377,0.139,51.458"
+needs = ["NAV_DB_21729.ISO"]
+disc = "21729"
+timeout_s = 600

@@ -2772,3 +2772,27 @@ notes = "Inferred without the image. 21734 shows what the changed 21735 shows an
 discs = []
 db_rel = [34]
 units = []
+
+[[claim]]
+id = "ARCH-0108"
+statement = "On CDs 21462 and 21425 section 3 of 0x0C (categories of a town) and of 0x0A (categories of a country) is followed by one more 12-byte record that the section descriptor does not count: ten zeros and, at +0x0A, the end of the last list of brands."
+status = "verified"
+docs = ["docs/carindb/01-architecture.md#442-poi-index-of-a-city-0x0c-sections-3-and-5", "docs/carindb/14-osm-disc.md#32-points-of-interest"]
+source = "own"
+notes = "All 643 and 174 blocks 0x0C, and the only 0x0A block of each CD. The brands of a category run up to the BRANDS offset of the next section 3 record, so the last category needs this record. The end is that of section 5; where a block has no section 5 (two blocks on 21462, and 0x0A) it is the end of the record itself. What the software does without the record was not tried. ARCH-0050 describes the two sections on other discs and does not mention it. Run once each, not a check: the same on the other CDs of 2013/14 in the dataset; the Middle East CD has no section 3 in 0x0A."
+[claim.scope]
+discs = ["21462", "21425"]
+db_rel = [34]
+units = []
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/poi_records.py dataset/GBR_IR_13_14.img --national 240"
+needs = ["GBR_IR_13_14.img"]
+disc = "21462"
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/poi_records.py dataset/BNL_13_14.img --national 247"
+needs = ["BNL_13_14.img"]
+disc = "21425"
+timeout_s = 600

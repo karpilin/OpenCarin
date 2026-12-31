@@ -24,6 +24,20 @@ Testham, Gullwick. The ground is a built-up area of 9 x 9 km, a park, a railway 
 
 LINE is one main road of 36 km, 18 km to either side of the car, with a short street every kilometre. Badger Row is 10 km west of the car.
 
+POINTS is FULL with points of interest (POIs) and a slow road. A POI stands 20 m beside its road, which says to which side it belongs.
+Distances are along the road, from the car:
+
+    petrol stations    Dunlin 350 m east, Avocet 650 m west, Curlew 1500 m east (Testham); Godwit in Gullwick; Bittern in Walrusby
+    a town centre      six shops and the like around the car, so Testham gets its ring on the map there
+    one town only      Walrus Hospital in Walrusby, the station Gullwick Halt in Gullwick, a part of Testham
+    of the country     Kraken Cave, an attraction with a Wikidata tag; Sand Castle is one without it
+    besides            Gannet Park, which FULL has too
+
+Puffin Road, 1.2 km from Quarry Highway to the south, has a limit of 20 mph. Eider Close lies at its end, and at the end of Guillemot Road,
+which begins 650 m farther east and makes the way 1.3 km longer.
+
+CAMERAS is POINTS with two speed cameras on Quarry Highway, 300 m west and 300 m east of the car.
+
 DENSE is a main road of the same length in the middle of a grid of streets without names, one every 100 m, 1.5 km to either side.
 Badger Row and Walrus Way are short streets at its north edge, 18 and 36 km from the west end.
 """
@@ -105,6 +119,26 @@ FULL = Invented(
     bans=(("no_left_turn", "main200", (300, 0), "otter"), ("no_right_turn", "main300", (300, 0), "otter"),
           ("no_left_turn", "main1100", "magpie", "raven"), ("no_right_turn", "main1350", "magpie", "raven")))
 
+# ---------------------------------------------------------------- with points of interest, and a slow road
+def _poi(x: float, y: float, name: str, key: str, value: str, **tags) -> Tuple[Point, dict]:
+    return (x, y), {key: value, "name": name, **tags}
+
+
+POINTS = FULL._replace(
+    ways=(*FULL.ways,
+          ("puffin", ((700, 0), (700, -1200)), street("Puffin Road", maxspeed="20 mph")),
+          ("guillemot", ((1350, 0), (1350, -1200), (700, -1200)), {"highway": "tertiary", "name": "Guillemot Road"}),
+          ("eider", ((700, -1200), (600, -1300)), street("Eider Close"))),
+    nodes=(*FULL.nodes,
+           _poi(350, 20, "Dunlin", "amenity", "fuel", brand="Petrel"), _poi(-650, -20, "Avocet", "amenity", "fuel", brand="Petrel"),
+           _poi(1500, 20, "Curlew", "amenity", "fuel"), _poi(-980, 1450, "Godwit", "amenity", "fuel"), _poi(-2000, 20, "Bittern", "amenity", "fuel"),
+           _poi(-200, -20, "Testham Mail", "amenity", "post_office"), _poi(-150, 20, "Seal Inn", "amenity", "pub"),
+           _poi(-100, -20, "Heron Chemist", "amenity", "pharmacy"), _poi(-60, 20, "Plaice Bank", "amenity", "bank"),
+           _poi(100, -20, "Gannet Grocer", "shop", "supermarket"), _poi(260, -20, "Kipper Kitchen", "amenity", "restaurant"),
+           _poi(-2320, -200, "Walrus Hospital", "amenity", "hospital"), _poi(-1020, 1600, "Gullwick Halt", "railway", "station"),
+           _poi(550, 1220, "Kraken Cave", "tourism", "attraction", wikidata="yes"), _poi(220, -200, "Sand Castle", "tourism", "attraction")))
+CAMERAS = POINTS._replace(nodes=(*POINTS.nodes, ((-300, 8), {"highway": "speed_camera"}), ((300, 8), {"highway": "speed_camera"})))
+
 # ---------------------------------------------------------------- the long maps
 HALF, ROWS, STEP = 18_000, 15, 100               # metres to either end; streets on either side of the main road; metres between them
 _BENDS = [(x, 150 * (x // 1000 % 2)) for x in range(-HALF, HALF + 1, 1000)]
@@ -126,7 +160,7 @@ def _grid() -> Iterator[Tuple[str, Tuple[Point, ...], dict]]:
 
 LINE = Invented(ways=(("main", tuple(_BENDS), MAIN), *_side_streets()))
 DENSE = Invented(ways=tuple(_grid()))
-MAPS = {"full": FULL, "line": LINE, "dense": DENSE}
+MAPS = {"full": FULL, "points": POINTS, "cameras": CAMERAS, "line": LINE, "dense": DENSE}
 
 # ---------------------------------------------------------------- as an Overpass answer
 LEAVE = {                                        # what can be missing: does this way, tags and point stay?
@@ -136,6 +170,7 @@ LEAVE = {                                        # what can be missing: does thi
     "park": lambda key, tags: None if key == "park" else tags,
     "railway": lambda key, tags: None if key == "railway" else tags,
     "map-name": lambda key, tags: None if tags.get("name") == "Foxhole" else tags,
+    "slow": lambda key, tags: {k: v for k, v in tags.items() if k != "maxspeed"},
 }
 
 

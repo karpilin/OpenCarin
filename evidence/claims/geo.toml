@@ -858,3 +858,51 @@ notes = "Inferred from position only: the TPD tree of the image has the category
 discs = ["21735"]
 db_rel = [34]
 units = []
+
+[[claim]]
+id = "GEO-0047"
+statement = "On CDs 21462 and 21425 the u16 at +0x0E of a 0x06 record is 1 on exactly the points of interest that are in the category lists of the countries (0x0A section 3), 240 and 247 of them, and 0 on all others."
+status = "verified"
+docs = ["docs/carindb/02-geo.md#8.1", "docs/carindb/14-osm-disc.md#32-points-of-interest"]
+source = "own"
+notes = "All 466,364 and 195,687 records of 0x06, compared by POI_ID. Of the 256 records with 1 on 21425 some have the same POI_ID, so there are 247 points. GEO-0022 does not assert this field. Run once each, not a check: the same holds on the CDs 21426, 21429 and the other CDs of 2013/14 in the dataset, except the Middle East CD, which has no country lists and no record with 1."
+[claim.scope]
+discs = ["21462", "21425"]
+db_rel = [34]
+units = []
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/poi_records.py dataset/GBR_IR_13_14.img --national 240"
+needs = ["GBR_IR_13_14.img"]
+disc = "21462"
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/poi_records.py dataset/BNL_13_14.img --national 247"
+needs = ["BNL_13_14.img"]
+disc = "21425"
+timeout_s = 600
+
+[[claim]]
+id = "GEO-0048"
+statement = "On CDs 21462 and 21425 the u16 at +6 of a section 4 record of 0x10 (the link of a point of interest to a segment) is the side of the segment on which the point lies, seen from its start node to its end node: 0 left, 1 right."
+status = "verified"
+docs = ["docs/carindb/02-geo.md#8.1.1", "docs/carindb/14-osm-disc.md#32-points-of-interest"]
+source = "own"
+notes = "Every 60th 0x10 block: 10,052 of 10,082 (99.7 %) and 4,284 of 4,334 (98.8 %) of the judged points lie on the side the value says; the check asks for 98 %. Judged are points with one link and side 0 or 1 that lie more than 1.2 m off a straight piece of the segment, because positions in a tile are steps of 0.8 m; the exceptions were not looked at. A third value, 2, stands on 1,058 and 428 of the sampled links; half of those points lie within 0.5 m of the line on 21462. Run once each, not a check: at least 99 % on five other CDs of 2013/14 and on the Middle East CD; on three CDs (Greece/Italy, Scandinavia, Spain/Portugal) the tile parser stopped at a tile it does not know, so they say nothing."
+[claim.scope]
+discs = ["21462", "21425"]
+db_rel = [34]
+units = []
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/poi_records.py dataset/GBR_IR_13_14.img --national 240"
+needs = ["GBR_IR_13_14.img"]
+disc = "21462"
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/poi_records.py dataset/BNL_13_14.img --national 247"
+needs = ["BNL_13_14.img"]
+disc = "21425"
+timeout_s = 600

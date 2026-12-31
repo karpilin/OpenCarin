@@ -2503,3 +2503,207 @@ kind = "check"
 cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map dense --without coarse drive_route.py --pos 54.0,1.7260 --country 'UNITED KINGDOM' --town TESTHAM --street 'BADGER ROW' --expect result=no-route --expect 'town=TESTHAM' --expect 'street=BADGER ROW' --expect route_km=20 --expect traps=0"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 timeout_s = 900
+
+[[claim]]
+id = "FW-0107"
+statement = "Run in the emulator, the V32 software accepts, without a processor exception, a CD image with a newly written database that has the blocks of points of interest 0x06, 0x10 and 0x11 besides those of FW-0096, all plain, also when the car stands outside its map."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/carindb/14-osm-disc.md#32-points-of-interest"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map points: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with its table of categories and with CD 21462 as the donor of constants. scope.discs is empty because the disc under test is none of the known discs. The map has 17 points in 12 categories. The check reads the image back and ends with an error when it holds another type or a packed block. FW-0096 is the same without points and stays as it is. ARCH-0050 is about a point index written by hand for another unit and DB-REL 22. Run once, not a check: the map of Chislehurst with 1,874 points in 36 categories is accepted and drawn at 51.417,0.075. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points unit_disc.py --expect accepted"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points unit_disc.py --pos 51.5074,-0.1278 --expect accepted"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+
+[[claim]]
+id = "FW-0108"
+statement = "Run in the emulator, the V32 software offers for the surroundings of the car the categories of points of interest that are listed in 0x07, for a town or a district those of its section 3 records in 0x0C, and for the country those of section 3 of 0x0A."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/carindb/14-osm-disc.md#32-points-of-interest"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map points: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with its table of categories and with CD 21462 as the donor of constants. scope.discs is empty because the disc under test is none of the known discs. Around the car it offers all 12 categories, one of them (PARKS AND GARDENS) in two groups. When 12 is taken off the list in 0x07 and nothing else is changed, PETROL STATIONS is not offered around the car any more, but still in WALRUSBY, with its entry. TESTHAM has no HOSPITAL and does not offer it, WALRUSBY has one and does; the district GULLWICK offers its own two. For the country, the one category with a point in the country's list is offered; that this comes from 0x0A follows from what is on the disc, no second disc was made for it. The groups and the names of the categories are the software's, the disc has empty names. Without an entry a group is grey and the knob passes over it. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points poi_route.py --expect result=chosen --expect groups=7 --expect 'offered=PETROL STATIONS | CITY CENTRE; RAILWAY STATION | BANKS; CHEMIST; HOSPITAL; POST OFFICES; SHOPPING CENTRES | RESTAURANTS | PARKS AND GARDENS | PARKS AND GARDENS; PLACES OF INTEREST | ENTERTAINMENT' --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points --without petrol-listed poi_route.py --expect result=chosen --expect groups=6 --expect 'offered=CITY CENTRE; RAILWAY STATION | BANKS; CHEMIST; HOSPITAL; POST OFFICES; SHOPPING CENTRES | RESTAURANTS | PARKS AND GARDENS | PARKS AND GARDENS; PLACES OF INTEREST | ENTERTAINMENT' --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points --without petrol-listed poi_route.py --from destination --town WALRUSBY --country 'UNITED KINGDOM' --category 'PETROL STATIONS' --expect result=chosen --expect 'list=BITTERN, QUARRY HIGHWAY' --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points poi_route.py --from destination --town TESTHAM --country 'UNITED KINGDOM' --expect result=chosen --expect 'offered=PETROL STATIONS | CITY CENTRE; RAILWAY STATION | BANKS; CHEMIST; POST OFFICES; SHOPPING CENTRES | RESTAURANTS | PARKS AND GARDENS | PARKS AND GARDENS; PLACES OF INTEREST | ENTERTAINMENT' --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points poi_route.py --from destination --town WALRUSBY --country 'UNITED KINGDOM' --expect result=chosen --expect 'offered=PETROL STATIONS | HOSPITAL' --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points poi_route.py --from destination --town GULLWICK --country 'UNITED KINGDOM' --expect result=chosen --expect 'offered=PETROL STATIONS | RAILWAY STATION' --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points poi_route.py --from country --town TESTHAM --country 'UNITED KINGDOM' --expect result=chosen --expect groups=1 --expect 'offered=PLACES OF INTEREST' --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+
+[[claim]]
+id = "FW-0109"
+statement = "Run in the emulator, points of interest from newly written 0x06, 0x10 and 0x11 blocks can be chosen in the V32 software from the list around the car, from that of a town, of a district and of the country, and by spelling the name, and each gets a route to the street it is linked to."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/carindb/14-osm-disc.md#32-points-of-interest"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map points: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with its table of categories and with CD 21462 as the donor of constants. scope.discs is empty because the disc under test is none of the known discs. Around the car the five petrol stations stand with town and distance, the nearest first. The distances are those in a straight line (350, 650, 1500, 1760 and 2000 m), shown a little too short. The order is not strictly that of the figures shown: from 380 m farther west one with 1.6 km stood before one with 1.5 km (seen once). The page of the destination names country, town, street and point. CURLEW is reached with 1.7 km, 1.5 km along the main road, BITTERN with 2.4 km, 2.0 km along it: the length on the page is all that is checked, not the line of the route, and the end is that of the segment, not the point. A town's list has every point of the town and its districts; the country's list only the one marked as national. Run once each, not a check: on the map of Chislehurst six such routes, and the list of a district (PETTS WOOD). Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points poi_route.py --category 'PETROL STATIONS' --pick CURLEW --route --expect result=route --expect 'list=DUNLIN, TESTHAM, NOWHERE 0.3 km; AVOCET, TESTHAM, NOWHERE 0.6 km; CURLEW, TESTHAM, NOWHERE 1.4 km; GODWIT, TESTHAM, NOWHERE 1.7 km; BITTERN, WALRUSBY, NOWHERE 1.9 km' --expect 'destination_page=UNITED KINGDOM; TESTHAM; QUARRY HIGHWAY; CURLEW' --expect route_km=1.7 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points poi_route.py --category 'PETROL STATIONS' --pick 'BITTERN;WALRUSBY' --route --expect result=route --expect 'destination_page=UNITED KINGDOM; WALRUSBY; QUARRY HIGHWAY; BITTERN' --expect route_km=2.4 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points poi_route.py --from destination --town WALRUSBY --country 'UNITED KINGDOM' --category HOSPITAL --pick 'WALRUS HOSPITAL' --route --expect result=route --expect 'list=WALRUS HOSPITAL, HIGH STREET' --expect 'destination_page=UNITED KINGDOM; WALRUSBY; HIGH ST.; WALRUS HOSPITAL' --expect route_km=2.9 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points poi_route.py --from destination --town GULLWICK --country 'UNITED KINGDOM' --category 'RAILWAY STATION' --pick 'GULLWICK HALT' --route --expect result=route --expect 'destination_page=UNITED KINGDOM; GULLWICK; GULL LA.; GULLWICK HALT' --expect route_km=3 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points poi_route.py --from destination --town TESTHAM --country 'UNITED KINGDOM' --category 'PETROL STATIONS' --pick CURLEW --spell --route --expect result=route --expect 'destination_page=UNITED KINGDOM; TESTHAM; QUARRY HIGHWAY; CURLEW' --expect route_km=1.7 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points poi_route.py --from country --town TESTHAM --country 'UNITED KINGDOM' --category 'PLACES OF INTEREST' --pick 'KRAKEN CAVE' --route --expect result=route --expect 'list=KRAKEN CAVE, TESTHAM, NOWHERE' --expect 'destination_page=UNITED KINGDOM; TESTHAM; HARBOUR RD.; KRAKEN CAVE' --expect route_km=2.9 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+
+[[claim]]
+id = "FW-0110"
+statement = "Run in the emulator, the V32 software says at the end of a drive to a point of interest on which side it lies, and gets it right from both directions: the same petrol station is announced on the left when the car comes from the west and on the right when it comes from the east."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/carindb/14-osm-disc.md#32-points-of-interest"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map points: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with its table of categories and with CD 21462 as the donor of constants. scope.discs is empty because the disc under test is none of the known discs. The point has side 0 in section 4 of 0x10 (GEO-0048). The check compares the word numbers of the voice file: the runs differ in the last word only, 52 and 53. The transcripts that come with the package mk4emu call them \"the left\" and \"the right\", after 167 216 59, \"you have arrived\", \"the destination is\", \"to\"; nobody listened. Whether the software takes the side from the field or from the position beside the street is not shown, both say the same here. Run once each, not a check: on the map of Chislehurst a drive of 1.8 km ended with left and one of 2.0 km with right, both true. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points poi_route.py --category 'PETROL STATIONS' --pick DUNLIN --track EASTWARD --streets --speed 30 --expect result=driven --expect 'words=174 176 90 177 178 181; 216 191; 167 216 59 52' --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points poi_route.py --category 'PETROL STATIONS' --pick DUNLIN --track WESTWARD --streets --speed 30 --expect result=driven --expect 'words=174 176 90 177 178 181; 216 191; 167 216 59 53' --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+
+[[claim]]
+id = "FW-0111"
+statement = "Run in the emulator, the V32 software draws of the points of interest in 0x06, unasked, only the rings of category 48, at 100 m, 200 m and 500 m and not at 1 km; the symbols of another category are drawn once its list was opened; and when 48 is used in 0x06 but not listed in 0x07, no symbol of any category is drawn at 100 m to 500 m."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/carindb/14-osm-disc.md#32-points-of-interest"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map points: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with its table of categories and with CD 21462 as the donor of constants. scope.discs is empty because the disc under test is none of the known discs. Four discs are compared pixel by pixel: the map with points, without them, with 48 taken off the list in 0x07, and with category 28 as well (FW-0112). At 100 m the ring and the petrol station PETROL STATIONS was opened for lie at their places and nothing else changes; at the coarser scales the check only asks that something changes, because labels move and symbols close together are left out. With 48 not listed the petrol stations are still drawn at 1 km. Other scales and other categories are not checked. Run once, not a check: the same on the map of Chislehurst and on CD 21462, for petrol stations, restaurants and shops. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points symbols"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+
+[[claim]]
+id = "FW-0112"
+statement = "Run in the emulator, the V32 software has no speed cameras in category 28: it offers the category as MILITARY BASE, draws a symbol for its points only after that list was opened, and says the same words on a drive with guidance past two of them as without them."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#32-points-of-interest", "docs/carindb/01-architecture.md#42-0x07--country-info-sector-3-4-sectors-uncompressed"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map cameras: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with its table of categories and with CD 21462 as the donor of constants. scope.discs is empty because the disc under test is none of the known discs. It is the map of FW-0107 with two speed cameras on the main road, filed under 28, which the table of the build tool has switched off, and with 28 in the list of 0x07. The drive is that of FW-0110; the check compares the words, not the pictures on the way. The symbol shows a tank (read by eye). That 28 has no symbol, as earlier notes said, is wrong: it is not drawn unasked. GEO-0046 (partial) takes the records of category 28 in a changed DVD image for speed cameras; that is about where those points lie, this about what V32 makes of them. The CDs of 2013/14 neither list nor use 28 as far as CD 21462 shows. Warnings by other means, such as the third-party data on DVDs, are not part of this. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map cameras poi_route.py --expect result=chosen --expect 'offered=PETROL STATIONS | CITY CENTRE; RAILWAY STATION | BANKS; CHEMIST; HOSPITAL; MILITARY BASE; POST OFFICES; SHOPPING CENTRES | RESTAURANTS | PARKS AND GARDENS | PARKS AND GARDENS; PLACES OF INTEREST | ENTERTAINMENT' --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points symbols"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map cameras poi_route.py --category 'PETROL STATIONS' --pick DUNLIN --track EASTWARD --streets --speed 30 --expect result=driven --expect 'words=174 176 90 177 178 181; 216 191; 167 216 59 52' --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points poi_route.py --category 'PETROL STATIONS' --pick DUNLIN --track EASTWARD --streets --speed 30 --expect result=driven --expect 'words=174 176 90 177 178 181; 216 191; 167 216 59 52' --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+
+[[claim]]
+id = "FW-0113"
+statement = "Run in the emulator, the V32 software plans around a street of road class 5: with a short cut of 1.2 km in class 5 it shows 3.4 km, with the same street in class 4 it shows 2.1 km."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#31-road-classes", "docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map points: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with its table of categories and with CD 21462 as the donor of constants. scope.discs is empty because the disc under test is none of the known discs. The street is Puffin Road with a limit of 20 mph, which the builder writes as class 5 with the speed byte 0x85; without the limit it is class 4 with the usual byte, so class and speed value change together here. The way round is 1.3 km longer, over a primary and a tertiary road. The two lengths are up to 0.3 km more than those measured on the made-up roads. The length on the page is all that is checked, not the line of the route. How long a way round may be before the software takes the street is not known; run once, not a check: on CD 21462, with only the class of one street changed from 5 to 4 by a patch, five of seven trips became shorter, and the speed byte alone changed none. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'EIDER CLOSE' --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=EIDER CLOSE' --expect route_km=3.4 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points --without slow drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'EIDER CLOSE' --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=EIDER CLOSE' --expect route_km=2.1 --expect traps=0"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 600
