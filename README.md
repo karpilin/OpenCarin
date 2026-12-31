@@ -145,7 +145,7 @@ Before diving into code, browse the published visual documentation or consult th
 │   ├── export/              # GeoPackage / GeoJSON / OSM exporters
 │   ├── firmware/            # Firmware extractors and disassemblers
 │   ├── common/              # Helpers shared by the groups above
-│   ├── unit_emulator/       # Runs the V32 software of the RoadRunner unit on a disc image (C, Python)
+│   ├── unit_emulator/       # Runs the V32 software of the RoadRunner unit on a disc image (Python; emulator: package mk4emu)
 │   └── evidence/            # Rust runner for the evidence registry
 ├── evidence/                # Evidence registry: claims, status and proof (single source of truth)
 ├── legacy/superseded/       # Retired code kept for history

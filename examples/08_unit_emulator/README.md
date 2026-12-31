@@ -6,8 +6,8 @@ was **run in the emulator, not on a unit**; emulated times say nothing about a u
 
 ## Run it
 
-Needs the tool as in `tools/unit_emulator/README.md` (Linux or its Docker image, `make -C tools/unit_emulator`), the BMW V32
-update CD and the disc `GBR_IR_13_14.img` (CD-ID 21462):
+Needs the tool as in `tools/unit_emulator/README.md` (Linux or its Docker image, with the package mk4emu:
+`pip install -r tools/unit_emulator/requirements.txt`), the BMW V32 update CD and the disc `GBR_IR_13_14.img` (CD-ID 21462):
 
 ```
 python examples/08_unit_emulator/trip.py dataset/GBR_IR_13_14.img

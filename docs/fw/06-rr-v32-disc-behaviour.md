@@ -6,7 +6,7 @@
 ## 1. How the results were obtained
 
 [`tools/unit_emulator`](../../tools/unit_emulator/README.md) runs the unmodified V32 software of the RoadRunner (BMWC01S, from
-`NAV_SW(v32).iso`) from power-on to the map, a route and its guidance, with a disc image in the drive. The tools around it change single
+`NAV_SW(v32).iso`) from power-on to the map, a route and its guidance, with a disc image in the drive. The emulator is [mk4emu](https://github.com/karpilin/mk4emu), a project of its own. The tools around it change single
 bytes of the image while they are read, log what the software asks the database for, work the knob, and compare pictures by digest. Texts
 on the screen were read by eye once. The [`07_firmware_emulator`](../../examples/07_firmware_emulator) of the older chapters is something
 else: it executes single functions.
@@ -14,7 +14,7 @@ else: it executes single functions.
 The machine around the software was inferred from its drivers, and some values are invented, among them the speed of the processor, the
 drive latencies and the car's sensors; the README of the tool lists them. So emulated times say nothing about a unit, and an accepted image says
 nothing about a burned disc: medium, copy protection and read errors do not exist here. The emulated drive goes by the size of the image: above what a CD can hold it
-reports a DVD, else a CD. The checks of the claims were run with the emulator files of commit b30e46b of its home project; what was measured only with earlier files is marked in the notes of the claims and in the README of the tool. Where no place is named, the car stands at 51.3905,0.1050 (St Mary Cray, Kent) for 21462 and 21729, and for the
+reports a DVD, else a CD. The checks of the claims were run with mk4emu v0.1.0. Other numbers, here and in the notes of the claims, can come from the version just before it or, where that is said, from an earlier one (README of the tool, "Stored numbers"). Where no place is named, the car stands at 51.3905,0.1050 (St Mary Cray, Kent) for 21462 and 21729, and for the
 other discs at a city inside their coverage, which the commands of the claim give. The CD is 21462 (`/carindb`, unit 2048), the DVD 21729 (`DB_0` + `DB_1`, unit 512), unless another disc is named.
 
 ## 2. What the software requires before it accepts a disc
@@ -137,18 +137,19 @@ A distance alone is no route: with the car in Berlin and the British CD the page
 
 ## 7. Commands
 
-The commands of the claims are in `evidence/claims/firmware.toml`. They need Linux, a C compiler, the update CD and the image. The measurements without a claim:
+The commands of the claims are in `evidence/claims/firmware.toml`. They need Linux, make, a C compiler, the update CD and the image, and fetch mk4emu with git. The measurements without a claim:
 
 ```sh
-uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file @SUPERBLOCK:0x1A=0011 --expect accepted --expect-map no
-uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file @SUPERBLOCK:0x1A=0017 --expect accepted --expect-same-as-unpatched
-uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --rename /carindb=xarindb --expect refused
-uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --rename /DB/DB_0=XB_0 --expect refused
+REQ=tools/unit_emulator/requirements.txt
+uv run --with-requirements $REQ python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file @SUPERBLOCK:0x1A=0011 --expect accepted --expect-map no
+uv run --with-requirements $REQ python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file @SUPERBLOCK:0x1A=0017 --expect accepted --expect-same-as-unpatched
+uv run --with-requirements $REQ python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --rename /carindb=xarindb --expect refused
+uv run --with-requirements $REQ python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --rename /DB/DB_0=XB_0 --expect refused
 # scale:1 = 2 km, scale:4 = 20 km, scale:9 = 1000 km; the same with dataset/NAV_DB_21729.ISO
-uv run python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --step scale:1 --expect '1=08 09 15'
-uv run python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --step scale:4 --expect '1=08 09 14 1C'
-uv run python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --step scale:9 --expect '1=08 09 1E'
-uv run python evidence/checks/unit_tool.py drive_route.py dataset/GBR_IR_13_14.img --pos 52.52,13.40 \
+uv run --with-requirements $REQ python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --step scale:1 --expect '1=08 09 15'
+uv run --with-requirements $REQ python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --step scale:4 --expect '1=08 09 14 1C'
+uv run --with-requirements $REQ python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --step scale:9 --expect '1=08 09 1E'
+uv run --with-requirements $REQ python evidence/checks/unit_tool.py drive_route.py dataset/GBR_IR_13_14.img --pos 52.52,13.40 \
     --country 'UNITED KINGDOM' --town DARTFORD --expect result=no-route --expect route_km=926
 ```
 
