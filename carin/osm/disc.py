@@ -1,25 +1,35 @@
 """Road graph + constants of a donor disc -> a whole small map disc: `/carindb` and the image around it."""
 from __future__ import annotations
 
+import math
 import zlib
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from carin.parser.iso import to_carin
-from carin.serializer.database import SECTOR, Database, DonorConstants, bibliography_with_id
+from carin.serializer.database import AREA_LAYERS, SECTOR, Box, Database, DonorConstants, bibliography_with_id
 from carin.serializer.iso9660 import build_iso
-from carin.serializer.scale_layer import build_scale_layer
-from carin.serializer.search import Link, SearchChain
+from carin.serializer.numbers import NUMBERS, envelope, number_block, number_block_size, numbered_header
+from carin.serializer.scale_layer import build_scale_layer, line_count
+from carin.serializer.search import MAX_LINKS, Link, SearchChain, Street, Town, fitting
 
-from .graph import RoadGraph
-from .streets import (Key, Place, StreetTile, TileGrid, build_street_tiles, disc_text, grid_for, link_street_tiles,
-                      main_road_lines, main_street, street_runs)
+from .coarse import COARSE, Coarse, build_coarse, link_coarse
+from .extract import MapInput
+from .graph import LonLat, RoadGraph
+from .numbers import NO_NUMBERS, Address
+from .rules import Ban, Placed, place_rules
+from .streets import (LONGEST_NUMBERED, OFF_MAIN, STEP, Key, Label, Place, StreetTile, TileGrid, TileTooLarge, build_street_tiles,
+                      centre_street, disc_text, grid_for, link_street_tiles, main_road_lines, step_metres, street_runs)
 
 ATTRIBUTION = "(c) OpenStreetMap contributors, ODbL 1.0, https://www.openstreetmap.org/copyright"
 VOLUME_ID = "NAV_DB_OSM"
-STREET_LAYER, SCALE_LAYER_16 = 0, 7                    # records of the layer directory 0x07
+STREET_LAYER, COARSE_LAYER = 0, 4                      # records of the layer directory 0x07
+ROAD_LINES = 0x16                                      # type of the layer with the main roads
 SCALE_WIDTH, SCALE_HEIGHT = 524_288, 262_144           # of a 0x16 tile, CARIN units
+
+Run = Tuple[Key, int, int]                             # tile, offset of the first segment, number of segments
+AreaLayers = Mapping[int, Sequence[Tuple[Box, bytes]]]
 
 
 @dataclass
@@ -29,72 +39,204 @@ class MapDatabase:
     tiles: Dict[Key, StreetTile]
     block_ids: Dict[Key, int]                          # of the street tiles
     lines: Dict[int, int]                              # BLOCK_ID of a 0x16 tile -> number of lines
-    links: Dict[str, List[Link]]                       # of the streets that can be entered as a destination
-    centre: Tuple[Key, int]                            # of the town: street tile, offset of a segment in it
+    lists: Dict[Town, Dict[Street, List[Link]]]        # the streets that can be entered as a destination, by town and district
+    centres: Dict[Town, Tuple[Key, int]]               # of each of them: street tile, offset of a segment in it
+    number_blocks: Dict[Key, int]                      # BLOCK_ID of the house numbers of a street tile, where it has any
+    placed: Placed                                     # what became of the bans and closed barriers
+    coarse: Coarse                                     # the road level 0x03
+    links_left_out: Dict[Tuple[Town, Street], int]     # links that a record of the lists had no room for
+
+    def _only(self, by_town: dict):
+        if len(by_town) != 1:
+            raise ValueError(f"the map has {len(by_town)} towns: use `lists` and `centres`")
+        return next(iter(by_town.values()))
+
+    @property
+    def links(self) -> Dict[str, List[Link]]:
+        """The streets of a map with one town, by name."""
+        return {street.name: links for street, links in self._only(self.lists).items()}
+
+    @property
+    def centre(self) -> Tuple[Key, int]:
+        """The centre of a map with one town."""
+        return self._only(self.centres)
 
 
 def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
                    box: Optional[Tuple[float, float, float, float]] = None, grid: Optional[TileGrid] = None,
-                   centre: Optional[Tuple[float, float]] = None) -> MapDatabase:
+                   centre: Optional[LonLat] = None, centres: Optional[Mapping[str, Sequence[LonLat]]] = None,
+                   rules: Sequence[Ban] = (),
+                   closed: Optional[Mapping[int, LonLat]] = None, addresses: Sequence[Address] = (),
+                   longest_numbered: float = LONGEST_NUMBERED, area_layers: Optional[AreaLayers] = None,
+                   coarse_level: Optional[bool] = None) -> MapDatabase:
     """The database of a map of `graph`, or of its street tiles that touch `box` (west, south, east, north in degrees).
 
-    `grid` overrides the choice of the tile grid. Every named street can be entered as a destination, in the one town and the
-    one country of `place`. `centre` (longitude, latitude) is the middle of that town, by default the middle of the map; the
-    destination "town without a street" is the named main road nearest to it.
+    `grid` overrides the choice of the tile grid; when a street tile gets too large all of them are made smaller. Every named street can be entered as a destination in the town and the
+    district it is filed under (`Road.filed`; without one in the town of `place`), see `town_lists`. The destination "town
+    without a street" is a named road near the middle of the town (`centre_street`). `centres` gives these middles as
+    (longitude, latitude) by name of the town or district; of several with one name, the one at its streets counts. `centre` is that of the town of `place`, by default the middle of the
+    map; any other town has it in the middle of its streets.
+
+    `rules` (indexes into `graph.roads`), `closed` and `addresses` are those of `carin.osm.extract.MapInput`: banned turns,
+    nodes that no car passes, house numbers. A segment with house numbers is at most `longest_numbered` metres long.
+
+    `area_layers` are finished tiles of the scale layers with their boxes, by record of the layer directory
+    (`carin.serializer.database.AREA_LAYERS`), over the root square of the grid: all six layers, since the software then takes every
+    scale from its own one. Without them the disc gets one layer, 0x16, with the main roads.
+
+    `coarse_level` says whether the disc gets the road level 0x03 (`coarse.py`), by default when it has `area_layers`. Run in the
+    emulator, street tiles alone were enough on a map of 9 x 9 km; on larger ones trips of 20 km and more through dense streets got no manoeuvre (FW-0106).
     """
     country = constants.countries.get(place.country_id)
     if country is None:
         raise ValueError(f"the donor's country table has no {place.country} (COUNTRY_ID {place.country_id:#x})")
     if grid is None:
         grid = grid_for(box or graph.extent())
-    if centre is None:
-        west, south, east, north = box or graph.extent()
-        centre = (west + east) / 2, (south + north) / 2
     limits = to_carin(box[0], box[1]) + to_carin(box[2], box[3]) if box else None
-    tiles = build_street_tiles(graph, grid, constants.table, place, words=constants.street_words, sector=SECTOR, box=limits)
+    while True:
+        try:
+            tiles = build_street_tiles(graph, grid, constants.table, place, words=constants.street_words, sector=SECTOR, box=limits,
+                                       addresses=addresses, longest_numbered=longest_numbered)
+            placed = place_rules(tiles, grid, graph.roads, rules, closed or {})
+            for tile in tiles.values():
+                tile.refuse_size()
+            break
+        except TileTooLarge:
+            smaller = grid.smaller()
+            if smaller is None:
+                raise
+            grid = smaller
     if not tiles:
         raise ValueError("there are no roads in the area")
+    # from here on neither the sizes of the tiles nor the offsets in them change
+    if coarse_level is None:
+        coarse_level = area_layers is not None
+    coarse = build_coarse(tiles, grid, constants.table, sector=SECTOR) if coarse_level else Coarse(grid.side, left_out="it was not asked for")
 
-    runs: Dict[str, List[Tuple[Key, int, int]]] = defaultdict(list)          # offsets do not change any more
-    for key, tile in tiles.items():
-        for run in street_runs(tile.tile):
-            runs[run.name].append((key, run.offset, run.count))
-    middle = main_street(tiles, grid, *to_carin(*centre))
+    home = Town(disc_text(place.name), disc_text(place.region))
+    lists = town_lists((run.label, (key, run.offset, run.count)) for key, tile in tiles.items() for run in street_runs(tile))
+    everything = lists or {home: {}}
+    lists = {town: fitting(streets, lambda run: run[2]) for town, streets in everything.items()}
+    left_out = {(town, street): len(everything[town][street]) - len(runs) for town, streets in lists.items()
+                for street, runs in streets.items() if len(runs) < len(everything[town][street])}
+    middles: Dict[str, List[LonLat]] = defaultdict(list)
+    for name, at in (centres or {}).items():
+        middles[disc_text(name)] += at
+    if centre is not None or home.name not in middles:
+        west, south, east, north = box or graph.extent()
+        middles[home.name] = [centre or ((west + east) / 2, (south + north) / 2)]
+    found = {town: _centre(town, tiles, grid, middles.get(town.name, ())) for town in lists}
 
     db = Database(constants)
-    search = SearchChain(db, disc_text(place.name), disc_text(place.region), {name: len(r) for name, r in runs.items()})
+    search = SearchChain(db, {town: {street: len(runs) for street, runs in streets.items()} for town, streets in lists.items()})
     ids = {key: db.reserve(0x00, tile.size()) for key, tile in tiles.items()}
+    number_ids = {key: db.reserve(NUMBERS, number_block_size(len(tile.numbers))) for key, tile in tiles.items()
+                  if any(n.scheme != NO_NUMBERS for n in tile.numbers)}
+    coarse_ids = {key: db.reserve(COARSE, t.size()) for key, t in coarse.tiles.items()}
+    link_coarse(coarse, coarse_ids, tiles, ids, grid)
+    for key, t in coarse.tiles.items():
+        db.fill(coarse_ids[key], t.block())
     link_street_tiles(tiles, ids, grid)
+    for key, block_id in number_ids.items():
+        tiles[key].tile.prolog = numbered_header(tiles[key].tile.prolog, block_id)
+        db.fill(block_id, number_block(ids[key], tiles[key].numbers))
     for key, tile in tiles.items():
         db.fill(ids[key], tile.block())
-    links = {name: [_link(grid.box(key), ids[key], offset, count) for key, offset, count in r] for name, r in runs.items()}
-    search.fill(db, disc_text(place.country), country, (ids[middle[0]], middle[1]), links)
+    position = {key: {offset: i for i, offset in enumerate(tile.tile.offsets()[0].values())} for key, tile in tiles.items()}
+
+    def link(run: Run) -> Link:
+        key, offset, count = run
+        x0, y0, x1, y1 = grid.box(key)
+        first = position[key][offset]
+        return Link((x0 + x1) // 2, (y0 + y1) // 2, ids[key], offset, count, envelope(tiles[key].numbers[first:first + count]))
+
+    links = {town: {street: list(map(link, runs)) for street, runs in streets.items()} for town, streets in lists.items()}
+    search.fill(db, disc_text(place.country), country, {town: (ids[key], offset) for town, (key, offset) in found.items()}, links)
     root = (grid.x0, grid.y0, grid.side)
     boxes = {ids[key]: grid.box(key) for key in tiles}
     db.add_layer(STREET_LAYER, root, boxes)
-    lines = _add_main_roads(db, graph, place, root, tuple(f(c) for f, c in zip((min, min, max, max), zip(*boxes.values()))))
-    return MapDatabase(db.build(), grid, tiles, ids, lines, links, middle)
+    if coarse.tiles:
+        db.add_layer(COARSE_LAYER, root, {coarse_ids[key]: t.box for key, t in coarse.tiles.items()})
+    if area_layers is None:
+        area = tuple(f(c) for f, c in zip((min, min, max, max), zip(*boxes.values())))
+        area_layers = _main_road_layer(graph, place, root, area)
+    lines = {}
+    for index, ready in area_layers.items():
+        ids_there = db.append_layer(index, root, ready)
+        if index == AREA_LAYERS[ROAD_LINES]:
+            lines = {block_id: line_count(data) for block_id, (_, data) in zip(ids_there, ready)}
+    return MapDatabase(db.build(), grid, tiles, ids, lines, links, found, number_ids, placed, coarse, left_out)
 
 
-def _link(box: Tuple[int, int, int, int], tile: int, offset: int, count: int) -> Link:
-    return Link((box[0] + box[2]) // 2, (box[1] + box[3]) // 2, tile, offset, count)
+def build_map(data: MapInput, constants: DonorConstants, place: Place, *, box: Optional[Tuple[float, float, float, float]] = None,
+              grid: Optional[TileGrid] = None, centre: Optional[LonLat] = None,
+              longest_numbered: float = LONGEST_NUMBERED, coarse_level: Optional[bool] = None) -> MapDatabase:
+    """The database of everything `carin.osm.extract.read_extract` found; the options are those of `build_database`. A map with
+    ground (areas, railways, water) needs shapely."""
+    grid = grid or grid_for(box or data.graph.extent())
+    layers = None
+    if data.ground:
+        from .ground import ground_layers                             # imports shapely
+        layers = ground_layers(data.ground, data.places, data.graph, (grid.x0, grid.y0, grid.side), place.country_id)
+    return build_database(data.graph, constants, place, box=box, grid=grid, centre=centre, centres=data.centres, rules=data.rules,
+                          closed=data.closed, addresses=data.addresses, longest_numbered=longest_numbered, area_layers=layers,
+                          coarse_level=coarse_level)
 
 
-def _add_main_roads(db: Database, graph: RoadGraph, place: Place, root: Tuple[int, int, int], area) -> Dict[int, int]:
+# ------------------------------------------------------------------ towns
+def town_lists(runs: Iterable[Tuple[Label, Run]]) -> Dict[Town, Dict[Street, List[Run]]]:
+    """The lists of the destination entry, as on the CDs: a town lists all streets filed under it, and a district of it, with
+    the town as its second name, lists its own ones once more. In the list of the town a street in one district carries the
+    district behind its name. A name that is in several of its parts has an entry that leads to all of them and one more for
+    each part, where the town's own part carries the town."""
+    parts: Dict[Tuple[Town, str], Dict[str, List[Run]]] = defaultdict(lambda: defaultdict(list))
+    for label, run in runs:
+        parts[Town(label.town, label.region), label.name][label.district].append(run)
+    lists: Dict[Town, Dict[Street, List[Run]]] = defaultdict(dict)
+    for (town, name), districts in parts.items():
+        everywhere = [run for found in districts.values() for run in found]
+        if len(districts) > 1 and len(everywhere) <= MAX_LINKS:
+            lists[town][Street(name)] = everywhere
+        for district, found in districts.items():
+            lists[town][Street(name, district or (town.name if len(districts) > 1 else ""))] = found
+            if district:
+                lists[Town(district, town.name)][Street(name)] = found
+    return dict(lists)
+
+
+def _centre(town: Town, tiles: Dict[Key, StreetTile], grid: TileGrid, middles: Sequence[LonLat]) -> Tuple[Key, int]:
+    """The segment at the centre of a town or district. `middles` are the places of its name, the most important first: the first one
+    that is about as near to its segments as any is taken. Without one it is the middle of the segments."""
+    def inside(label: Label) -> bool:
+        return town in (Town(label.town, label.region), Town(label.district, label.town))
+
+    places = [to_carin(*middle) for middle in middles]
+    if len(places) != 1:
+        starts = [(box[0] + STEP * s.a.u, box[1] + STEP * s.a.v) for key, street in tiles.items() for box in [grid.box(key)]
+                  for s, label in zip(street.tile.segs, street.labels) if inside(label)]
+        if places:
+            east, north = (metres / STEP for metres in step_metres(grid))
+            away = [min(math.hypot((x - u) * east, (y - v) * north) for u, v in starts) for x, y in places]
+            places = [place for place, metres in zip(places, away) if metres <= min(away) + OFF_MAIN]
+        else:
+            places = [tuple(sorted(values)[len(values) // 2] for values in zip(*starts))]
+    x, y = places[0]
+    return centre_street(tiles, grid, x, y, inside)
+
+
+def _main_road_layer(graph: RoadGraph, place: Place, root: Tuple[int, int, int], area: Box) -> Dict[int, List[Tuple[Box, bytes]]]:
     """The 0x16 layer over the root square, with the main roads inside `area`; no layer when there are none."""
     x0, y0, side = root
-    count, boxes = {}, {}
     if not main_road_lines(graph, area):
-        return count
+        return {}
+    tiles = []
     for x in range(x0, x0 + side, SCALE_WIDTH):
         for y in range(y0, y0 + side, SCALE_HEIGHT):
             box = (x, y, x + SCALE_WIDTH, y + SCALE_HEIGHT)
             inside = (max(x, area[0]), max(y, area[1]), min(box[2], area[2]), min(box[3], area[3]))
             lines = main_road_lines(graph, inside) if inside[0] < inside[2] and inside[1] < inside[3] else []
-            block_id = db.append(build_scale_layer(box, lines, place.country_id))
-            count[block_id], boxes[block_id] = len(lines), box
-    db.add_layer(SCALE_LAYER_16, root, boxes)
-    return count
+            tiles.append((box, build_scale_layer(ROAD_LINES, box, [], lines, place.country_id)))
+    return {AREA_LAYERS[ROAD_LINES]: tiles}
 
 
 def default_cd_id(carindb: bytes) -> int:

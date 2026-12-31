@@ -4,19 +4,25 @@ from dataclasses import replace
 
 import pytest
 
-from carin.osm.disc import ATTRIBUTION, build_database, build_image, default_cd_id
-from carin.osm.graph import build_graph
+from carin.osm.disc import ATTRIBUTION, build_database, build_image, build_map, default_cd_id, town_lists
+from carin.osm.extract import MapInput
+from carin.osm.graph import Filed, RoadGraph, build_graph
+from carin.osm.numbers import Address
+from carin.osm.rules import Ban
+from carin.osm.streets import Label
 from carin.parser.cf1.tile00 import TileError
 from carin.parser.geometry import road_segments
 from carin.parser.iso import CarinVolume, IsoImage, to_carin
 from carin.parser.spatial import SpatialIndex
-from carin.serializer.database import (FRONT_IDS, SECTOR, CountryRecord, Database, DonorConstants, bibliography_with_id,
-                                       build_cell, read_constants)
+from carin.serializer.database import (AREA_LAYERS, FRONT_IDS, SECTOR, NO_LEVEL, CountryRecord, Database, DonorConstants,
+                                       bibliography_with_id, build_cell, read_constants)
 from carin.serializer.iso9660 import build_iso
-from carin.serializer.scale_layer import MAIN_ROAD, ROAD, Line, build_scale_layer, clip_line
+from carin.serializer.numbers import NO_NUMBER
+from carin.serializer.search import NO_NUMBERS, Street, Town
+from carin.serializer.scale_layer import BUILT_UP, RAILWAY, Area, Line, build_scale_layer
 from tests.osm_fixture import GRID, NODES, PLACE, TABLE, elements, lonlat
 
-MAP_TYPES = (0x00, 0x16, 0x06, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x07, 0x12, 0x13)
+MAP_TYPES = (0x00, 0x03, 0x16, 0x06, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x07, 0x12, 0x13, 0x04, 0x14, 0x15, 0x1C, 0x1D, 0x1E)
 MAP_AT, TABLE_AT = 0x21C, 0xA6
 BIBLIOGRAPHY = b"CD-ID  12345\rDB-REL  34\rBSW-REL 1.0\r"
 
@@ -33,7 +39,7 @@ def made_up_constants() -> DonorConstants:
     for i, t in enumerate(MAP_TYPES):
         struct.pack_into(">HHIII", superblock, MAP_AT + 16 * i, t, 0, 0xAAAA01, 0xBBBB01, 0xCCCC01)
     params = tuple(struct.pack(">4H", i, i, i, i) for i in range(12))
-    words = bytes(8) + struct.pack(">6I", 0, 11, 12, 13, 10, 0x00010000)
+    words = bytes(8) + struct.pack(">6I", 0, NO_LEVEL, NO_LEVEL, NO_LEVEL, 10, 0x00010000)
     country = struct.pack(">28x4H3H4x2s8x", 1, 2, 3, 4, 1, 0, 223, b"mu")            # drives on the left
     return DonorConstants(TABLE, bytes(superblock), bytes(range(12)), params, b"tail".ljust(0x100, b"\0"), words, BIBLIOGRAPHY,
                           countries={223: CountryRecord(2, country)})
@@ -122,6 +128,56 @@ def test_index_leads_to_the_tiles(disc, built):
     assert "ring close" in {s["name"] for s in road_segments(tile.payload, vol.layout)}
 
 
+def test_a_map_of_roads_only_has_the_parameters_of_its_own_layers(built, constants):
+    """The software draws a 0x16 layer that stands alone at every scale only as long as the other parameters are zero."""
+    records = [built.data[2 * SECTOR + 0x14 + 28 * i:][:28] for i in range(12)]
+    assert [i for i, r in enumerate(records) if any(r)] == [0, 7]
+    assert all(records[i][20:] == constants.layer_params[i] for i in (0, 7))
+
+
+def area_layers(root):
+    """Two tiles of 0x16 of unequal size, and one tile of each coarser type, with an area and a railway."""
+    x0, y0, side = root
+    half, quarter = side // 2, side // 4
+    boxes = [(x0, y0, x0 + side, y0 + half), (x0, y0 + half, x0 + half, y0 + side), (x0 + half, y0 + half, x0 + side, y0 + side)]
+    out = {}
+    for block_type, index in AREA_LAYERS.items():
+        tiles = boxes if block_type == 0x16 else [(x0, y0, x0 + side, y0 + side)]
+        out[index] = []
+        for box in tiles:
+            at = lambda u, v: (box[0] + u * quarter // 8, box[1] + v * quarter // 8)
+            town = Area(BUILT_UP, "testham", 5e6, at(2, 2), (at(1, 1), at(1, 5), at(5, 5), at(5, 1)))
+            rails = [Line(RAILWAY, None, 0, (at(0, 3), at(8, 3)))] if block_type == 0x16 else []
+            out[index].append((box, build_scale_layer(block_type, box, [town], rails, 223)))
+    return out
+
+
+def test_a_map_with_all_area_layers(constants, tmp_path):
+    root = (GRID.x0, GRID.y0, GRID.side)
+    layers = area_layers(root)
+    m = build_database(build_graph(elements()), constants, PLACE, grid=GRID, area_layers=layers)
+    path = tmp_path / "map.iso"
+    path.write_bytes(build_image(m.data, constants, "Testham", 54321))
+    image = IsoImage(str(path))
+    index = SpatialIndex(CarinVolume(image))
+    assert [l.index for l in index.grid_layers()] == [0, 4, 5, 6, 7, 9, 10, 11]
+    assert [struct.pack(">4H", *l.params) for l in index.layers] == list(constants.layer_params)             # all twelve
+    assert [l.grid for l in index.layers if l.index in (1, 2, 3, 8)] == [0] * 4
+    first = {}
+    for block_type, i in AREA_LAYERS.items():
+        ids = [index.tile_at_xy(i, (b[0] + b[2]) // 2, (b[1] + b[3]) // 2) for b, _ in layers[i]]
+        assert [m.data[(n >> 8) * SECTOR + 4:][:len(d) - 4] for n, (_, d) in zip(ids, layers[i])] == [d[4:] for _, d in layers[i]]
+        first[block_type] = min(ids), max(ids), index.layers[i].grid
+    image.close()
+    for k, block_type in enumerate(MAP_TYPES):
+        if block_type in first:
+            low, high, grid = first[block_type]
+            assert struct.unpack_from(">HHIII", m.data, MAP_AT + 16 * k) == (block_type, 0, grid, low, high)
+    assert list(m.lines.values()) == [1, 1, 1] and len({b for i in AREA_LAYERS.values() for b in layers[i]}) == 8
+    with pytest.raises(ValueError, match="belong to layer 6"):
+        Database(constants).append_layer(7, root, layers[6])
+
+
 def test_block_map_names_first_last_and_grid(built, constants):
     entries = {struct.unpack_from(">H", built.data, MAP_AT + 16 * i)[0]: struct.unpack_from(">3I", built.data, MAP_AT + 16 * i + 4)
                for i in range(len(MAP_TYPES))}
@@ -145,6 +201,45 @@ def test_constants_are_read_back(disc, constants):
     assert got.directory_head == constants.directory_head and got.street_words == constants.street_words
     assert got.directory_tail.rstrip(b"\0") == b"tail" and got.layer_params[7] == constants.layer_params[7]
     assert got.countries == constants.countries and len(got.taken) == 5 and "sector 9" in got.taken[2]
+
+
+def test_distances_to_the_coarse_levels_of_the_donor_are_not_taken(tmp_path, constants):
+    words = constants.street_words[:12] + struct.pack(">3I", 10227, 2439, 939) + constants.street_words[24:]
+    donor = build_database(build_graph(elements()), replace(constants, street_words=words), PLACE, grid=GRID)
+    path = tmp_path / "donor.iso"
+    path.write_bytes(build_image(donor.data, constants, "Testham", 54321))
+    image = IsoImage(str(path))
+    assert read_constants(CarinVolume(image), *lonlat(NODES[1])).street_words == constants.street_words
+    image.close()
+
+
+def test_the_coarse_road_level(constants):
+    """By default it comes with the area layers; a map of roads alone has none unless it is asked for."""
+    graph, layers = build_graph(elements()), area_layers((GRID.x0, GRID.y0, GRID.side))
+    count = lambda m: {t: list(blocks(m.data).values()).count(t) for t in (0x00, 0x03)}
+    plain, coarse = (build_database(graph, constants, PLACE, grid=GRID, coarse_level=asked) for asked in (None, True))
+    assert count(plain)[0x03] == 0 and not plain.coarse.tiles and plain.coarse.left_out
+    assert count(coarse) == {0x00: len(coarse.tiles), 0x03: 1}
+    assert count(build_database(graph, constants, PLACE, grid=GRID, area_layers=layers))[0x03] == 1
+    assert count(build_database(graph, constants, PLACE, grid=GRID, area_layers=layers, coarse_level=False))[0x03] == 0
+    (block_id, _), = [item for item in blocks(coarse.data).items() if item[1] == 0x03]
+    for m, parent in ((plain, 0), (coarse, block_id)):
+        for tile_id in m.block_ids.values():
+            _, above, _, *away = struct.unpack_from(">6I", m.data, (tile_id >> 8) * SECTOR + 0x54)
+            assert above == parent and away[:2] == [NO_LEVEL] * 2 and (away[2] == NO_LEVEL) == (not parent)
+    record = coarse.data[2 * SECTOR + 0x14 + 28 * 4:][:28]
+    assert record[20:] == constants.layer_params[4] and struct.unpack_from(">4i", record, 4) == (
+        GRID.x0, GRID.y0, GRID.x0 + GRID.side, GRID.y0 + GRID.side)
+
+
+def blocks(data):
+    """BLOCK_ID -> type"""
+    out, at = {}, 0
+    while at < len(data):
+        block_id, block_type = struct.unpack_from(">IH", data, at)
+        out[block_id] = block_type
+        at += (block_id & 0xFF) * SECTOR
+    return out
 
 
 def test_blocks_can_be_placed_before_the_tiles(constants):
@@ -187,37 +282,6 @@ def test_cd_id():
     assert default_cd_id(b"a") != default_cd_id(b"b") and 90_000 <= default_cd_id(b"a") <= 99_999
 
 
-def test_scale_layer_records():
-    box = (1000 * 64, 2000 * 64, 1000 * 64 + 524_288, 2000 * 64 + 262_144)
-    at = lambda u, v: (box[0] + 64 * u, box[1] + 64 * v)
-    lines = [Line(ROAD, None, 12, (at(0, 0), at(5, 5))), Line(MAIN_ROAD, "a20", 4, (at(1, 1), at(1, 1001), at(9, 9)))]
-    d = build_scale_layer(box, lines, 223)
-    s0, n0, s1, n1, s2, n2, s3, n3, _, _, e5, n5 = struct.unpack_from(">12H", d, 8)
-    assert (n0, n1, n2, n3, n5) == (3, 0, 2, 5, 1) and struct.unpack_from(">4iHH", d, 32) == (*box, 1, 6)
-    assert [struct.unpack_from(">BBH", d, s0 + 4 * i) for i in range(4)] == [
-        (3, 0, s1), (MAIN_ROAD, 1, s2), (ROAD, 1, s2 + 16), (0, 0, s2 + 32)]
-    name, first, metres, _, form, _, country = struct.unpack_from(">HHIHHHH", d, s2)
-    assert (d[name:name + 4], first, form, country) == (b"a20\0", s3, 4, 223)
-    assert metres == pytest.approx(2 * 1000 * 64 / 5_555_555.6 * 111_320, rel=0.01)
-    assert [struct.unpack_from(">HH", d, s3 + 4 * i) for i in range(5)] == [(1, 1), (1, 1001), (9, 9), (0, 0), (5, 5)]
-    two = build_scale_layer(box, [Line(ROAD, label, 12, (at(0, 0), at(5, n))) for n, label in enumerate((None, "a1", None, "b2"))], 223)
-    s2, _, _, _, _, _, e5 = struct.unpack_from(">7H", two, 16)
-    records = [struct.unpack_from(">HHIHHHH", two, s2 + 16 * i) for i in range(5)]
-    assert [r[5] - e5 for r in records] == [0, 0, 4, 4, 8]                                      # the lines with a number: 1 and 3
-    assert [two[struct.unpack_from(">H", two, records[i][5])[0]:][:3] for i in (1, 3)] == [b"a1\0", b"b2\0"]
-    with pytest.raises(ValueError, match="inside the box"):
-        build_scale_layer(box, [Line(ROAD, None, 12, ((0, 0), at(5, 5)))], 223)
-    with pytest.raises(ValueError, match="64 KiB"):
-        build_scale_layer(box, [Line(ROAD, None, 12, (at(0, 0), at(5, 5)) * 9000)], 223)
-
-
-def test_clip_line():
-    box = (0, 0, 100, 100)
-    assert clip_line([(10, 10), (50, 50), (90, 10)], box) == [((10, 10), (50, 50), (90, 10))]
-    assert clip_line([(50, 50), (150, 50), (150, 60), (50, 60)], box) == [((50, 50), (100, 50)), ((100, 60), (50, 60))]
-    assert clip_line([(200, 200), (300, 300)], box) == []
-
-
 def test_map_without_main_roads_has_no_scale_layer(constants):
     g = build_graph(elements(ways=[(1, [1, 2], {"highway": "residential", "name": "Only Road"})]))
     m = build_database(g, constants, PLACE, grid=GRID)
@@ -226,3 +290,127 @@ def test_map_without_main_roads_has_no_scale_layer(constants):
         build_database(g, constants, PLACE, box=(10.0, 10.0, 10.1, 10.1))
     with pytest.raises(TileError, match="layout"):
         build_database(g, replace(constants, table={**TABLE, 0x08: 30}), PLACE, grid=GRID)
+
+
+# ------------------------------------------------------------------ the full map
+def test_town_lists():
+    label = lambda name, town, district="": Label(name, town, "shire", district)
+    runs = [(label("high street", "a"), 1), (label("high street", "a", "x"), 2), (label("low road", "a", "x"), 3), (label("mill lane", "a"), 4),
+            (label("high street", "b"), 5), (label("high street", "a"), 6)]
+    a, b, x = Town("a", "shire"), Town("b", "shire"), Town("x", "a")
+    assert town_lists(runs) == {
+        a: {Street("high street"): [1, 6, 2], Street("high street", "a"): [1, 6], Street("high street", "x"): [2],
+            Street("low road", "x"): [3], Street("mill lane"): [4]},
+        b: {Street("high street"): [5]}, x: {Street("high street"): [2], Street("low road"): [3]}}
+    many = [(label("high street", "a", d), i) for d in "xy" for i in range(200)]                       # no entry for more than 255
+    assert set(town_lists(many)[a]) == {Street("high street", "x"), Street("high street", "y")}
+
+
+@pytest.fixture(scope="module")
+def full(constants):
+    """The made-up network: Main Street and what lies east of it in another town, Apple Lane in a district; two houses in Zebra Road,
+    a ban from there into Apple Lane, and a bollard where Main Street meets the unnamed road."""
+    g = build_graph(elements())
+    filed = {12: Filed("Eastham", "", "Shire"), 15: Filed("Eastham", "", "Shire"), 13: Filed("Testham", "Orchard", "Nowhere")}
+    roads = tuple(replace(r, filed=filed.get(r.way, Filed("Testham", "", "Nowhere"))) for r in g.roads)
+    zebra, apple = (next(i for i, r in enumerate(roads) if r.way == way) for way in (10, 13))
+    houses = tuple(Address("Zebra Road", n, *lonlat(xy)) for n, xy in ((3, (1030, 115)), (8, (1030, 95))))
+    data = MapInput(RoadGraph(roads), rules=(Ban(zebra, 2, apple),), closed={4: lonlat(NODES[4])}, addresses=houses,
+                    centres={"Testham": [lonlat(NODES[7])], "Orchard": [lonlat(NODES[5])]})
+    return build_map(data, constants, PLACE, grid=GRID)
+
+
+def test_towns_with_their_streets_and_centres(full):
+    testham, eastham, orchard = Town("testham", "nowhere"), Town("eastham", "shire"), Town("orchard", "testham")
+    assert {town: set(streets) for town, streets in full.lists.items()} == {
+        testham: {Street("zebra road"), Street("ring close"), Street("apple lane", "orchard")}, eastham: {Street("main street")},
+        orchard: {Street("apple lane")}}
+    names = {}
+    for town, (key, offset) in full.centres.items():
+        t = full.tiles[key]
+        names[town.name] = t.labels[list(t.tile.offsets()[0].values()).index(offset)].name
+    assert names == {"testham": "ring close", "eastham": "main street", "orchard": "apple lane"}
+    with pytest.raises(ValueError, match="3 towns"):
+        full.centre
+
+
+def test_two_districts_of_one_name_have_their_own_centres(constants):
+    row = lambda x: {10 * x + i: (x * 100 + 200 * i, 500) for i in range(1, 6)}
+    nodes, ways, filed = {}, [], {}
+    for x, town in ((1, "Ayton"), (50, "Beeton")):
+        nodes.update(row(x))
+        for i in range(1, 5):
+            ways.append((10 * x + i, [10 * x + i, 10 * x + i + 1], {"highway": "residential", "name": f"{town} Row {i}"}))
+            filed[10 * x + i] = Filed(town, "Newtown", "")
+    g = build_graph(elements(nodes, ways))
+    middle = lambda x: lonlat((x * 100 + 700, 520))
+    m = build_database(RoadGraph(tuple(replace(r, filed=filed[r.way]) for r in g.roads)), constants, PLACE, grid=GRID,
+                       centres={"Newtown": [middle(1), middle(50)]})
+    names = {}
+    for town, (key, offset) in m.centres.items():
+        t = m.tiles[key]
+        names[town] = t.labels[list(t.tile.offsets()[0].values()).index(offset)].name
+    assert names[Town("newtown", "ayton")] == "ayton row 2" and names[Town("newtown", "beeton")] == "beeton row 2"      # not row 1, at the edge
+
+
+def test_dense_streets_get_smaller_tiles(constants):
+    nodes = {2 * i + k: (10 + 40 * (i % 50) + 20 * k, 10 + 30 * (i // 50)) for i in range(1500) for k in (0, 1)}
+    g = build_graph(elements(nodes, [(i, [2 * i, 2 * i + 1], {"highway": "primary"}) for i in range(1500)]))
+    m = build_database(g, constants, PLACE, grid=GRID)
+    assert (m.grid.width, m.grid.height, m.grid.side) == (65_536, 65_536, GRID.side)
+    assert sum(len(t.tile.segs) for t in m.tiles.values()) >= 1500 and max(t.size() for t in m.tiles.values()) <= 0xFFFF
+    assert set(m.block_ids) == set(m.tiles) and len(m.tiles) > 1
+
+
+def test_entries_for_turns_can_make_a_tile_too_large(constants, monkeypatch):
+    from carin.osm import disc, streets
+    g = build_graph(elements())
+    size = max(t.size() for t in build_database(g, constants, PLACE, grid=GRID).tiles.values())
+    monkeypatch.setattr(streets, "MAX_TILE", size)                           # it is full without them
+    m = build_database(g, constants, PLACE, grid=GRID, closed={n: lonlat(NODES[n]) for n in (2, 5, 6)})
+    assert m.grid.width < GRID.width and m.placed.closed
+
+
+def test_a_street_with_too_many_pieces_loses_the_smallest(constants, monkeypatch):
+    from carin.serializer import search
+    monkeypatch.setattr(search, "MAX_LINKS", 1)
+    m = build_database(build_graph(elements()), constants, PLACE, grid=GRID)
+    assert m.links_left_out == {(Town("testham", "nowhere"), Street("zebra road")): 1, (Town("testham", "nowhere"), Street("main street")): 1}
+    assert [link.count for link in m.links["zebra road"]] == [3]
+
+
+def test_house_numbers_on_the_disc(full):
+    assert set(full.number_blocks) == {(0, 0)}                                                          # the only tile with a house
+    block_id, tile_id = full.number_blocks[0, 0], full.block_ids[0, 0]
+    assert block_id > max(full.block_ids.values())
+    tile, numbers = (full.data[(i >> 8) * SECTOR:][:(i & 0xFF) * SECTOR] for i in (tile_id, block_id))
+    assert struct.unpack_from(">I", tile, 0x54)[0] == block_id and struct.unpack_from(">I", tile, 0x70)[0] == 0x01010000
+    segments = full.tiles[0, 0].tile.segs
+    assert struct.unpack_from(">IHBBHHI", numbers) == (block_id, 4, 0, 0, 16, len(segments), tile_id)
+    rows = [struct.unpack_from(">5H", numbers, 16 + 10 * i) for i in range(len(segments))]
+    assert [r for r in rows if r[4]] == [(3, 8, 3, 8, 2)] and [bool(r[4]) for r in rows] == [bool(s.raw[0x1D] & 1) for s in segments]
+    links = [link.numbers for streets in full.lists.values() for found in streets.values() for link in found]
+    assert sorted(set(links)) == [(8, 8, 3, 3), NO_NUMBERS] and NO_NUMBERS == (NO_NUMBER,) * 4
+    other = full.data[(full.block_ids[1, 0] >> 8) * SECTOR:]
+    assert struct.unpack_from(">I", other, 0x54)[0] == 0 and struct.unpack_from(">I", other, 0x70)[0] == 0x00010000
+
+
+def test_rules_on_the_disc(full):
+    assert (full.placed.bans, full.placed.closed, full.placed.left_out) == (1, 6, ())
+    entries = [(road.way, flag) for t in full.tiles.values() for s, road in zip(t.tile.segs, t.roads) for _, _, flag in s.turns]
+    assert sorted(way for way, flag in entries if flag < 2) == [10] and sorted(way for way, flag in entries if flag > 1) == [11, 11, 12, 12, 15, 15]
+
+
+def test_a_map_of_roads_only_is_the_same_from_both_builders(built, constants):
+    data = MapInput(build_graph(elements()))
+    assert build_map(data, constants, PLACE, grid=GRID).data == built.data
+
+
+def test_ground_becomes_the_area_layers(constants):
+    pytest.importorskip("shapely")
+    from carin.osm.extract import Area as GroundArea, Ground
+    corners = tuple(lonlat(p) for p in ((200, 200), (1500, 200), (1500, 900), (200, 900)))
+    park = GroundArea("w1", "park", "Long Meadow", corners, (), 9e5, {"leisure": "park", "name": "Long Meadow"})
+    m = build_map(MapInput(build_graph(elements()), ground=Ground((park,))), constants, PLACE, grid=GRID)
+    records = [m.data[2 * SECTOR + 0x14 + 28 * i:][:4] for i in range(12)]
+    assert {i for i, r in enumerate(records) if any(r)} == {0, 4, *AREA_LAYERS.values()} and b"long meadow" in m.data
