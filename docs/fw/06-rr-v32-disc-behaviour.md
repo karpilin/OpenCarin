@@ -1,6 +1,6 @@
 # What the V32 software does with a disc, run in the emulator
 
-> **Status (registry): FW-0073 to FW-0095, all `verified` as runs in the emulator, on DB-REL 34 discs only.** Nothing here was
+> **Status (registry): FW-0073 to FW-0106, all `verified` as runs in the emulator, on DB-REL 34 discs only.** Nothing here was
 > compared with a real unit. A statement without a claim id comes from the README of the tool or a command of section 7 and says so.
 
 ## 1. How the results were obtained
@@ -119,7 +119,8 @@ this order (FW-0088). The car follows a track, not the instructions, and the tra
 the car on the disc's roads, not that the roads are right.
 
 On a disc with a newly written database destination entry and guidance work as well (FW-0093, FW-0094). There the software also shows a route to a street that no
-road joins to the others (FW-0095).
+road joins to the others (FW-0095). On such discs it obeys banned turns, closed passages, private and one-way streets (FW-0099 to FW-0102) and takes house numbers
+(FW-0103) and several towns (FW-0104).
 
 A distance alone is no route: with the car in Berlin and the British CD the page shows 926 km to Dartford and no manoeuvre within 60 s
 (section 7, no claim). Other names, discs and trips, with the disc reads per phase, are in the README of the tool. A runnable trip is
