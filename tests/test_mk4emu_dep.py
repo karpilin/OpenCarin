@@ -21,6 +21,10 @@ STAND_IN = ("COMPUTER = GPS_NAVIGATION = MONITOR_OFF = SETTINGS = 0\nclass Emula
             "class Unit:\n    main_menu = None\n")                 # what mk4emu_dep.py takes from mk4emu.unit
 
 
+CHECKS = ["evidence/checks/unit_disc.py", "evidence/checks/unit_tool.py", "evidence/checks/osm_disc.py",
+          "tools/unit_emulator/accept_matrix.py"]
+
+
 def pinned_version():
     return re.search(r'^VERSION = "(.+?)"', (TOOL / "mk4emu_dep.py").read_text(encoding="utf-8"), re.MULTILINE).group(1)
 
@@ -45,7 +49,7 @@ def test_the_pin():
     assert re.findall(r"mk4emu v(\d+\.\d+\.\d+)", text) == [pinned_version()]
 
 
-@pytest.mark.parametrize("script", ["evidence/checks/unit_disc.py", "evidence/checks/unit_tool.py", "tools/unit_emulator/accept_matrix.py"])
+@pytest.mark.parametrize("script", CHECKS)
 def test_a_check_cannot_run_without_the_package(no_package, script):
     """77, not 1: a claim must not fail because something is not installed. The runner shows the last line."""
     done = python(no_package, script, "none", "--expect", "no-disc")
@@ -54,7 +58,7 @@ def test_a_check_cannot_run_without_the_package(no_package, script):
     assert last.startswith("CANNOT RUN: ") and "mk4emu" in last and INSTALL in last and "uv run --with-requirements" in last
 
 
-@pytest.mark.parametrize("script", ["evidence/checks/unit_disc.py", "evidence/checks/unit_tool.py", "tools/unit_emulator/accept_matrix.py"])
+@pytest.mark.parametrize("script", CHECKS)
 def test_a_check_cannot_run_with_a_version_that_lacks_a_name(tmp_path, script):
     (tmp_path / "mk4emu").mkdir()
     (tmp_path / "mk4emu" / "__init__.py").write_text("SOURCES = None\n__version__ = '0.0.9'\n")

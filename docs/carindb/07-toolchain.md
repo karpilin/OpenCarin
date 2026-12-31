@@ -110,6 +110,7 @@ The disc scans the evidence registry runs are Rust subcommands (fast, low memory
 | `subrel_links.py` | the CF=1 sub-revision, decided by the section 6 neighbour references of `0x00` and the S2 links of `0x0E` under subrel 8 and 9; CD or DVD |
 | `road_s4_graph.py`, `road_0e_links.py`, `assert_house_numbers.py`, `tmc_record_size.py`, `tools/verify/check_carinet.py` | the DVD checks, unchanged for DVDs |
 | `unit_disc.py`, `unit_tool.py` | run in the emulator ([`tools/unit_emulator`](../../tools/unit_emulator/README.md)): what the unmodified V32 software of the RoadRunner does with a disc image or with one changed field (FW-0073..0088, [`../fw/06-rr-v32-disc-behaviour.md`](../fw/06-rr-v32-disc-behaviour.md)); CD or DVD; need the package mk4emu (`uv run --with-requirements tools/unit_emulator/requirements.txt`), Linux, make, a C compiler and the update CD, otherwise skipped (exit 77) |
+| `osm_disc.py` | the same for a disc that the check builds itself from 13 made-up roads and the constants of CD 21462, with the code of `tools/build_osm_disc.py` (FW-0089..0095, [`14-osm-disc.md`](14-osm-disc.md)) |
 
 Two ignored `cargo test` cases replay Python results on byte-mutated blocks and tiles (`tools/discverify/tests/*_fixture.py`) so the failure branches are compared too.
 

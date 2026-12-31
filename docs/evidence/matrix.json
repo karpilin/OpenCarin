@@ -19,7 +19,7 @@
       "partial": 27,
       "refuted": 5,
       "unknown": 1,
-      "verified": 54
+      "verified": 61
     },
     "GEO": {
       "hypothesis": 3,
@@ -2218,6 +2218,60 @@
       ],
       "has_proof": true,
       "id": "FW-0088",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [
+        "21425",
+        "21462",
+        "21729",
+        "21730"
+      ],
+      "has_proof": true,
+      "id": "FW-0089",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [],
+      "has_proof": true,
+      "id": "FW-0090",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [],
+      "has_proof": true,
+      "id": "FW-0091",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [],
+      "has_proof": true,
+      "id": "FW-0092",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [],
+      "has_proof": true,
+      "id": "FW-0093",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [],
+      "has_proof": true,
+      "id": "FW-0094",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [],
+      "has_proof": true,
+      "id": "FW-0095",
       "status": "verified"
     },
     {

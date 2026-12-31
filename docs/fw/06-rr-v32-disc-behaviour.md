@@ -1,6 +1,6 @@
 # What the V32 software does with a disc, run in the emulator
 
-> **Status (registry): FW-0073 to FW-0088, all `verified` as runs in the emulator, on DB-REL 34 discs only.** Nothing here was
+> **Status (registry): FW-0073 to FW-0095, all `verified` as runs in the emulator, on DB-REL 34 discs only.** Nothing here was
 > compared with a real unit. A statement without a claim id comes from the README of the tool or a command of section 7 and says so.
 
 ## 1. How the results were obtained
@@ -24,6 +24,7 @@ other discs at a city inside their coverage, which the commands of the claim giv
 | What | Result | Claim |
 |---|---|---|
 | Volume identifier | must begin with `NAV_DB`. Otherwise refused, the superblock is not read. `NAV_DBX` is as good as the original | FW-0073 |
+| Volume set identifier (primary volume descriptor, offset 190) | on a CD it must begin with `CARIN`. Otherwise refused, the database is not read (21462, 21425). The DVDs 21729 and 21730 do not need it; it seems to depend on the medium the drive reports, which here follows from the size of the image (notes of the claim) | FW-0089 |
 | `/BIBLIOGR`, `BSW-REL` and `DB-REL` | accepted when a `BSW-REL` value, cut at the first `.`, is `11`, or when `DB-REL` is 14 or 32; refused with 13 or 33 and no `11`. `10` alone is not enough | FW-0074 |
 | `/BIBLIOGR` missing | not the page "Incorrect CD/DVD", but the superblock is not read: a wait note (CDs 21462, 21425), the list "Destination input" (DVDs 21729, 21730) | FW-0075 |
 | `CD-ID` in `/BIBLIOGR` | no influence up to the map (21462, a flash that never saw a disc) | FW-0076 |
@@ -58,6 +59,8 @@ tiles, then for that of the `0x16` tiles:
 |---|---|
 | CD 21462 | `12 07 08 09 00 0B 08 09 16 0A` |
 | DVD 21729 | `12 07 08 09 1B 00 1A 0B 08 09 16 0A` |
+
+A small disc with a newly written database gives `12 07 08 09 00 0B 0A 08 09 16` (FW-0091; [`carindb/14-osm-disc.md`](../carindb/14-osm-disc.md)).
 
 These are requests of the module `db_bh_read`. The drive delivers more, because the software reads 64 sectors at a time; types such as
 `0x01`, `0x06`, `0x0D` and `0x13` were delivered and not asked for (FW-0083, notes). `0x1B` and `0x1A` are not a matter of CD against DVD: with record 8 of the `0x07` layer
@@ -95,7 +98,7 @@ The edits were made with this project's code and laid over the image. The tiles 
 The disc reads were those of the original and no process failed. A name must be changed in every tile that holds it: changed only in the tile
 under the car, the CD's label kept the old name (FW-0085, notes). The edited packed `0x16` blocks of the CD come from `encode_type14_16`
 (`carin/parser/cf1/encoder_14.py`), which gives back the original bits of every packed scale layer block of CD 21462 (FW-0086). It changes field values
-of an existing block; it does not build a new one.
+of an existing block; it does not build a new one. New blocks, all of them plain, are the subject of [`carindb/14-osm-disc.md`](../carindb/14-osm-disc.md): the software draws them (FW-0092).
 
 Only drawing was looked at. Blocks that point into a changed tile were not updated, so address search and routes on these edits are untested.
 
@@ -114,6 +117,9 @@ Spital Street in Dartford, entered letter by letter through the software's spell
 of 21 km (CD) and 22 km (DVD). While the car drives 1 km of Austin Road, Poverest Road and Cray Avenue, the guidance page names these three roads in
 this order (FW-0088). The car follows a track, not the instructions, and the track is geometry of the CD itself, so this shows that the software places
 the car on the disc's roads, not that the roads are right.
+
+On a disc with a newly written database destination entry and guidance work as well (FW-0093, FW-0094). There the software also shows a route to a street that no
+road joins to the others (FW-0095).
 
 A distance alone is no route: with the car in Berlin and the British CD the page shows 926 km to Dartford and no manoeuvre within 60 s
 (section 7, no claim). Other names, discs and trips, with the disc reads per phase, are in the README of the tool. A runnable trip is
@@ -162,5 +168,5 @@ uv run --with-requirements $REQ python evidence/checks/unit_tool.py drive_route.
 - Why a wrong `+0x22` crashes at some places and not at others, and the `0x0E` width it selects.
 - Why 20 km takes two area layers and 200 km takes `0x1D`; the code that chooses was not followed at run time.
 - Which block types a route calculation asks for. The traces of section 3 calculated no route.
-- Address search, house numbers and routes on an edited disc; names of another length; new blocks and blocks that move.
+- Address search, house numbers and routes on an edited disc; names of another length; new packed blocks, and new or moved blocks on an original disc.
 - House numbers, points of interest, route options and traffic messages on any disc.

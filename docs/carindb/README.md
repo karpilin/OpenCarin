@@ -40,7 +40,7 @@ Load order for a cold agent: start here, then jump to the part matching your tas
 | 7 | [`07-toolchain.md`](07-toolchain.md) | Parser library + scripts reference | 🔧 REFERENCE |
 | 8 | [`08-qgis-vdo-handoff.md`](08-qgis-vdo-handoff.md) | Notes for QGIS_VDO (Italian) | 🔧 REFERENCE |
 | 9 | [`09-known-discs.md`](09-known-discs.md) | Every disc the findings rest on: CD-ID, DB-REL, unit, contributor, superblock dumps | 🔧 REFERENCE |
-| 14 | [`14-osm-disc.md`](14-osm-disc.md) | A small map disc built from OpenStreetMap: what is written, what the V32 software does with it | proof of concept, run in the emulator only, no claims yet |
+| 14 | [`14-osm-disc.md`](14-osm-disc.md) | A small map disc built from OpenStreetMap: what is written, what the V32 software does with it | proof of concept, run in the emulator only; FW-0089 to FW-0095 in `firmware.toml` |
 
 ## One-paragraph orientation
 

@@ -2,7 +2,8 @@
 
 > **Status: proof of concept, run in the emulator only.** The unmodified V32 software of the RoadRunner takes the disc in
 > [`tools/unit_emulator`](../../tools/unit_emulator/README.md), draws it, finds its streets and guides along routes. **Nothing was
-> tried on a real unit**, and no disc was burned. The statements below have no registry claims yet; each names its command.
+> tried on a real unit**, and no disc was burned. What the software does is in the registry as FW-0089 to FW-0095, all `verified` as runs in
+> the emulator. Statements in section 3 without a claim id were run once and name their command.
 
 `tools/build_osm_disc.py` makes a whole CD image from an Overpass extract. The test map is Chislehurst (south-east London): 21 street
 tiles, 3,324 segments, 772 street names, 251 km of road, 169 sectors of `/CARINDB`, an image of 618,496 bytes.
@@ -50,17 +51,38 @@ whole disc) and `carin/serializer` (blocks, placement, search blocks, ISO 9660).
 
 ## 3. What the software does with it
 
+### 3.1 Claims
+
+The checks cannot use the Chislehurst image, which is not in the repository. They build a disc of their own from 13 made-up roads in the North Sea, with the
+same code and donor (`evidence/checks/osm_disc.py`; FW-0089 mostly uses original discs). So a claim says what the software does with
+a disc of this kind, and the runs with the Chislehurst map (section 3.2) are single observations.
+
+| Fact | Claim |
+|---|---|
+| **On a CD the volume set identifier (PVD offset 190) must begin with `CARIN`.** With blanks there the CDs 21462 and 21425 and the made-up disc are refused; for the two originals the check also shows that it happens after one read and before the database is opened. `CARINX` is as good as the original. The DVDs 21729 and 21730 are accepted without it. CD 21462 made so long with zeros that the emulated drive reports a DVD is accepted without it too (once, notes of the claim) | FW-0089 |
+| A database that is written new and made of the blocks of section 2 only, all of them plain, with an empty `0x13` and a new `CD-ID`, is accepted without a processor exception, also with the car outside the map | FW-0090 |
+| Up to the map the software asks for `12 07 08 09 00 0B 0A 08 09 16` in this order, not for `0x13`; at 2 km and 5 km it asks for nothing more when `0x16` is the only area layer | FW-0091 |
+| Plain `0x00` tiles are drawn at 100 m to 500 m, with street names at 100 m and 200 m; plain `0x16` tiles at 1 km, 2 km and 5 km | FW-0092 |
+| Destination entry works with search blocks of one country and one town that are written new, and gives a route | FW-0093 |
+| Guidance names the streets of the way in the right order, over two tile edges, up to the destination street | FW-0094 |
+| **A route on the screen does not mean that the street can be reached:** the software shows one to a street that no road joins to the rest | FW-0095 |
+
+`evidence run --only FW-0089` runs one of them (`evidence/README.md`); the commands are in `evidence/claims/firmware.toml`. When the builder gets new
+block types, `evidence/checks/osm_disc.py` ends with an error (code 3) until its list `TYPES` and the claims fit again.
+
+### 3.2 The map of Chislehurst (run once each)
+
 `IMG` is `build/osm_disc/chislehurst.iso`, `TOOLS` is `tools/unit_emulator`. The commands need what the
 [README of the emulator](../../tools/unit_emulator/README.md) lists. **Always give `--pos`:** the default position lies outside this map.
 
-| Seen in the emulator | Command |
+| Seen in the emulator, claim about the made-up disc | Command |
 |---|---|
-| The disc is accepted and the map drawn, without a processor exception. So these are enough: the blocks of section 2, all of them plain, an empty `0x13`, and a new `CD-ID` (98066) | `evidence/checks/unit_disc.py IMG --pos 51.417,0.075 --expect accepted --expect-map yes` |
-| **The volume set identifier (PVD offset 190) must be `CARIN`.** With blanks there the disc is refused after one read; so is CD 21462 with the same change | `evidence/checks/unit_disc.py IMG --pos 51.417,0.075 --patch-file @PVD:0xBE=2020202020 --expect refused`, and the same with `dataset/GBR_IR_13_14.img` |
-| Plain `0x00` tiles are drawn at 100 m to 500 m, with street names at 100 m and 200 m; the two `0x16` tiles at 1 km to 5 km | `TOOLS/trace_disc.py IMG --pos 51.417,0.075 --step scale:-1 --step scale:-1 --step scale:-1 --step scale:4 --step scale:1` |
-| Up to these maps the database process asks for `0x12`, `0x07`, `0x08`, `0x09`, `0x00`, `0x0B`, `0x0A` and `0x16`, not for `0x13`. The drive delivers the whole database in 4 reads, before the menu is there | the same; `demand.csv` and `reads.csv` |
-| Destination entry and a route to six streets, 1 to 3.1 km. WARATAH DRIVE and BETTENSON CLOSE cannot be entered on CD 21462; WALDEN ROAD can, and the route is 2.4 km long on both discs. `result=route` says only that a route was calculated, not that it reaches the street: ACACIA WAY, which no road of this map joins to the rest, gives a route of 5.4 km too | `TOOLS/drive_route.py IMG --pos 51.4115,0.0700 --country "UNITED KINGDOM" --town CHISLEHURST --street "WARATAH DRIVE" --expect result=route` |
-| Guidance to a street that CD 21462 lacks: at 2,529 m the car is on WALDEN RD., next WARATAH DR., 0 km left; at 2,540 m it is on WARATAH DR., and the picture shows the destination symbol. With the voice (`--speech`) 8 announcements of 50 words in all were given; what they say was not checked | the same with `--streets --speech --track FILE --expect result=driven --expect traps=0`; the track is made from the OSM points of the way there. `result=driven` says only that the car came to the end of the track; the arrival is in the lines with the road and the distance |
+| The disc is accepted and the map drawn, without a processor exception. So these are enough: the blocks of section 2, all of them plain, an empty `0x13`, and a new `CD-ID` (98066) (FW-0090) | `evidence/checks/unit_disc.py IMG --pos 51.417,0.075 --expect accepted --expect-map yes` |
+| With blanks in the volume set identifier the disc is refused after one read (FW-0089) | `evidence/checks/unit_disc.py IMG --pos 51.417,0.075 --patch-file @PVD:0xBE=2020202020 --expect refused` |
+| Plain `0x00` tiles are drawn at 100 m to 500 m, with street names at 100 m and 200 m; the two `0x16` tiles at 1 km to 5 km (FW-0092) | `TOOLS/trace_disc.py IMG --pos 51.417,0.075 --step scale:-1 --step scale:-1 --step scale:-1 --step scale:4 --step scale:1` |
+| Up to these maps the database process asks for `0x12`, `0x07`, `0x08`, `0x09`, `0x00`, `0x0B`, `0x0A` and `0x16`, not for `0x13`. The drive delivers the whole database in 4 reads, before the menu is there (FW-0091) | the same; `demand.csv` and `reads.csv` |
+| Destination entry and a route to six streets, 1 to 3.1 km. WARATAH DRIVE and BETTENSON CLOSE cannot be entered on CD 21462; WALDEN ROAD can, and the route is 2.4 km long on both discs. `result=route` says only that a route was calculated, not that it reaches the street: ACACIA WAY, which no road of this map joins to the rest, gives a route of 5.4 km too (FW-0093, FW-0095) | `TOOLS/drive_route.py IMG --pos 51.4115,0.0700 --country "UNITED KINGDOM" --town CHISLEHURST --street "WARATAH DRIVE" --expect result=route` |
+| Guidance to a street that CD 21462 lacks: at 2,529 m the car is on WALDEN RD., next WARATAH DR., 0 km left; at 2,540 m it is on WARATAH DR., and the picture shows the destination symbol. With the voice (`--speech`) 8 announcements of 50 words in all were given; what they say was not checked (FW-0094) | the same with `--streets --speech --track FILE --expect result=driven --expect traps=0`; the track is made from the OSM points of the way there. `result=driven` says only that the car came to the end of the track; the arrival is in the lines with the road and the distance |
 | Guidance over 2.1 km and across a tile edge to the near end of WALDEN ROAD (the track goes on for 0.45 km): the line with the road goes from CAMDEN CL. over SCHOOL RD., ROYAL PARADE, CENTRE COM. RD., HIGH ST. and WILLOW GROVE to WALDEN RD. This drive had no voice | the same with `--street "WALDEN ROAD" --streets --track FILE --expect result=driven --expect traps=0` |
 | With the car in central London, outside the map: accepted, an empty map, no exception | `evidence/checks/unit_disc.py IMG --pos 51.5074,-0.1278 --expect accepted` |
 
