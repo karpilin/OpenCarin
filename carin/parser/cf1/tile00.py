@@ -36,6 +36,7 @@ from .constants import (T_DESC_BASE, T_PROLOG, T_REC_S0, T_REC_S3, T_REC_S4, T_R
 
 SECTOR = 512                                                      # default unit; a CD volume mostly counts 2048-byte units
 ORDER = (0, 1, 2, 3, 4, 5, 6, 7, 9, 8, 10, 11, 12, 13, 14)     # physical order of the sections
+COARSE_REC4 = 26                                                  # a segment of a coarse tile
 S8_REC = 4                                                        # u32 BLOCK_ID per cell (coarse tiles)
 
 
@@ -115,12 +116,14 @@ class Tile00:
     # ------------------------------------------------------------------ create
     @classmethod
     def new(cls, table: dict, bbox: tuple, *, tile_id: int = 0, levels: int = 7, words: bytes = b"",
-            sector: int = SECTOR, align: int = 4) -> "Tile00":
-        """An empty plain (CF=0) street tile over `bbox` = (x0, y0, x1, y1) in CARIN units.
+            sector: int = SECTOR, align: int = 4, block_type: int = 0) -> "Tile00":
+        """An empty plain (CF=0) tile over `bbox` = (x0, y0, x1, y1) in CARIN units.
 
         `table` is the disc's RECORD_SIZE_TABLE. `levels` is the number of level groups (section 3), one per road class.
         `words` are the header bytes after the bbox (+0x54 on), zeros when left out. The unit reads the sections of the discs
         at multiples of 4 bytes, so `align` is 4; the donor's gaps of a parsed tile are kept instead (`align` None).
+        With `block_type` 1, 2 or 3 it is a coarse tile: segment records without street record and flags, no names, and two blank
+        records in each of the sections 0 to 2, as on the CDs.
         """
         from ..geometry import TileFrame
         t = cls()
@@ -130,12 +133,16 @@ class Tile00:
         box = table[T_DESC_BASE] + 4 * 15
         if len(words) > table[T_PROLOG] - box - 16:
             raise TileError(f"{len(words)} header bytes after the bbox, there is room for {table[T_PROLOG] - box - 16}")
-        t.prolog = (struct.pack(">IHBB", tile_id, 0, 0, 0).ljust(box, b"\0") + struct.pack(">4i", *bbox) +
+        t.prolog = (struct.pack(">IHBB", tile_id, block_type, 0, 0).ljust(box, b"\0") + struct.pack(">4i", *bbox) +
                     bytes(words)).ljust(table[T_PROLOG], b"\0")
         t.frame = TileFrame(x0=x0, y0=y0, width=x1 - x0, height=y1 - y0)
         t.groups = [[0, 0] for _ in range(levels)]
         t.passive = {0: [], 1: [], 2: [], 14: []}
         t.raw_sections = {8: [], 9: []}
+        if block_type:
+            t.coarse, t.rec4, t.tail, t.zero_empty = True, COARSE_REC4, None, {14}
+            t._rec[4] = COARSE_REC4
+            t.passive = {0: [[0] * 5, [0] * 5], 1: [[0] * 5, [0] * 5], 2: [[0] * 5, [0] * 5], 14: []}
         t.s4_sentinel = bytes(t.rec4)
         return t
 
@@ -162,7 +169,7 @@ class Tile00:
         base = T[T_DESC_BASE]
         ent = {i: struct.unpack_from(">HH", d, base + 4 * i) for i in range(15)}
         if struct.unpack_from(">H", d, 4)[0] in (1, 2, 3):        # BLOCK_TYPE 0x01-0x03
-            rec4, tail = 26, None                       # coarse tiles (0x01-0x03): no street record, flags or signposts
+            rec4, tail = COARSE_REC4, None              # coarse tiles (0x01-0x03): no street record, flags or signposts
             t.coarse = True
             rec[4] = rec4
         extra = {3: 1, 4: 1}
@@ -566,10 +573,11 @@ class Tile00:
             for x in (s.nxt_a, s.nxt_b) + tuple(t[1] for t in s.turns + s.tolls if isinstance(t[1], Seg)):
                 if x is not None and id(x) not in sid:
                     bad.append(f"S4[{i}] points at a segment that is not in the tile")
-            for tid, tgt, _ in s.turns:
+            for _, tgt, fl in s.turns:
                 if isinstance(tgt, Seg) and id(tgt) in sid and \
-                        not {id(s.a), id(s.b)} & {id(tgt.a), id(tgt.b)}:
-                    bad.append(f"S10 entry of S4[{i}] targets S4[{self.segs.index(tgt)}], no shared node")
+                        not {id(s.a), id(s.b)} & {id(tgt.a), id(tgt.b)} and not self._inside_junction(s, tgt, fl):
+                    bad.append(f"S10 entry of S4[{i}] targets S4[{self.segs.index(tgt)}], no shared node "
+                               f"and no way there over roads of junction type 9")
         lo = 0
         for g, (ns, nn) in enumerate(self.groups):
             nodes = self.nodes5[lo:lo + nn]
@@ -601,6 +609,20 @@ class Tile00:
                 if (s.nxt_a if side == "a" else s.nxt_b) is not want:
                     bad.append(f"node {nd.xy}: next-segment link of S4[{self.segs.index(s)}] breaks the cycle")
         return bad
+
+    def _inside_junction(self, owner: Seg, target: Seg, flag: int) -> bool:
+        """Roads of junction type 9 lead from the end of `owner` that a section 10 flag names to `target`. A way over such
+        roads that reaches the edge of the tile counts too, because it can come back in."""
+        todo, seen = [owner.b if flag & 1 else owner.a], set()
+        while todo:
+            node = todo.pop()
+            onward = [n for s in self.segs if s.raw[0x11] & 15 == 9 and (s.a is node or s.b is node) for n in (s.a, s.b)]
+            if node is target.a or node is target.b or (node.sec == 6 and onward):
+                return True
+            if id(node) not in seen:
+                seen.add(id(node))
+                todo += onward
+        return False
 
     # ------------------------------------------------------------------ geometry helpers
     def local(self, lon: float, lat: float) -> tuple[int, int]:
