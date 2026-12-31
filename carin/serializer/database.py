@@ -1,0 +1,247 @@
+"""A small `/carindb` from blocks: block placement, the start blocks, and the grids that lead to the map tiles.
+
+Order on the disc, as on the 2013/14 CDs (2048-byte sectors): 0x12 superblock, 0x13, 0x07, 0x0B, 0x0A in sectors 0 to 4, then
+whatever is reserved or appended, without gaps. A BLOCK_ID is `sector << 8 | length in sectors`, so a block's id is final as
+soon as its size is known:
+
+    db = Database(constants)
+    a = db.reserve(0x0D, size)              # an id now, the bytes later: for blocks that name each other
+    b = db.append(block)                    # reserve and fill in one step
+    db.fill(a, block_that_names_b)
+    db.fill(FRONT_IDS[0x0A], countries)     # start blocks that are never filled stay empty: a header and zeros
+    db.add_layer(0, root, {tile_id: tile_box, ...})
+    carindb = db.build()                    # writes 0x07 and the BLOCK_MAP of 0x12
+
+What cannot be computed is read from a donor disc when the disc is built (`read_constants`): the superblock with its
+RECORD_SIZE_TABLE, the country records of 0x0A, and parameters of 0x07 and of the street tiles. Every block is plain (CF=0).
+As in the plain blocks of the GB CD 21462 (38,100 of them), header byte +7 is 0.
+"""
+from __future__ import annotations
+
+import re
+import struct
+from dataclasses import dataclass, field
+from typing import Dict, List, Mapping, NamedTuple, Tuple
+
+from carin.parser.iso import CarinVolume, to_carin
+from carin.parser.spatial import (DIR_OFFSET, DIR_RECORD_SIZE, DIR_RECORDS, SpatialIndex, TYPE_CELL, TYPE_DIRECTORY,
+                                  TYPE_GRID, layer_directory)
+
+SECTOR = 2048
+DB_REL = 34
+SUPERBLOCK, BUILD_INFO, LETTERS, COUNTRIES = 0x12, 0x13, 0x0B, 0x0A
+FRONT_IDS = {t: s << 8 | 1 for s, t in enumerate((SUPERBLOCK, BUILD_INFO, TYPE_DIRECTORY, LETTERS, COUNTRIES))}
+MAX_LENGTH = 0xFF                                   # sectors of one block
+
+BLOCK_MAP_DESC = 0x4C                               # superblock: u16 offset, u16 count of the BLOCK_MAP
+BLOCK_MAP_ENTRY = 16
+LETTERS_AT = (0x0C, 0x44)                           # superblock: u32 BLOCK_ID, u16 offset, u16 count of 0x0B, twice
+COUNTRY_RECORD = 56                                 # 0x0A section 1
+UNMAPPED = (TYPE_GRID, TYPE_CELL)                   # block types without a BLOCK_MAP entry
+LAYER_PARAMS = 20                                   # 0x07 layer record: four u16 after BLOCK_ID and root square
+DIR_TAIL = DIR_OFFSET + DIR_RECORDS * DIR_RECORD_SIZE
+STREET_WORDS = (0x54, 0x74)                         # street tile header, after the bbox
+
+Box = Tuple[int, int, int, int]
+
+
+# ------------------------------------------------------------------ the donor
+class CountryRecord(NamedTuple):
+    language: int                                   # of the country's name in 0x0A
+    record: bytes                                   # its record, with 0 for the town list and the points of interest
+
+
+@dataclass(frozen=True)
+class DonorConstants:
+    """What a build takes from a donor disc. `taken` says it in words."""
+    table: Dict[int, int]                           # RECORD_SIZE_TABLE
+    superblock: bytes                               # block 0x12, one sector; its BLOCK_MAP is written anew
+    directory_head: bytes                           # 0x07 +0x08..+0x13
+    layer_params: Tuple[bytes, ...]                 # 0x07, last 8 bytes of each layer record
+    directory_tail: bytes                           # 0x07 +0x164 to the end: trailer, POI categories, country record
+    street_words: bytes                             # street tile header +0x54..+0x73, without the BLOCK_IDs in it
+    bibliography: bytes                             # /BIBLIOGR: CD-ID, DB-REL and the software releases
+    taken: Tuple[str, ...] = ()
+    countries: Mapping[int, CountryRecord] = field(default_factory=dict)     # COUNTRY_ID -> what 0x0A says about it
+
+
+def read_countries(block: bytes) -> Dict[int, CountryRecord]:
+    """The records of a plain 0x0A block by COUNTRY_ID, without what points to other blocks."""
+    out: Dict[int, CountryRecord] = {}
+    offset, count = struct.unpack_from(">HH", block, 8)
+    for at in range(offset, offset + 8 * count, 8):
+        _, language, record_at = struct.unpack_from(">HHI", block, at)
+        record = bytearray(block[record_at:record_at + COUNTRY_RECORD])
+        record[0:8], record[0x18:0x1C] = bytes(8), bytes(4)
+        out.setdefault(struct.unpack_from(">H", record, 0x28)[0], CountryRecord(language, bytes(record)))
+    return out
+
+
+def read_constants(vol: CarinVolume, lon: float, lat: float) -> DonorConstants:
+    """Read the constants from a CD of the 2013/14 kind. The street tile words come from its tile at (lon, lat), or from its
+    first street tile when it has none there."""
+    if vol.sector_size != SECTOR or vol.db_rel != DB_REL:
+        raise ValueError(f"the donor must be a CD with DB-REL {DB_REL} and 2048-byte units, "
+                         f"this one has DB-REL {vol.db_rel} and {vol.sector_size}-byte units")
+    superblock = vol.read_sectors(0, 1)
+    directory = layer_directory(vol)
+    d = directory.payload
+    tile = SpatialIndex(vol).tile_at_xy(0, *to_carin(lon, lat))
+    sector = tile >> 8 if tile else next(b.sector for b in vol.walk() if b.type == 0)
+    words = bytearray(vol.read_sectors(sector, 1)[slice(*STREET_WORDS)])     # the header is not packed
+    struct.pack_into(">II", words, 0, 0, 0)                                  # +0x54 its 0x04 block, +0x58 its 0x03 tile
+    struct.pack_into(">I", words, 0x70 - STREET_WORDS[0], 0x00010000)        # as on tiles without a 0x04 block
+    params = tuple(d[at + LAYER_PARAMS:at + DIR_RECORD_SIZE]
+                   for at in range(DIR_OFFSET, DIR_TAIL, DIR_RECORD_SIZE))
+    path = next((p for p in vol.image.files if p.upper() == "/BIBLIOGR"), None)
+    if path is None:
+        raise ValueError("the donor has no /BIBLIOGR")
+    bibliography = vol.image.read(vol.image.files[path], 0, vol.image.files[path].size)
+    countries = read_countries(vol.block(FRONT_IDS[COUNTRIES] >> 8).payload)
+    return DonorConstants(
+        vol.layout, superblock, d[8:DIR_OFFSET], params, d[DIR_TAIL:], bytes(words), bibliography,
+        ("block 0x12 (sector 0): 2048 bytes, the BLOCK_MAP and the size of the country list in it are replaced",
+         f"block 0x07 (sector {directory.sector}): +0x08..+0x13, the 4 x u16 parameters of the layers written, "
+         f"and +{DIR_TAIL:#x} to the end ({len(d) - DIR_TAIL} bytes)",
+         f"street tile at sector {sector}: header +0x5c..+0x6f (20 bytes)",
+         f"/BIBLIOGR: {len(bibliography)} bytes, the CD-ID in it is replaced",
+         f"block 0x0A (sector {FRONT_IDS[COUNTRIES] >> 8}): the {COUNTRY_RECORD}-byte record of the map's country, "
+         f"without its links"),
+        countries)
+
+
+def bibliography_with_id(text: bytes, cd_id: int) -> bytes:
+    """/BIBLIOGR with another CD-ID. The unit keeps blocks of a disc in a cache by CD-ID, so every disc needs its own."""
+    match = re.match(rb"(CD-ID\s+)(\d+)", text)
+    if not match:
+        raise ValueError("/BIBLIOGR does not begin with a CD-ID")
+    if not 0 < cd_id <= 99_999:
+        raise ValueError(f"CD-ID {cd_id} is not a number of up to five digits")
+    if int(match[2]) == cd_id:
+        raise ValueError(f"CD-ID {cd_id} is the donor's")
+    return match[1] + b"%05d" % cd_id + text[match.end():]
+
+
+# ------------------------------------------------------------------ grids
+def build_grid(cell_side: int, cells: List[int]) -> bytes:
+    """0x08: the 0x09 BLOCK_ID of each cell, column by column from the south-west."""
+    return struct.pack(">IHBBHHI", 0, TYPE_GRID, 0, 0, 0x10, len(cells), cell_side) + struct.pack(f">{len(cells)}I", *cells)
+
+
+def build_cell(root: Tuple[int, int, int], tiles: Mapping[int, Box]) -> bytes:
+    """0x09 over the square `root` = (x0, y0, side): which tile covers each item. An item is the shortest tile side."""
+    x0, y0, side = root
+    item = min(min(b[2] - b[0], b[3] - b[1]) for b in tiles.values())
+    q = side // item
+    ids = sorted(tiles)
+    first = 0x14
+    second = first + 2 * q * q
+    second += -second % 4
+    if side % item or second + 4 * len(ids) > 0xFFFF:
+        raise ValueError(f"a cell of {side} units cannot hold {len(ids)} tiles in items of {item} units")
+    pointers = [0] * (q * q)
+    for i, block_id in enumerate(ids):
+        bx0, by0, bx1, by1 = tiles[block_id]
+        if any((v - o) % item for v, o in ((bx0, x0), (by0, y0), (bx1, x0), (by1, y0))):
+            raise ValueError(f"tile {block_id:#x} does not lie on the items of {item} units")
+        for column in range((bx0 - x0) // item, (bx1 - x0) // item):
+            for row in range((by0 - y0) // item, (by1 - y0) // item):
+                if not (0 <= column < q and 0 <= row < q) or pointers[column * q + row]:
+                    raise ValueError(f"tile {block_id:#x} is outside the root square or overlaps another tile")
+                pointers[column * q + row] = second + 4 * i
+    out = struct.pack(">IHBB4HI", 0, TYPE_CELL, 0, 0, first, q * q, second, len(ids), item)
+    return (out + struct.pack(f">{q * q}H", *pointers)).ljust(second, b"\0") + struct.pack(f">{len(ids)}I", *ids)
+
+
+# ------------------------------------------------------------------ the database
+class Database:
+    def __init__(self, constants: DonorConstants):
+        self.constants = constants
+        self._types: Dict[int, int] = {}                      # BLOCK_ID -> type, in disc order
+        self._data: Dict[int, bytes] = {}                     # BLOCK_ID -> whole sectors
+        self._layers: Dict[int, Tuple[int, int, Tuple[int, int, int]]] = {}      # 0x07 index -> 0x08 id, tile type, root
+        self._next = 0
+        for block_type in FRONT_IDS:
+            self.reserve(block_type, SECTOR)
+
+    @property
+    def sectors(self) -> int:
+        return self._next
+
+    def reserve(self, block_type: int, size: int) -> int:
+        """The BLOCK_ID of a new block of `size` bytes in the next free sectors. `fill` must follow before `build`."""
+        length = -(-size // SECTOR)
+        if not 1 <= length <= MAX_LENGTH:
+            raise ValueError(f"a block of {size} bytes does not fit: a block has 1 to {MAX_LENGTH} sectors")
+        block_id = self._next << 8 | length
+        self._types[block_id] = block_type
+        self._next += length
+        return block_id
+
+    def fill(self, block_id: int, data: bytes) -> None:
+        """Set the bytes of a reserved block. The BLOCK_ID in them is written here, the rest up to the last sector is 0."""
+        block_type = self._types[block_id]
+        if struct.unpack_from(">H", data, 4)[0] != block_type:
+            raise ValueError(f"block {block_id:#x} was reserved for type {block_type:#04x}")
+        size = (block_id & 0xFF) * SECTOR
+        if len(data) > size:
+            raise ValueError(f"block {block_id:#x} has room for {size} bytes, not {len(data)}")
+        self._data[block_id] = (struct.pack(">I", block_id) + data[4:]).ljust(size, b"\0")
+
+    def append(self, data: bytes) -> int:
+        """Place a finished block in the next free sectors; its BLOCK_ID field is set."""
+        block_id = self.reserve(struct.unpack_from(">H", data, 4)[0], len(data))
+        self.fill(block_id, data)
+        return block_id
+
+    def add_layer(self, index: int, root: Tuple[int, int, int], tiles: Mapping[int, Box]) -> int:
+        """Append the 0x09 and 0x08 blocks that lead to `tiles` {BLOCK_ID: box} and list them as layer `index` of 0x07.
+
+        `root` = (x0, y0, side) is one cell, which is enough for a small map. Index 0 is the street layer, 7 is 0x16.
+        """
+        types = {self._types[t] for t in tiles}
+        if len(types) != 1:
+            raise ValueError("a layer has tiles of one type, and at least one tile")
+        if index in self._layers:
+            raise ValueError(f"layer {index} is there already")
+        cell = self.append(build_cell(root, tiles))
+        grid = self.append(build_grid(root[2], [cell]))
+        self._layers[index] = (grid, types.pop(), root)
+        return grid
+
+    def _directory(self) -> bytes:
+        c = self.constants
+        out = bytearray(struct.pack(">IHBB", 0, TYPE_DIRECTORY, 0, 0) + c.directory_head).ljust(DIR_TAIL, b"\0")
+        for index, (grid, _, (x0, y0, side)) in self._layers.items():
+            struct.pack_into(">I4i8s", out, DIR_OFFSET + DIR_RECORD_SIZE * index,
+                             grid, x0, y0, x0 + side, y0 + side, c.layer_params[index])
+        return bytes(out + c.directory_tail)
+
+    def _superblock(self) -> bytes:
+        out = bytearray(self.constants.superblock)
+        at, count = struct.unpack_from(">HH", out, BLOCK_MAP_DESC)
+        for where in LETTERS_AT:
+            struct.pack_into(">I4s", out, where, FRONT_IDS[LETTERS], self._data[FRONT_IDS[LETTERS]][8:12])
+        grids = {block_type: grid for grid, block_type, _ in self._layers.values()}
+        mapped = set()
+        for entry in range(at, at + BLOCK_MAP_ENTRY * count, BLOCK_MAP_ENTRY):
+            block_type = struct.unpack_from(">H", out, entry)[0]
+            ids = [i for i, t in self._types.items() if t == block_type]
+            struct.pack_into(">III", out, entry + 4, grids.get(block_type, 0), min(ids, default=0), max(ids, default=0))
+            mapped.add(block_type)
+        missing = set(self._types.values()) - mapped - set(UNMAPPED)
+        if missing:
+            raise ValueError(f"the donor's BLOCK_MAP has no entry for type {min(missing):#04x}")
+        return bytes(out)
+
+    def build(self) -> bytes:
+        """The bytes of `/carindb`."""
+        self.fill(FRONT_IDS[TYPE_DIRECTORY], self._directory())
+        for block_type in (BUILD_INFO, LETTERS, COUNTRIES):
+            if FRONT_IDS[block_type] not in self._data:
+                self.fill(FRONT_IDS[block_type], struct.pack(">IHBB", 0, block_type, 0, 0))
+        self.fill(FRONT_IDS[SUPERBLOCK], self._superblock())
+        empty = [i for i in self._types if i not in self._data]
+        if empty:
+            raise ValueError(f"block {empty[0]:#x} (type {self._types[empty[0]]:#04x}) was reserved but not filled")
+        return b"".join(self._data[i] for i in self._types)
