@@ -36,11 +36,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 import time
 from collections import Counter
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -56,8 +57,9 @@ from unit_firmware import ISO, Firmware, extract, work_dir  # noqa: E402
 from unit_flash import join_position, make_flash, parse_position, silent_flash  # noqa: E402
 
 NO_NAME, NO_ROUTE, ROUTE, DRIVEN = "name-not-found", "no-route", "route", "driven"
+CHOSEN = "chosen"                # of poi_route.py: the menus were used as asked, and no guidance was wanted
 LATE, STOPPED = "not-arrived", "stopped"
-EXIT = {DRIVEN: 0, ROUTE: 0, NO_DISC: 3, REFUSED: 4, UNCLEAR: 6, NO_NAME: 7, NO_ROUTE: 8, LATE: 9, STOPPED: 10, RESET: RESET_CODE}
+EXIT = {DRIVEN: 0, ROUTE: 0, CHOSEN: 0, NO_DISC: 3, REFUSED: 4, UNCLEAR: 6, NO_NAME: 7, NO_ROUTE: 8, LATE: 9, STOPPED: 10, RESET: RESET_CODE}
 UNEXPECTED = 11
 HOUSE_NUMBER = 3                 # entry "House No. / junction" of the list "Destination input"
 BYTES_PER_MS = 8                 # of the speech output
@@ -67,9 +69,9 @@ PAUSE = 100.0                    # ms without a clip after which the next one be
 def clear(out: Path) -> None:
     """Remove what an earlier run wrote: nothing of it may look like a result of this one."""
     out.mkdir(parents=True, exist_ok=True)
-    names = ["destination.png", "route.png", "stopped.png", "reads.csv", "trip.json",
+    names = ["destination.png", "route.png", "stopped.png", "scale.png", "reads.csv", "trip.json",
              "log/console.txt", "log/stderr.txt", "log/atapi.log"]
-    for path in [out / n for n in names] + sorted(out.glob("drive_*.png")):
+    for path in [out / n for n in names] + sorted([*out.glob("drive_*.png"), *out.glob("menu_*.png")]):
         if path.exists():
             path.unlink()
 
@@ -132,9 +134,14 @@ def drive_route(fw: Firmware, flash: Path, work: Path, disc: Path, position: Tup
                 track: Optional[Track], out: Path,
                 town: str, street: Optional[str] = None, country: Optional[str] = None, kmh: Optional[float] = 40.0, every: int = 1000,
                 pictures: int = 10000, turns: str = "gyro", streets: bool = False, patches: Sequence[Path] = (),
-                start_turn: Optional[str] = None, number: Optional[str] = None) -> dict:
+                start_turn: Optional[str] = None, number: Optional[str] = None,
+                choose: Optional[Callable[[Navigator, Callable[[str], None], dict], Optional[Dict[str, Entry]]]] = None) -> dict:
     """The whole trip; returns what is written to trip.json. `result` is one of the keys of EXIT. `kmh` = None: at the
-    recorded times of the track."""
+    recorded times of the track.
+
+    `choose(unit, picture, found)` is another way to the destination than `town`, `street` and `number`: from the list "Destination
+    input" and back to it. `picture(name)` keeps a picture as menu_<nn>_<name>.png, `found` takes more facts, as text. Without a result
+    nothing was chosen, and the run ends without guidance."""
     start_turn = start_turn or ("jump" if turns == "jump" else "gyro")
     changes = [p for path in patches for p in parse_disc_patch(path.read_text())]
     label, files = [], FileMap(())
@@ -149,7 +156,7 @@ def drive_route(fw: Firmware, flash: Path, work: Path, disc: Path, position: Tup
             "flash_sha256": hashlib.sha256(flash.read_bytes()).hexdigest(), "track_points": len(track.points) if track else 0,
             "track_m": round(track.length, 1) if track else 0.0, "speed_kmh": kmh, "turns": turns, "start_turn": start_turn, "result": "", "message": None,
             "responds": None, "stopped_ms": None, "reset_ms": None, "destination": None, "route": None, "driven_m": None, "max_off_track_m": None, "late_s": None,
-            "phases": [], "samples": []}
+            "phases": [], "samples": [], "found": {}}
     frames, host = {}, time.monotonic()
     clips: List[Clip] = []
     words: List[Word] = []
@@ -185,6 +192,10 @@ def drive_route(fw: Firmware, flash: Path, work: Path, disc: Path, position: Tup
             keep(f"drive_{sample.ms:07d}", frame)
             next_picture = sample.ms + pictures
 
+    def picture(name: str) -> None:
+        pictures_taken = sum(key.startswith("menu_") for key in frames)
+        keep(f"menu_{pictures_taken + 1:02d}_{re.sub('[^a-z0-9]+', '_', name.lower())}", unit.frame())
+
     def travel() -> str:
         nonlocal next_picture
         unit.boot_to_menu()
@@ -201,7 +212,11 @@ def drive_route(fw: Firmware, flash: Path, work: Path, disc: Path, position: Tup
             unit.face(track.heading(0.0))
         else:
             unit.command("H %.3f" % track.heading(0.0))
-        trip["destination"] = {k: v._asdict() for k, v in unit.enter_destination(town, street, country).items()}
+        entries = choose(unit, picture, trip["found"]) if choose else unit.enter_destination(town, street, country)
+        if entries is None:
+            phase("menus")
+            return CHOSEN
+        trip["destination"] = {k: v._asdict() for k, v in entries.items()}
         if number:
             trip["destination"]["number"] = enter_number(unit, number)._asdict()
         keep("destination", unit.frame())
@@ -213,11 +228,13 @@ def drive_route(fw: Firmware, flash: Path, work: Path, disc: Path, position: Tup
         phase("route")
         if not route.found:
             return NO_ROUTE
-        if track is None:
-            return ROUTE
-        if streets:
+        if streets and (track or choose):
             unit.finest_scale()
             phase("scale")
+        if track is None:
+            if streets and choose:
+                keep("scale", unit.frame())
+            return ROUTE
         next_picture = unit.ms
         try:
             unit.drive(track, kmh, every, turns=turns, on_sample=on_sample)
@@ -241,7 +258,7 @@ def drive_route(fw: Firmware, flash: Path, work: Path, disc: Path, position: Tup
                 trip["result"], trip["message"] = NO_NAME, str(e)
                 keep("stopped", unit.frame())
                 phase("stopped")
-            if trip["route"]:                    # guidance was started: does the software live?
+            if trip["route"] or (choose and trip["result"] in (CHOSEN, NO_NAME)):      # guidance was started, or the menus used: does the software live?
                 trip["responds"] = unit.responds()
                 phase("check")
                 if not trip["responds"]:
@@ -271,7 +288,7 @@ def drive_route(fw: Firmware, flash: Path, work: Path, disc: Path, position: Tup
 
 def facts(trip: dict) -> dict:
     """What --expect can ask for, as text."""
-    out = {"result": trip["result"], "traps": str(trip["traps"]), "words": announcements(trip["words"])}
+    out = {"result": trip["result"], "traps": str(trip["traps"]), "words": announcements(trip["words"]), **trip["found"]}
     for what, entry in (trip["destination"] or {}).items():
         out[what] = entry["chosen"]
     if trip["route"] and trip["route"]["remaining_m"] is not None:

@@ -3,7 +3,7 @@
 
     python tools/build_osm_disc.py OSM.json --donor DONOR.img --out build/osm_disc/map.iso
         [--box W,S,E,N] [--without FEATURE ...] [--centre LAT,LON] [--cd-id N]
-        [--place NAME --region NAME --country NAME]
+        [--place NAME --region NAME --country NAME] [--poi-table FILE]
 
 OSM.json is an Overpass answer: that of tools/build_osm_disc.overpassql for a full map, or an extract of roads alone (query in
 carin/osm/graph.py). DONOR is the image of a 2013/14 BMW CD (DB-REL 34, 2048-byte units, e.g. CD-ID 21462). Only constants
@@ -19,8 +19,11 @@ What the extract holds goes on the disc:
   ground         parks, woods, water, built-up land, railways and place names at all scales. Needs shapely
   coarse         the main roads once more as a coarse road level, for planning long routes. Not on a map without ground, and not when
                  they do not hang together; the tool says so
+  pois           points of interest: petrol stations, car parks, hospitals, restaurants and so on, for the menus and as symbols on the map.
+                 Which ones is written in carin/osm/poi_categories.toml; --poi-table takes an edited copy of it. Speed cameras are switched
+                 off there: the software has no category for them and gives no warning. Needs Python 3.11, to read the table
 A map of roads alone has the main roads for the scales from 1 km up, and one town, --place, with all named streets. --without
-leaves a feature out. There are no points of interest.
+leaves a feature out.
 
 The tool says what it could not place, and names the streets that no road on the map joins to the rest, as happens at the
 edge of an extract; they can still be chosen as a destination, but no road of the map leads to them. Such images were run in the
@@ -45,18 +48,20 @@ from carin.osm.disc import MapDatabase, build_image, build_map, default_cd_id  #
 from carin.osm.extract import Ground, MapInput, read_extract  # noqa: E402
 from carin.osm.graph import Plane, RoadGraph, overpass_elements  # noqa: E402
 from carin.osm.numbers import NO_NUMBERS  # noqa: E402
+from carin.osm.pois import TABLE, PoisFound, PoiTable, read_poi_table  # noqa: E402
 from carin.osm.rules import CLOSED_BLOCKED, CLOSED_THROUGH, OFF_MAP, PASSABLE, ROAD_END, WAY_IN  # noqa: E402
 from carin.osm.streets import Place, TileGrid, cut_off_streets  # noqa: E402
 from carin.parser.cf1.tile00 import TileError  # noqa: E402
 from carin.parser.countries import COUNTRY_IDS  # noqa: E402
 from carin.parser.iso import CarinVolume, open_image, to_wgs84  # noqa: E402
-from carin.serializer.database import SECTOR, read_constants  # noqa: E402
+from carin.serializer.database import SECTOR, donor_categories, read_constants  # noqa: E402
 
 COUNTRY_ID_OF = {iso: number for number, iso in COUNTRY_IDS.items()}
-FEATURES = ("towns", "numbers", "restrictions", "barriers", "ground", "coarse")
+FEATURES = ("towns", "numbers", "restrictions", "barriers", "ground", "coarse", "pois")
 OUTCOMES = {                       # of a barrier, in the order in which they are printed
     CLOSED_BLOCKED: "closed, no car passes", CLOSED_THROUGH: "closed, on a road that goes on at both sides",
     WAY_IN: "a way in but not a way through", ROAD_END: "at the end of a road", PASSABLE: "open to cars"}
+MOST_IDS = 20                      # OSM ids in a note about points of interest; of more only the number is told
 BARE = 500                         # metres the map square may reach beyond the roads without a word
 
 
@@ -91,6 +96,9 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     p.add_argument("--without", action="append", default=[], choices=FEATURES, metavar="FEATURE",
                    help=f"leave a feature out, repeatable: {', '.join(FEATURES)}. Without towns all streets are in --place; without "
                         "barriers gates and bollards are open, and private streets are ordinary ones")
+    p.add_argument("--poi-table", type=Path, default=TABLE, metavar="FILE",
+                   help="which objects become points of interest, an edited copy of carin/osm/poi_categories.toml (default: that file). Tags that "
+                        "are new in it have to be in the query too, tools/build_osm_disc.overpassql")
     p.add_argument("--place", default="Chislehurst",
                    help="the name of the map; also the town of all streets when the extract has no places (default %(default)s)")
     p.add_argument("--region", default="Kent",
@@ -121,6 +129,8 @@ def leave_out(data: MapInput, features: Collection[str]) -> MapInput:
         data = replace(data, graph=roads(restricted=False), closed={}, barriers=())
     if "ground" in features:
         data = replace(data, ground=Ground())
+    if "pois" in features:
+        data = replace(data, pois=PoisFound())
     return data
 
 
@@ -166,6 +176,11 @@ def streets_report(built: MapDatabase) -> List[str]:
     out.append(f"area: {x0:.4f},{y0:.4f},{x1:.4f},{y1:.4f} (W,S,E,N)")
     out.append(f"total: {len(built.tiles)} street tiles, {len(roads)} segments, {sum(r.restricted for r in roads)} of them in private or "
                f"gated streets, {sum(r.connector for r in roads)} in service roads that join a street to the rest")
+    metres = Counter()
+    for street in built.tiles.values():
+        for s in street.tile.segs:
+            metres[s.raw[0x10] & 15] += s.u16(0x0C)
+    out.append(f"road classes: {', '.join(f'{road_class}: {metres[road_class] / 1000:.1f} km' for road_class in sorted(metres))}")
     if built.grid.width < TileGrid.width:
         out.append(f"note: the streets are dense, so all street tiles are {built.grid.width} x {built.grid.height} CARIN units, not "
                    f"{TileGrid.width} x {TileGrid.height}")
@@ -248,6 +263,34 @@ def ground_report(built: MapDatabase, data: MapInput) -> List[str]:
     return out
 
 
+def pois_report(built: MapDatabase, found: PoisFound, table: PoiTable) -> List[str]:
+    """What is on the disc, by category, and what is not and why. An object can be in several categories."""
+    if not (found.pois or found.left_out):
+        return ["note: there are no points of interest in the extract; the query tools/build_osm_disc.overpassql asks for them"]
+    count = Counter(p.category for p in built.pois)
+    out = [f"points of interest: {len(built.pois)} in {len(count)} categories, {sum(p.national for p in built.pois)} of them in the lists of the "
+           f"country too"]
+    out += [f"  {code} {table.names[code]}: {n}" for code, n in sorted(count.items())]
+    out += [f"note: {n} points of interest left out, {reason}" for reason, n in Counter(reason for _, reason in built.pois_left_out).items()]
+    if not any(p.source[0] == "n" and not (p.house or p.postcode) for p in found.pois if p.category != table.centres.code):
+        out.append("note: every point of interest that is a node has an address; an extract made with an older query has only those")
+    ids: Dict[Tuple[int, str], List[str]] = defaultdict(list)
+    for code, osm, reason in found.left_out:
+        ids[code, reason].append(osm)
+    out += [f"note: {code} {table.names[code]}, left out, {reason}: {len(them)}{' (' + ', '.join(them) + ')' if len(them) <= MOST_IDS else ''}"
+            for (code, reason), them in sorted(ids.items())]
+    brand_of = {(p.source, p.category): p.brand for p in found.pois}
+    bare = Counter(p.town for p in built.pois if brand_of[p.source, p.category] and not p.brand)
+    out += [f"note: {n} points of interest in {town} have no brand on the disc, since its list of brands is full" for town, n in bare.items()]
+    same: Dict[int, List[str]] = defaultdict(list)
+    for code, osm, larger in found.twice:
+        same[code].append(f"{osm} is {larger}")
+    out += [f"note: {code} {table.names[code]}, mapped twice: {', '.join(them)}" for code, them in sorted(same.items())]
+    if found.notes:
+        out.append(f"note: points of interest, {', '.join(f'{n} {what}' for what, n in found.notes.items())}")
+    return out
+
+
 def cut_off_report(built: MapDatabase) -> List[str]:
     out = []
     cut_off = cut_off_streets(built.tiles, built.grid)
@@ -261,13 +304,16 @@ def cut_off_report(built: MapDatabase) -> List[str]:
 def main(argv: Optional[List[str]] = None) -> int:
     a = parse_args(argv)
     try:
-        data = leave_out(read_extract(overpass_elements(a.osm)), a.without)
+        table = None if "pois" in a.without else read_poi_table(a.poi_table)
+        data = leave_out(read_extract(overpass_elements(a.osm), table), a.without)
         west, south, east, north = a.box or data.graph.extent()
         image = open_image(str(a.donor))
         try:
             constants = read_constants(CarinVolume(image), (west + east) / 2, (south + north) / 2)
         finally:
             image.close()
+        if table:
+            table.refuse_unknown(donor_categories(constants))
         place = Place(a.place, a.region, a.country, COUNTRY_ID_OF[a.country_code])
         built = build_map(data, constants, place, box=a.box, centre=a.centre and (a.centre[1], a.centre[0]),
                           coarse_level=False if "coarse" in a.without else None)
@@ -288,7 +334,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     for line in constants.taken:
         print(f"  {line}")
     for line in (*streets_report(built), *coarse_report(built), *places_report(built), *rules_report(built, data), *ground_report(built, data),
-                 *cut_off_report(built)):
+                 *(pois_report(built, data.pois, table) if table else ()), *cut_off_report(built)):
         print(line)
     if data.notes:
         print(f"note: in the extract, {', '.join(f'{n} {what}' for what, n in data.notes.items())}")

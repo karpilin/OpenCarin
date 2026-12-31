@@ -57,9 +57,39 @@ way(r.regions)->.regionways;
 )->.addresses;
 way(r.addresses)->.addressways;
 rel[type~"^(associatedStreet|street)$"]({{box}})->.streetrels;
+// points of interest; carin/osm/poi_categories.toml says what is made of them. A tag that is new there has to be here too
+(
+  nwr[amenity~"^(fuel|car_rental|parking|restaurant|fast_food|cafe|food_court|ice_cream|bank|bureau_de_change|community_centre|social_centre|library|courthouse|embassy|atm|theatre|arts_centre|concert_hall|cinema|place_of_worship|conference_centre|exhibition_centre|events_venue|hospital|police|townhall|post_office|doctors|dentist|clinic|veterinary|pharmacy|ferry_terminal|bus_station|school|kindergarten|college|university|childcare|pub|bar|nightclub|casino|biergarten|vehicle_inspection)$"]({{box}});
+  nwr[shop~"^(car|car_repair|tyres|car_rental|chemist|supermarket|convenience|department_store|mall|general|wholesale|variety_store|frozen_food|motorcycle|motorcycle_repair)$"]({{box}});
+  nwr[tourism~"^(attraction|zoo|aquarium|hotel|motel|guest_house|hostel|bed_and_breakfast|apartment|museum|gallery|theme_park)$"]({{box}});
+  nwr[tourism=information][information~"^(office|visitor_centre)$"]({{box}});
+  nwr[leisure~"^(sports_centre|fitness_centre|stadium|sports_hall|ice_rink|bowling_alley|horse_riding|water_park|marina|golf_course|park|nature_reserve|common)$"]({{box}});
+  nwr[club~"^(sport|bowling)$"]({{box}});
+  nwr[healthcare]({{box}});
+  nwr[social_facility~"^(nursing_home|assisted_living|group_home)$"]({{box}});
+  nwr[office~"^(diplomatic|government|company)$"]({{box}});
+  nwr[craft~"^(car_repair|car_painter)$"]({{box}});
+  nwr[historic][name]({{box}});
+  nwr[landuse~"^(cemetery|industrial|commercial|recreation_ground|village_green)$"][name]({{box}});
+  nwr[railway~"^(station|halt)$"]({{box}});
+  nwr[aeroway~"^(aerodrome|terminal)$"]({{box}});
+  nwr[highway~"^(services|rest_area|speed_camera)$"]({{box}});
+  nwr[barrier=border_control]({{box}});
+  nwr[man_made=works][name]({{box}});
+  nwr[building=theatre][name]({{box}});
+  nwr[atm=yes]({{box}});
+  nwr[boundary=national_park]({{box}});
+)->.pois;
+// not of type=route: "Watling Street" is historic, and its member ways are roads of half of England
+rel.pois[type~"^(multipolygon|boundary|site)$"]->.poirels;
+way(r.poirels)->.poiways;
+rel[type=enforcement]({{box}})->.enforcement;      // cameras of average speed and red light schemes, where mapped
+node(r.enforcement)->.devices;
+node[entrance]({{box}})->.doors;                   // the main entrance of large grounds
 (
   .roads; .turns; .turnways; .areaways; .arearels; .arearelways; .rail; .places; .placeways; .regions; .regionways;
   .addresses; .addressways; .streetrels;
+  .pois; .poiways; .enforcement; .devices; .doors;
 )->.all;
 ( .all; node(w.all); );
 out body qt;

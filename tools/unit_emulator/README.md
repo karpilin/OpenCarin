@@ -21,7 +21,7 @@ its `NOTES.md` at that commit. `flash_image.py` was ported from the mk4-nav-re w
 version just before it, whose sources of the processor, the drive, the flash, the sensors and the picture are the same. "An earlier version" below is an older one that can give other results.
 
 **Another commit of mk4emu:** change it in `requirements.txt`, and `VERSION` in `mk4emu_dep.py` with it. The numbers in this file, `KNOWN_MAPS` in `edit_roundtrip.py`, the digests in
-`unit_disc.py` and the claims FW-0073 to FW-0106 must then be measured again (`evidence run --only FW`, `accept_matrix.py --twice`, the commands below).
+`unit_disc.py` and the claims FW-0073 to FW-0113 must then be measured again (`evidence run --only FW`, `accept_matrix.py --twice`, the commands below).
 `evidence` is the runner of the claims; how to build it is in [`evidence/README.md`](../../evidence/README.md), section Runner. That needs cargo, which the image of `Dockerfile` does not have. Another installed version gives a warning.
 
 ## Requirements
@@ -64,6 +64,7 @@ The first two are not needed: the tools below do the extraction and the flash th
 | `evidence/checks/osm_disc.py` | check for the evidence registry: builds a small disc from made-up roads, or with `--map` from a made-up map with everything (`evidence/checks/invented_map.py`), and runs `unit_disc.py`, `trace_disc.py` or `drive_route.py` with it, or compares the maps of several such discs (`drawn`, `ground`) |
 | `accept_matrix.py` | runs 224 cases through `unit_disc.py` and prints a table |
 | `drive_route.py` | enters a destination, starts guidance, drives the car along a track |
+| `poi_route.py` | the same with a point of interest: lists the categories and entries that the menus offer, chooses one, starts guidance to it |
 | `live.py`, `live.sh` | the unit in the browser; `live.sh` is the same in Docker, also from Git Bash |
 | `mk4emu_dep.py` | finds the package mk4emu, checks its version, builds the binary. A script imports it before anything of mk4emu |
 | `mk4emu.unit`, `mk4emu.nav`, `mk4emu.csf` | libraries in the package: class `Unit` (knob, keys, time, pictures, disc reads, memory, breakpoints, bus, power), class `Navigator` (destination, guidance, driving), voice files |
@@ -75,7 +76,7 @@ at the same time need different `--out` directories if they have the same disc a
 (`drive_route.py`: with a digest of them), so a later run with the same ones replaces the files of the earlier. `edit_roundtrip.py` has no
 `--out` and names its directory after the image file only: use different `--work` directories.
 
-Exit codes of `run_disc.py`, `trace_disc.py` and `drive_route.py`: 0 done, 1 error, 2 usage, 3 the unit says that there is no disc, 4 it refuses the disc, 6
+Exit codes of `run_disc.py`, `trace_disc.py`, `drive_route.py` and `poi_route.py`: 0 done, 1 error, 2 usage, 3 the unit says that there is no disc, 4 it refuses the disc, 6
 neither refused nor accepted, 12 the software reset the unit, which ends the run (`reset_ms` in the result file; `trace_disc.py` then writes no tables). Their other codes, and those of the other tools, are in the sections below.
 
 Other files:
@@ -456,6 +457,34 @@ as shown afterwards, in the language of the menus: `HAUSNUMMER 222`, with `--spe
 line of the guidance page in the order of driving, up to the first comma), `words` (what was said, with `--speech`), and `<phase>_reads`, `<phase>_sectors` for the phases `start`, `destination`, `route`, `scale`,
 `drive`. With `--expect result=no-route` a run without a route is the good case and gives 0. A bad result that no `--expect result=` names keeps its own code.
 With `--expect`, failed READ commands end the tool with 1. Processor exceptions alone do not change the exit code.
+
+### Points of interest: poi_route.py
+
+`poi_route.py` goes through "Information", "General Destinations" of the destination menu instead of the speller for streets; the rest of the trip is that of `drive_route.py`, with its options
+`--pos`, `--speed`, `--pictures`, `--track`, `--streets`, `--expect`, `--out`, `--iso`, `--work`. Voices are always installed, so the menus are in English.
+
+```
+python tools/unit_emulator/poi_route.py dataset/GBR_IR_13_14.img --pos 51.417,0.075
+python tools/unit_emulator/poi_route.py dataset/GBR_IR_13_14.img --pos 51.417,0.075 --category "PETROL STATIONS" --list 5
+python tools/unit_emulator/poi_route.py dataset/GBR_IR_13_14.img --pos 51.417,0.075 --from destination --town BROMLEY \
+    --country "UNITED KINGDOM" --category RESTAURANTS --spell --pick "NAME" --route
+```
+
+| Option | |
+|---|---|
+| `--from car` | "Info on location": the nearest ones to the car, with their distance (default) |
+| `--from destination`, `--from country` | the lists of the town given with `--town`, or the national lists of its country; `--country` as in `drive_route.py` |
+| `--category NAME` | as the menu shows it; without it every category that can be chosen is listed, group by group, and the run ends |
+| `--list N` | reads the first N entries (8) |
+| `--pick NAME[;TOWN]` | takes the first entry with this name; the town tells entries of one name apart in the list of the nearest ones |
+| `--spell` | enters the name of `--pick` on the speller; for `destination` and `country` only |
+| `--route` | starts guidance; `--track` implies it |
+
+`facts` in `trip.json` has, besides those of `drive_route.py`: `groups` (how many can be chosen), `offered` (the categories, `;` between them and ` | ` between groups), `list`, `poi` (the entry taken) and
+`destination_page` (the lines of the destination afterwards). The result `chosen` (exit code 0) means that no route was asked for; exit code 7 also stands for a category or an entry that is not offered.
+
+What the menus do, seen in the emulator: groups and entries without a point of interest are grey and the cursor passes over them; when the next one that can be chosen is below the page, a detent only scrolls and the
+cursor stays on its line. An entry too long for its line shows its start, and its end while the cursor is on it; the tool puts the two together. The character `+` is read as `?`.
 
 ### Voices and the language of the menus
 
@@ -922,6 +951,7 @@ the package mk4emu 202 passed and 17 skipped. The emulator has tests of its own 
 | `test_unit_emulator_patch.py` | `image_patch.py`, `edit_roundtrip.py` |
 | `test_unit_emulator_accept.py` | `unit_disc.py`, `accept_matrix.py`, exit codes of `unit_tool.py` |
 | `test_osm_disc_check.py` | `evidence/checks/osm_disc.py` |
+| `test_unit_emulator_poi.py` | `poi_route.py`: grey groups and scrolling lists drawn by a stand-in, choosing and spelling an entry, the command line |
 | `test_unit_emulator_nav.py` | `drive_route.py`, and of `mk4emu.nav` the speller and the reading of the pages |
 
 Without mk4emu they are skipped, except `test_unit_emulator_files.py` and a part of `test_mk4emu_dep.py`; those that run the emulator also without Linux, make or a C compiler. They use synthetic data and stand-ins for the unit. What needs the real software, the way through the menus and what the pages look like, is
