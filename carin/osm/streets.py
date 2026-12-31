@@ -51,7 +51,8 @@ Point = Tuple[int, int]            # grid steps, from the south-west corner of t
 # the segments matched with that highway value carry; the two motorway rows, for which there was no sample, follow
 # 03-road-network.md 6.7. On the 2,237 matched segments of classes 0 to 5 the table gives the disc's class for 84 %, the
 # speed for 86 % and the form for 98 %. The speed byte is a category per kind of road, not the limit; 0x80 in it is
-# "built-up area".
+# "built-up area". Those shares were measured before slow streets were told apart: class 5 is the street of a 20 mph zone, with
+# the 20 mph category that class 4 never has. OSM has `maxspeed` for them; docs/carindb/14-osm-disc.md 3.1 says how well it fits.
 MOTORWAY, ON_SLIP, DUAL, OTHER_ON_SLIP, SINGLE = 0, 1, 4, 8, 12       # form of way
 SLIP_ROLE = {ON_SLIP: 1, OTHER_ON_SLIP: 1}                            # +0x18 repeats the role of a slip road
 LOCAL = (4, 0x8B, SINGLE)
@@ -63,7 +64,9 @@ KINDS = {
     "tertiary": (3, 0x8B, SINGLE), "tertiary_link": (3, 0x8B, SINGLE),
 }
 FAST_TRUNK_MPH, FAST_TRUNK = 50, 0x96
-SLOW_TERTIARY_MPH, SLOW_TERTIARY = 20, 0x85
+SLOW_MPH, SLOW = 20, 0x85                                             # a signed limit up to this one, and its speed byte
+SLOW_LOCAL_CLASS = 5                                                  # tertiary roads keep their class, and stay on the 1 km map
+LOCAL_KINDS = ("unclassified", "residential", "living_street", "road", "service")
 DUAL_WHEN_ONEWAY = ("trunk", "primary", "secondary")
 WITH_FLOW, AGAINST_FLOW = 0x10, 0x20                                  # one-way bits of +0x0B
 ORDINARY, ROUNDABOUT = 0x20, 0x26                                     # junction byte +0x11
@@ -90,8 +93,11 @@ def attributes(road: Road) -> Attributes:
     road_class, speed, form = KINDS.get(road.highway, LOCAL)
     if road.highway == "trunk" and (road.maxspeed_mph or 0) >= FAST_TRUNK_MPH:
         speed = FAST_TRUNK
-    if road.highway == "tertiary" and road.maxspeed_mph == SLOW_TERTIARY_MPH:
-        speed = SLOW_TERTIARY
+    if road.maxspeed_mph is not None and road.maxspeed_mph <= SLOW_MPH:
+        if road.highway in LOCAL_KINDS:
+            road_class, speed = SLOW_LOCAL_CLASS, SLOW
+        elif road.highway == "tertiary":
+            speed = SLOW
     if road.oneway and road.highway in DUAL_WHEN_ONEWAY and not road.roundabout:
         form = DUAL
     flags = NARROW if road.oneway and road_class > MAIN_CLASS else WIDE

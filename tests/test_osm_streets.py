@@ -292,6 +292,44 @@ def test_attributes_and_names():
     assert disc_text("St George\u2019s Rd \u2013 \u201cA\u201d") == "st george's rd - \"a\"" and disc_text("\u2122 Road") == "tm road"
 
 
+def limited(highway, limit, **more):
+    tags = {"highway": highway, **({"maxspeed": limit} if limit else {}), **more}
+    return build_graph(elements(ways=[(1, [1, 2], tags)])).roads[0]
+
+
+@pytest.mark.parametrize("highway", ["residential", "unclassified", "living_street", "road", "service"])
+def test_a_local_street_of_at_most_20_mph_is_class_5(highway):
+    for limit in ("20 mph", "5 mph", "30", "32"):                            # without a unit it is km/h
+        assert attributes(limited(highway, limit))[:2] == (5, 0x85), limit
+    for limit in ("21 mph", "30 mph", "33", "50", "signals", None):
+        assert attributes(limited(highway, limit))[:2] == (4, 0x8B), limit
+
+
+def test_only_the_class_and_speed_of_a_slow_street_change():
+    for more in ({}, {"oneway": "yes"}, {"junction": "roundabout"}, {"bridge": "yes"}):
+        assert attributes(limited("residential", "20 mph", **more))[2:] == attributes(limited("residential", None, **more))[2:]
+    private = replace(limited("residential", "20 mph"), restricted=True)
+    assert attributes(private).road_class == 6                               # no way through goes before slow
+
+
+def test_other_slow_roads_keep_their_class():
+    for limit in ("20 mph", "10 mph"):
+        assert attributes(limited("tertiary", limit))[:2] == (3, 0x85)
+        assert attributes(limited("secondary", limit))[:2] == (3, 0x8B) and attributes(limited("primary", limit))[:2] == (2, 0x8B)
+    assert attributes(limited("tertiary", "30 mph"))[:2] == (3, 0x8B)
+
+
+def test_a_street_with_a_slow_part_has_one_run_per_class():
+    ways = [(1, [1, 2], {"highway": "residential", "name": "Zebra Road"}),
+            (2, [2, 5], {"highway": "residential", "name": "Zebra Road", "maxspeed": "20 mph"}),
+            (3, [5, 6], {"highway": "residential", "name": "Zebra Road"}),
+            (4, [6, 7], {"highway": "service", "name": "Apple Lane", "maxspeed": "5 mph"})]
+    street_tile, = linked(build_graph(elements(ways=ways)))[0].values()
+    assert [(s.raw[0x10], s.raw[0x0A]) for s in street_tile.tile.segs] == [(4, 0x8B), (4, 0x8B), (5, 0x85), (5, 0x85)]
+    assert not street_tile.tile.check()
+    assert [(r.label.name, r.count) for r in street_runs(street_tile)] == [("zebra road", 2), ("apple lane", 1), ("zebra road", 1)]
+
+
 def test_grid_covers_the_box():
     for box in ((0.04, 51.395, 0.11, 51.44), (-0.2, 51.3, 0.2, 51.6), (0.075, 51.417, 0.075, 51.417)):
         g = grid_for(box)
