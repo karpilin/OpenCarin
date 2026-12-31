@@ -5,6 +5,9 @@
     python tools/unit_emulator/edit_roundtrip.py dataset/GBR_IR_13_14.img --only place-name,new-street
     python tools/unit_emulator/edit_roundtrip.py dataset/GBR_IR_13_14.img --repack 1      # no unit: encoder check
 
+The emulator is the package mk4emu: pip install -r tools/unit_emulator/requirements.txt, or put
+"uv run --with-requirements tools/unit_emulator/requirements.txt" before the command.
+
 Every scenario edits the tile under the car (St Mary Cray, 51.3905 N 0.1050 E) and most look for names that were found there
 on CD 21462 (GBR_IR_13_14) and DVD 21729; on another disc the scenarios that do not fit are skipped:
 
@@ -53,7 +56,7 @@ from carin.parser.volume_edit import FitError, pack  # noqa: E402
 from disc import FileMap, is_database  # noqa: E402
 from image_patch import BlockEdit, disc_offset, patch_blocks, save_patch, touched_blocks  # noqa: E402
 from run_disc import ACCEPTED, controls, verdict  # noqa: E402
-from unit import EmulatorError, Frame, Unit  # noqa: E402
+from mk4emu.unit import EmulatorError, Frame, Unit  # noqa: E402
 from unit_firmware import ISO, extract, work_dir  # noqa: E402
 from unit_flash import POSITION, make_flash  # noqa: E402
 

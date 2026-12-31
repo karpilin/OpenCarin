@@ -1,6 +1,6 @@
 """tools/unit_emulator/image_patch.py and the edits of edit_roundtrip.py, on images built here.
 
-No firmware, no dataset, no emulator: what the unit draws is covered by running edit_roundtrip.py on a real disc."""
+No firmware, no dataset, no run of the emulator: what the unit draws is covered by running edit_roundtrip.py on a real disc."""
 
 import dataclasses
 import struct
@@ -10,12 +10,14 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("mk4emu", reason="needs the package mk4emu: pip install -r tools/unit_emulator/requirements.txt")
+
 TOOL = Path(__file__).resolve().parents[1] / "tools" / "unit_emulator"
 sys.path.insert(0, str(TOOL))
 
 import edit_roundtrip as er  # noqa: E402
 import image_patch as ip  # noqa: E402
-import unit  # noqa: E402
+from mk4emu import unit  # noqa: E402
 from carin.parser import cf1  # noqa: E402
 from carin.parser.iso import CARIN_WINDOW, CD_SYNC, CarinBlock, CarinVolume, IsoImage  # noqa: E402
 from tests.scale_layer_fixture import TABLE, decode, encode, packed_layer  # noqa: E402

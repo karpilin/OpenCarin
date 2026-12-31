@@ -1,7 +1,9 @@
 """tools/unit_emulator: flash image, settings and position, I-Bus frames, disc patches, PNG, and the C emulator itself.
 
-Synthetic data only. The emulator tests run a small MIPS program that reads sectors through the emulated drive; they
-are skipped when mk4emu can neither be built (Linux with a C compiler and make) nor found.
+Synthetic data only. The emulator tests run a small MIPS program that reads sectors through the emulated drive. They cover
+what the tools and the stored results rely on (disc patches, exit codes, repeatable runs, switching off); the tests of the
+emulator itself are in its own repository. Everything here is skipped when the package mk4emu is not installed, the emulator
+tests also when its binary can neither be built (Linux with a C compiler and make) nor is named by $MK4EMU_BIN or $OCUE_EMU.
 """
 
 import csv
@@ -12,68 +14,29 @@ import struct
 import subprocess
 import sys
 import tarfile
-import threading
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+pytest.importorskip("mk4emu", reason="needs the package mk4emu: pip install -r tools/unit_emulator/requirements.txt")
+
 TOOL = Path(__file__).resolve().parents[1] / "tools" / "unit_emulator"
 sys.path.insert(0, str(TOOL))
 
-from carin.parser.iso import IsoFile  # noqa: E402
 import disc  # noqa: E402
 import flash_image as fi  # noqa: E402
+import mk4emu_dep  # noqa: E402
 import run_disc  # noqa: E402
-import unit  # noqa: E402
+from mk4emu import unit  # noqa: E402
 import unit_firmware  # noqa: E402
 import unit_flash  # noqa: E402
 
 
 # ---------------------------------------------------------------- flash image
-def small_tree():
-    root = fi.Dir()
-    files = {"/compunit/cfg/nav.tib": b"TIB_v1\n", "/compunit/data/spokentext/a_rather_long_name.with.dots": b"x" * 40000,
-             "/compunit/nav/code/tioarch.tar": bytes(range(256)) * 65, "/compunit/exactly8.abc": b"8.3",
-             "/compunit/thirteenchars": b"13", "/compunit/empty": b""}
-    for i in range(300):         # a directory that needs more than one cluster
-        files[f"/compunit/many/file number {i}"] = b"%d" % i
-    for path, content in files.items():
-        fi.put(root, path, content)
-    fi.put(root, "/compunit/an empty directory", None)
-    return root, files
-
-
-@pytest.mark.parametrize("size_mb", [32, 64, 128])     # FAT12, but FAT16 at 128 MB
-def test_flash_round_trip(size_mb):
-    root, files = small_tree()
-    image = fi.build_image(root, size_mb)
-    assert len(image) == size_mb * 1024 * 1024 // 512 * 528
-    volume = fi.Volume(image)
-    assert volume._fat12 == (size_mb < 128)
-    assert volume.files() == files
-    assert ("/compunit/an empty directory", None) in list(volume.walk())
-
-
-@pytest.mark.parametrize("size_mb, root_entries", [(16, 256), (32, 256), (64, 512), (128, 512)])
-def test_each_fat_copy_lies_in_one_flash_block(size_mb, root_entries):
-    """With a FAT copy across a block boundary the V32 software resets itself a few seconds after the start (run in the emulator)."""
-    volume = fi.Volume(fi.build_image(small_tree()[0], size_mb))
-    part, = struct.unpack_from("<I", volume.sector(0), 454)
-    boot = volume.sector(part)
-    reserved, copies, entries = struct.unpack_from("<HBH", boot, 14)
-    fat_size, = struct.unpack_from("<H", boot, 22)
-    assert (copies, entries) == (2, root_entries)
-    for copy in range(copies):
-        first = part + reserved + copy * fat_size
-        assert first // 32 == (first + fat_size - 1) // 32 and first >= 32
-    data = part + reserved + copies * fat_size + entries // 16
-    assert data % 32 == 0
-
-
 def test_of_two_copies_of_a_block_the_whole_one_counts(tmp_path):
-    """A power cut during the replacement of a block leaves two. bootnand.c and unit.py follow the same rule."""
+    """A power cut during the replacement of a block leaves two. bootnand.c and unit.py of mk4emu follow the same rule."""
     root = fi.Dir()
     fi.put(root, "/f", b"new")
     image = bytearray(fi.build_image(root, 16))
@@ -90,52 +53,8 @@ def test_of_two_copies_of_a_block_the_whole_one_counts(tmp_path):
     assert unit.flash_file(path, "/f") == b"new"
 
 
-def test_flash_is_deterministic():
-    assert fi.build_image(small_tree()[0]) == fi.build_image(small_tree()[0])
-
-
-def test_flash_too_small_and_bad_size():
-    root = fi.Dir()
-    fi.put(root, "/big", bytes(17 << 20))
-    with pytest.raises(ValueError, match="too small"):
-        fi.build_image(root, 16)
-    with pytest.raises(ValueError, match="flash size"):
-        fi.build_image(fi.Dir(), 20)
-
-
-def test_ecc_of_erased_and_single_bit():
-    assert fi.ecc256(b"\xff" * 256) == b"\xff\xff\xff"
-    base, one = bytes(256), bytearray(256)
-    one[0x5A] = 0x08
-    difference = [a ^ b for a, b in zip(fi.ecc256(base), fi.ecc256(bytes(one)))]
-    assert sum(bin(d).count("1") for d in difference) == 11       # one of each of the 11 parity pairs
-    assert [fi.block_address(n) for n in (0, 1, 999)] == [0x1001, 0x1002, 0x17CF]
-
-
 # ---------------------------------------------------------------- settings and position
-def test_change_config():
-    table = [fi.Setting("HEAD", "", "m", -1, 0, 0), fi.Setting("A", "", "n", 5, 0, 9), fi.Setting("S1", "", "s", 4, 0, 0),
-             fi.Setting("S2", "", "s", 6, 0, 0)]
-    strings = 0x18 + 8 * len(table)
-    config = bytearray(strings + 10)
-    struct.pack_into(">H6xH6xH", config, 0, 289, len(config), strings)
-    new = fi.change_config(bytes(config), table, {"A": 7, "S2": "abc"})
-    assert struct.unpack_from(">h", new, 0x18 + 8)[0] == 7
-    assert new[strings:] == b"\0\0\0\0abc\0\0\0"
-    assert sum(a != b for a, b in zip(config, new)) == 4
-    for changes in ({"A": 10}, {"NONE": 1}, {"S1": "long"}):
-        with pytest.raises(ValueError):
-            fi.change_config(bytes(config), table, changes)
-    with pytest.raises(ValueError, match="size field"):
-        fi.change_config(bytes(config) + b"\0", table, {})
-
-
-def test_position():
-    saved = b"DP_N_DP_MODE = 4\rDP_PM_LAT = 1\rDP_PM_LON = 2\r"
-    new = fi.change_position(51.3905, 0.105, saved)
-    assert new.startswith(b"DP_N_DP_MODE = 4\rDP_PM_LAT = 285502778\r")
-    assert fi.read_position(new) == pytest.approx((51.3905, 0.105), abs=1e-6)
-    assert fi.read_position(fi.change_position(-33.5, -70.25)) == pytest.approx((-33.5, -70.25), abs=1e-6)
+def test_position_argument():
     assert unit_flash.parse_position("51.3905,0.1050") == (51.3905, 0.105)
     with pytest.raises(ValueError):
         unit_flash.parse_position("91,0")
@@ -183,16 +102,22 @@ def test_at_most_four_voices(tmp_path):
         unit_flash.make_flash(None, tmp_path, voices=["a", "b", "c", "d", "e"])
 
 
-# ---------------------------------------------------------------- I-Bus, PNG, patches, disc files
-def test_ibus_frames():
-    assert unit.ibus_frame(0xF0, 0xFF, 0x48, 0x34).hex() == "f004ff483477"      # MENU
-    assert unit.ibus_frame(0xF0, 0x3B, 0x49, 0x81).hex() == "f0043b498107"      # knob right
-    frame = unit.ibus_frame(0x80, 0xBF, 0x11, 3)
-    assert unit.ibus_valid(frame)
-    assert not unit.ibus_valid(frame[:-1])
-    assert not unit.ibus_valid(frame[:-1] + b"\0")
+def test_the_binary_is_there_before_the_flash_gets_its_name(tmp_path, monkeypatch):
+    """The name holds a digest of the binary, and the first boot needs it."""
+    calls = []
+    monkeypatch.setattr(mk4emu_dep, "build", lambda work: calls.append(("build", work)))
+    monkeypatch.setattr(unit_flash, "_digest", lambda *a: calls.append(("digest",)) or "x")
+    monkeypatch.setattr(unit_flash, "_build", lambda *a: calls.append(("flash",)))
+    unit_flash.make_flash(None, tmp_path)
+    assert calls == [("build", tmp_path), ("digest",), ("flash",)]
 
 
+def test_silent_flash_has_no_voices(tmp_path, monkeypatch):
+    monkeypatch.setattr(unit_flash, "make_flash", lambda *a, **k: (a, k))
+    assert unit_flash.silent_flash("fw", tmp_path, (1.0, 2.0)) == (("fw", tmp_path), {"position": (1.0, 2.0), "voices": ()})
+
+
+# ---------------------------------------------------------------- PNG, patches, disc files
 def test_png():
     rgb = bytes(range(2 * 3 * 3))
     png = unit.png_bytes(2, 3, rgb)
@@ -261,88 +186,6 @@ def test_pane_share():
     assert [run_disc.map_drawn(s) for s in (None, 0.5, 0.849, 0.85, 1.0)] == [False, True, True, False, False]
 
 
-@pytest.mark.parametrize("car, turns", [(None, [1, 2, 0, 1]), ({"modules": ["ike", "bmbt"]}, [1, 2, 0, 1]),
-                                        ({"modules": ["ike", "bmbt", "tel"]}, [1, 2, 0, 2])])
-def test_main_menu_bookkeeping(car, turns):
-    """open_main turns the knob from the entry it opened last; the menu is a ring of four, of five with a telephone in the car."""
-    class Recorder(unit.Unit):
-        def __init__(self):
-            self._main_item, self._tmp, self.calls = unit.COMPUTER, None, []
-
-        def menu(self):
-            self.calls.append("menu")
-
-        def push(self):
-            self.calls.append("push")
-
-        def turn(self, steps, gap=500):
-            self.calls.append(steps)
-
-        def settle(self, **_):
-            pass
-
-        def status(self):
-            return {"car": car}
-
-    u = Recorder()
-    for item in (unit.GPS_NAVIGATION, unit.SETTINGS, unit.SETTINGS, unit.COMPUTER):
-        u.open_main(item)
-    assert u.calls == [call for steps in turns for call in ("menu", steps, "push")]
-
-
-class FakeUpdateCd:
-    """IsoImage with the files of a small update CD; `cut` = name of a file whose data end too early."""
-
-    def __init__(self, cut=None, voices=True):
-        lng = (b"1000" + b"V001" + b"Voices/1/").ljust(88, b"\0")
-        self.data = {unit_firmware.UNIT_DIR + "sw_rel.tbl": b"1000", unit_firmware.UNIT_DIR + "lng_rel.tbl": lng,
-                     unit_firmware.UNIT_DIR + "app_sw/bsw2": b"b" * 5000}
-        if voices:
-            self.data["/V_2/Voices/1/voice.lst"] = b"v" * 100
-        self.files = {p: IsoFile(p, 0, len(d)) for p, d in self.data.items()}
-        if cut:
-            self.data[unit_firmware.UNIT_DIR + cut] = b"b" * 3000
-
-    def read(self, entry, offset, length):
-        return self.data[entry.path][offset:offset + length]
-
-    def close(self):
-        pass
-
-
-def test_incomplete_update_cd_is_not_cached(tmp_path, monkeypatch, capsys):
-    iso = tmp_path / "cd.iso"
-    iso.write_bytes(b"not the real one")
-    monkeypatch.setattr(unit_firmware, "REFERENCE", tmp_path / "none")
-    for cd, reason in ((FakeUpdateCd(cut="app_sw/bsw2"), "ends inside .*bsw2"), (FakeUpdateCd(voices=False), "no voices")):
-        monkeypatch.setattr(unit_firmware, "IsoImage", lambda path, cd=cd: cd)
-        with pytest.raises(ValueError, match=reason):
-            unit_firmware.extract(tmp_path / "work", iso)
-        assert not (tmp_path / "work" / "firmware" / "manifest.json").exists()
-    monkeypatch.setattr(unit_firmware, "IsoImage", lambda path: FakeUpdateCd())
-    fw = unit_firmware.extract(tmp_path / "work", iso)           # the complete CD works afterwards
-    assert fw.version == "1000" and sorted(fw.files) == ["BMWC01S/app_sw/bsw2", "BMWC01S/lng_rel.tbl",
-                                                         "BMWC01S/sw_rel.tbl", "voices/voice.lst"]
-    assert fw.read("app_sw/bsw2") == b"b" * 5000
-    assert "WARNING" in capsys.readouterr().err
-
-
-def test_work_directory_lock(tmp_path):
-    pytest.importorskip("fcntl")
-    entered = threading.Event()
-
-    def second():
-        with unit_firmware.locked(tmp_path):
-            entered.set()
-
-    thread = threading.Thread(target=second)
-    with unit_firmware.locked(tmp_path):
-        thread.start()
-        assert not entered.wait(0.3)
-    assert entered.wait(10)
-    thread.join()
-
-
 def test_missing_sectors(tmp_path):
     image = bytearray(20 * 2048)
     image[16 * 2048:16 * 2048 + 6] = b"\x01CD001"
@@ -385,7 +228,7 @@ ENTRY, BUFFER = 0x80020000, 0x100000
 LOOP = struct.pack(">II", 0x1000FFFF, 0)           # b self
 
 
-def read_program(lba, count, eject_key=False):
+def read_program(lba, count):
     """MIPS code: READ(10) by programmed I/O from the ATAPI drive at 0xFFC00000, data to RAM at BUFFER, then a loop; with
     `eject_key` the loop answers the eject key (GPIO pin 5) with START STOP UNIT (eject), as the unit's driver does."""
     s0, t1, t2, t3, t4 = 16, 9, 10, 11, 12
@@ -420,22 +263,6 @@ def read_program(lba, count, eject_key=False):
     imm(0x09, t4, t4, -1)
     imm(0x05, t4, 0, -8)                                         # bne t4, zero, copy
     code.append(0)
-    if eject_key:
-        s1 = 17
-        imm(0x0F, 0, s1, 0xFF91)
-        imm(0x09, s1, s1, -0x8000)                               # s1 = GPIO, 0xFF908000
-        imm(0x0D, 0, t1, 0x400)
-        imm(0x2B, s1, t1, 8)                                     # interrupt mode 1 for pin 5
-        imm(0x23, s1, t1, 0x0C)                                  # key: lw t1, pending
-        code.append(0)
-        imm(0x04, t1, 0, -3)                                     # beq t1, zero, key
-        code.append(0)
-        imm(0x2B, s1, t1, 0x10)                                  # acknowledge
-        store(0xA0, 0x1C)
-        for word in struct.unpack("<6H", bytes((0x1B, 0, 0, 0, 2)) + bytes(7)):
-            store(word, 0)
-        imm(0x04, 0, 0, -20)                                     # b key
-        code.append(0)
     imm(0x04, 0, 0, -1)                                          # loop: b loop
     code.append(0)
     return struct.pack(">%dI" % len(code), *code)
@@ -456,25 +283,16 @@ def raw_image(mode, sectors):
 
 @pytest.fixture(scope="session")
 def emulator(tmp_path_factory):
+    """The binary, built as the tools build it; for the rest of the session the tools use it too."""
     if not sys.platform.startswith("linux"):
         pytest.skip("mk4emu needs Linux")
-    if shutil.which("make") and shutil.which("cc"):
-        out = tmp_path_factory.mktemp("mk4emu")
-        built = subprocess.run(["make", "-C", str(TOOL), f"OUT={out}"], capture_output=True, text=True)
-        assert built.returncode == 0, built.stderr
-        assert "warning" not in built.stderr
-        path = out / "mk4emu"
-    else:
-        path = Path(os.environ.get("OCUE_EMU") or TOOL / "build" / "mk4emu")
-        if not path.exists():
-            pytest.skip("mk4emu is not built and there is no C compiler")
-    old = os.environ.get("OCUE_EMU")
-    os.environ["OCUE_EMU"] = str(path)
-    yield path
-    if old is None:
-        del os.environ["OCUE_EMU"]
-    else:
-        os.environ["OCUE_EMU"] = old
+    with pytest.MonkeyPatch.context() as environment:
+        if shutil.which("make") and shutil.which("cc"):
+            for name in mk4emu_dep.GIVEN:
+                environment.setenv(name, "")
+        elif not any(map(os.environ.get, mk4emu_dep.GIVEN)):
+            pytest.skip("there is no make or no C compiler, and no binary is named")
+        yield mk4emu_dep.build(tmp_path_factory.mktemp("mk4emu"))
 
 
 def batch(emulator, folder, program, *options):
@@ -593,36 +411,6 @@ def test_lockstep(emulator, fake_firmware, tmp_path):
     assert session("one") == session("two")
 
 
-def test_disc_exchange_needs_the_software(emulator, fake_firmware, tmp_path):
-    """A loaded disc leaves the drive only when the software ejects it; then the next one goes in."""
-    (tmp_path / "lowboot").write_bytes(read_program(3, 2, eject_key=True))
-    (tmp_path / "other").write_bytes(bytes(17 * 2048))
-    with unit.Unit(fake_firmware, tmp_path / "flash", disc=tmp_path / "disc") as u:
-        u.run(100)
-        u.command(f"D {tmp_path / 'other'}")
-        states = []
-        for _ in range(80):
-            s = u.status()
-            if not states or states[-1] != (s["drive"], s["disc_sectors"]):
-                states.append((s["drive"], s["disc_sectors"]))
-            u.run(100)
-        assert states == [(3, 10), (1, 10), (2, 0), (5, 17), (3, 17)]
-        assert u.status()["disc"] == str(tmp_path / "other")
-        u.eject()
-        assert u.status()["drive"] == 2
-        u.insert(tmp_path / "disc")
-        u.insert(tmp_path / "other")
-        assert (u.status()["drive"], u.status()["disc_sectors"]) == (3, 17)
-        with pytest.raises(unit.EmulatorError, match="cannot insert"):
-            u.insert(tmp_path / "missing")
-        assert u.status()["disc_sectors"] == 17
-        u.command(f"D {tmp_path / 'disc'}")                      # a change under way: insert() waits for the loader
-        while u.status()["drive"] != unit.MOVING:
-            u.run(500)
-        u.insert(tmp_path / "other")
-        assert u.status()["disc"] == str(tmp_path / "other")
-
-
 def test_switching_off(emulator, fake_firmware, tmp_path):
     """P 0: the power line drops 13 s after the ignition; a unit that never says that it has saved is off 120 s later."""
     (tmp_path / "lowboot").write_bytes(LOOP)
@@ -649,45 +437,6 @@ def test_switched_off_by_the_software(emulator, fake_firmware, tmp_path):
         took = u.switch_off(step=100)
         assert (u.state, u.status()["off_by"]) == ("switched-off", "hold")
         assert 12900 <= took <= 13300
-
-
-def test_injected_frame_is_not_delayed_by_the_bus_script(emulator, fake_firmware, tmp_path):
-    """While the processor idles, the emulator jumps to the next event: the nearer one of queue and bus script."""
-    (tmp_path / "lowboot").write_bytes(LOOP)
-    (tmp_path / "script").write_text("5000 1 F0 04 FF 48 34\n")
-    with unit.Unit(fake_firmware, tmp_path / "flash",
-                   extra=["--bus-script", str(tmp_path / "script"), "--bus-log", str(tmp_path / "bus")]) as u:
-        for _ in range(2):
-            u.send(unit.BMBT, unit.NAV_GT, 0x49, 0x81)
-        u.run(400)
-    times = [float(line.split()[0]) for line in (tmp_path / "bus").read_text().splitlines()]
-    assert len(times) == 2 and times[0] < 20 and times[1] < 50
-
-
-def test_gyro_scale(emulator, fake_firmware, tmp_path):
-    """The ADC reads 0x800 plus 20.48 steps per degree/s on input 2: 25 mV per degree/s, 12 bits over 5 V (sensors.c)."""
-    code = [0x3C10FF90, 0x26107000, 0x24090002, 0xAE09000C,      # s0 = 0xFF907000; channel 2
-            0x3C0A8010, 0x8E090010, 0, 0xAD490000, 0x1000FFFC, 0]     # copy the result to BUFFER again and again
-    (tmp_path / "lowboot").write_bytes(struct.pack(">%dI" % len(code), *code))
-    with unit.Unit(fake_firmware, tmp_path / "flash", extra=["--dump", str(tmp_path / "ram")]) as u:
-        u.command("W 10")
-        u.run(10)
-    assert struct.unpack_from(">I", (tmp_path / "ram").read_bytes(), BUFFER)[0] >> 8 == 0x800 + 204
-
-
-def test_emulator_ends_when_its_client_is_gone(emulator, fake_firmware, tmp_path):
-    (tmp_path / "lowboot").write_bytes(struct.pack(">III", 0x25290001, 0x1000FFFE, 0))    # counts, so nothing is skipped
-    u = unit.Unit(fake_firmware, tmp_path / "flash")
-    try:
-        u._sock.sendall(b"run 80000000\n")                       # hours of host time
-        u._in.close()
-        u._sock.close()
-        assert u._process.wait(20) == 5
-    finally:
-        u._process.kill()
-        u._process.wait()
-        u._sock = None
-        u._tmp.cleanup()
 
 
 def test_lockstep_reports_a_failed_start(emulator, fake_firmware, tmp_path):

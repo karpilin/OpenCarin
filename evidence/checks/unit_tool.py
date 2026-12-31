@@ -6,15 +6,15 @@
     python evidence/checks/unit_tool.py drive_route.py dataset/GBR_IR_13_14.img --pos 51.3905,0.1050 \\
         --country "UNITED KINGDOM" --town DARTFORD --expect result=route
 
-The first argument is the tool, the second the disc image, the rest goes to the tool as it is. The tools expect a built
-emulator and end with 1 when something is missing; this script builds it first, as unit_disc.py does, and tells "cannot run
-here" from "does not hold". Checks that run at the same time do not disturb each other: trace_disc.py and drive_route.py write
-to a directory of their own, which is removed afterwards, and edit_roundtrip.py runs once at a time for an image.
+The first argument is the tool, the second the disc image, the rest goes to the tool as it is. The tools end
+with 1 when something is missing; this script looks for it first, as unit_disc.py does, and tells "cannot run here" from
+"does not hold". It needs what unit_disc.py needs, the package mk4emu (tools/unit_emulator/requirements.txt) among it. Checks
+that run at the same time do not disturb each other: trace_disc.py and drive_route.py write to a directory of their own, which is removed afterwards, and edit_roundtrip.py runs once at a time for an image.
 
 Exit codes: 0 the tool ended with 0, 1 it ended with another code (printed), 2 usage, 3 trace_disc.py or drive_route.py ended with
-1, an error, which says nothing about the statement, 77 the check cannot run here (not Linux, no compiler, no update CD, no
-image). edit_roundtrip.py ends with 1 for an error and for a scenario that failed, so there 1 can mean either; its output,
-which stands above the summary, tells which. A reset of the unit by the software is no error but an outcome in which the statement
+1, an error, which says nothing about the statement, 77 the check cannot run here (not Linux, mk4emu not installed, no compiler,
+no update CD, no image). edit_roundtrip.py ends with 1 for an error and for a scenario that failed, so there 1 can mean either;
+its output, which stands above the summary, tells which. A reset of the unit by the software is no error but an outcome in which the statement
 does not hold: trace_disc.py and drive_route.py end with 12 then, which gives 1 here (drive_route.py: 0 when "result=reset" is what
 --expect asks for), and in edit_roundtrip.py the scenario fails. Without --expect (trace_disc.py, drive_route.py) or --strict (edit_roundtrip.py)
 the exit code of a tool proves little, so that option is required here.
@@ -30,8 +30,13 @@ from pathlib import Path
 from typing import Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from unit_disc import CANNOT_RUN, ERROR, FAILS, HOLDS, TOOL, USAGE, CannotRun, find_image, prepare, update_cd  # noqa: E402
+try:
+    from unit_disc import CANNOT_RUN, ERROR, FAILS, HOLDS, TOOL, USAGE, CannotRun, find_image, prepare, update_cd  # noqa: E402
+except ImportError as e:
+    if __name__ != "__main__" or (e.name or "").split(".")[0] != "mk4emu":     # not installed, or a version without a name used here
+        raise
+    print(f"CANNOT RUN: {e}")
+    sys.exit(77)
 from run_disc import RESET_CODE  # noqa: E402  (unit_disc has put tools/unit_emulator on sys.path)
 from unit_firmware import locked, work_dir  # noqa: E402
 

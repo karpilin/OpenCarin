@@ -31,10 +31,11 @@ Changes, applied in the order given, all of the same length as what they replace
 Exit codes: 0 every expectation holds, 1 one does not, 2 usage (also: a change that does not fit the disc, or a file that
 is not on it), 3 the run ended with an error, or a READ command failed or the image is shorter than its volume descriptor
 says (a damaged image is not the disc a claim names; --allow-damaged lifts this), or --expect-s6-bits found nothing to judge
-by and no other expectation failed, 77 the check cannot run here (not Linux, no compiler, no update CD, no image). Only 0 and 1 say something about
-the claim.
-Needs Linux (or Docker, tools/unit_emulator/README.md) and, once per work directory, dataset/NAV_SW(v32).iso, so a claim
-lists that file in `needs` together with the image. A result is "run in the emulator", never "run on a unit".
+by and no other expectation failed, 77 the check cannot run here (not Linux, mk4emu not installed, no compiler, no
+update CD, no image). Only 0 and 1 say something about the claim.
+Needs the package mk4emu: uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py ...
+(or pip install -r tools/unit_emulator/requirements.txt), Linux (or Docker, tools/unit_emulator/README.md) and, once per work
+directory, dataset/NAV_SW(v32).iso, so a claim lists that file in `needs` together with the image. A result is "run in the emulator", never "run on a unit".
 """
 
 from __future__ import annotations
@@ -46,7 +47,6 @@ import json
 import os
 import re
 import struct
-import subprocess
 import sys
 import zlib
 from pathlib import Path
@@ -56,14 +56,21 @@ REPO = Path(__file__).resolve().parents[2]
 TOOL = REPO / "tools" / "unit_emulator"
 sys.path[:0] = [str(REPO), str(TOOL)]
 
-from carin.parser import cf1  # noqa: E402
-from carin.parser.iso import BLOCK_HDR, CARIN_WINDOW, ISO_SECTOR, CarinVolume, IsoFile, IsoImage  # noqa: E402
-from disc import apply_patches  # noqa: E402
-from image_patch import SUPERBLOCK_BYTES  # noqa: E402
-import run_disc  # noqa: E402
-from unit import EmulatorError, Read, Unit, format_disc_patch  # noqa: E402
-from unit_firmware import ISO, extract, locked, work_dir  # noqa: E402
-from unit_flash import POSITION, join_position, make_flash, parse_position  # noqa: E402
+try:
+    import mk4emu_dep  # noqa: E402
+    from carin.parser import cf1  # noqa: E402
+    from carin.parser.iso import BLOCK_HDR, CARIN_WINDOW, ISO_SECTOR, CarinVolume, IsoFile, IsoImage  # noqa: E402
+    from disc import apply_patches  # noqa: E402
+    from image_patch import SUPERBLOCK_BYTES  # noqa: E402
+    import run_disc  # noqa: E402
+    from mk4emu.unit import EmulatorError, Read, Unit, format_disc_patch  # noqa: E402
+    from unit_firmware import ISO, extract, work_dir  # noqa: E402
+    from unit_flash import POSITION, join_position, make_flash, parse_position  # noqa: E402
+except ImportError as e:
+    if __name__ != "__main__" or (e.name or "").split(".")[0] != "mk4emu":     # not installed, or a version without a name used here
+        raise
+    print(f"CANNOT RUN: {e}")
+    sys.exit(77)
 
 HOLDS, FAILS, USAGE, ERROR, CANNOT_RUN = 0, 1, 2, 3, 77
 CRASHED = "crashed"
@@ -332,26 +339,11 @@ def s6_bits(fw, work: Path, disc: Path, position: Tuple[float, float], patches: 
 
 # ---------------------------------------------------------------- the run
 def build_emulator(work: Path) -> None:
-    """Bring mk4emu up to date with make, unless OCUE_EMU names a binary. Without make an existing binary is used; a build
-    that fails is never passed over in silence, because the old binary would then answer for sources it was not made from."""
-    given = os.environ.get("OCUE_EMU")
-    if given:
-        if not Path(given).is_file():
-            raise CannotRun(f"OCUE_EMU={given}: no such file")
-        return
+    """The binary of mk4emu, see mk4emu_dep.build."""
     try:
-        with locked(work):
-            try:
-                subprocess.run(["make", "-C", str(TOOL)], check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            except subprocess.CalledProcessError as e:
-                tail = " | ".join(e.output.strip()[-500:].splitlines())  # one line: a runner may show only the last one
-                raise CannotRun(f"make failed for mk4emu (a C compiler is needed): {tail}") from None
-            except FileNotFoundError as e:
-                if not (TOOL / "build" / "mk4emu").is_file():
-                    raise CannotRun(f"mk4emu cannot be built (make and a C compiler are needed): {e}") from None
-                print("INFO make is not there: the mk4emu that was built earlier is used, whether or not it fits the sources")
-    except OSError as e:
-        raise CannotRun(f"the work directory {work} cannot be written, or make cannot be started: {e}") from None
+        mk4emu_dep.build(work)
+    except EmulatorError as e:
+        raise CannotRun(str(e)) from None
 
 
 def update_cd(option: Optional[Path]) -> Path:

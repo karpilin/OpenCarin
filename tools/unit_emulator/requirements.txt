@@ -1,0 +1,2 @@
+# The emulator itself: mk4emu v0.1.0. mk4emu_dep.py holds the same version number; change both together.
+mk4emu @ git+https://github.com/karpilin/mk4emu@5332f1f8d31eff315f372487b44cab50ddec75ee

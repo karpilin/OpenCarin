@@ -13,7 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from carin.parser.iso import CD_DB_NAME, DVD_DB_PATHS, ISO_SECTOR, IsoImage  # noqa: E402
-from unit import Read  # noqa: E402
+import mk4emu_dep  # noqa: E402, F401  (before mk4emu: says what to install when it is missing)
+from mk4emu.unit import Read  # noqa: E402
 
 NO_FILE = "(no file)"            # volume descriptors, directories, gaps
 

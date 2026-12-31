@@ -16,4 +16,4 @@ docker build -q -t "$image" "$here" >/dev/null
 [ -t 0 ] && tty=-it || tty=-i
 echo "http://127.0.0.1:$port/"
 exec docker run --rm $tty --init --name "${NAME:-opencarin-unit}" -p "127.0.0.1:$port:8377" -v "$repo:/repo" -v "$data:/repo/dataset:ro" -w /repo "$image" \
-  sh -c 'make -s -C tools/unit_emulator && exec python tools/unit_emulator/live.py --bind 0.0.0.0 "$@"' live "$@"
+  python tools/unit_emulator/live.py --bind 0.0.0.0 "$@"

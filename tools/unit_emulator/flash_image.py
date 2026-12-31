@@ -279,7 +279,7 @@ class Volume:
             if spare[5] != 0xFF or address >> 11 != 2 or bin(address).count("1") & 1:
                 continue
             logical = physical // ZONE_BLOCKS * ZONE_LOGICAL + (address >> 1 & 0x3FF)
-            # a write that was cut off leaves two copies: the one whose last page is written counts, else the first, as in bootnand.c
+            # a write that was cut off leaves two copies: the one whose last page is written counts, else the first, as in bootnand.c of mk4emu
             if logical not in self._map or (self._whole(physical) and not self._whole(self._map[logical])):
                 self._map[logical] = physical
         mbr = self.sector(0)

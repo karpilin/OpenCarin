@@ -4,7 +4,6 @@ Synthetic data only: a tiny ISO 9660 image, no firmware; the emulator itself is 
 """
 
 import argparse
-import contextlib
 import json
 import struct
 import subprocess
@@ -13,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("mk4emu", reason="needs the package mk4emu: pip install -r tools/unit_emulator/requirements.txt")
+
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO / "tools" / "unit_emulator"), str(REPO / "evidence" / "checks")]
 
@@ -20,7 +21,7 @@ from carin.parser.iso import CD_SYNC, IsoImage  # noqa: E402
 import accept_matrix  # noqa: E402
 import unit_disc  # noqa: E402
 import unit_tool  # noqa: E402
-from unit import Read, parse_disc_patch, png_bytes  # noqa: E402
+from mk4emu.unit import Read, parse_disc_patch, png_bytes  # noqa: E402
 
 SECTOR = 2048
 BIBLIOGR = b"CD-ID  1\rDB-REL  34\rBSW-REL 10 11\rBSW-REL 98 10 11\r"
@@ -445,81 +446,26 @@ def test_section6_needs_a_database(fake, tmp_path, monkeypatch):
     assert e.value.code == unit_disc.USAGE
 
 
-def test_cannot_run(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("variable", ["MK4EMU_BIN", "OCUE_EMU"])
+def test_cannot_run(tmp_path, monkeypatch, capsys, variable):
+    for name in ("MK4EMU_BIN", "OCUE_EMU"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("CARIN_DATASET", raising=False)
     assert unit_disc.main([str(tmp_path / "none.iso"), "--expect", "accepted"]) == unit_disc.CANNOT_RUN
-    monkeypatch.setenv("OCUE_EMU", str(tmp_path / "no-emulator"))
+    monkeypatch.setenv(variable, str(tmp_path / "no-emulator"))
     disc = tmp_path / "disc.iso"
     disc.write_bytes(iso_bytes())
     assert unit_disc.main([str(disc), "--expect", "accepted"]) == unit_disc.CANNOT_RUN
     assert capsys.readouterr().out.count("CANNOT RUN") == 2
 
 
-@pytest.mark.parametrize("old_binary", [True, False])
-@pytest.mark.parametrize("make", ["fails", "missing"])
-def test_build(tmp_path, monkeypatch, capsys, old_binary, make):
-    """An old binary answers only when there is no make, and then with a note; never for sources that do not compile."""
-    def run(command, **kwargs):
-        assert command == ["make", "-C", str(tmp_path)] and kwargs["check"] is True
-        if make == "missing":
-            raise FileNotFoundError("make")
-        raise unit_disc.subprocess.CalledProcessError(2, "make", output="main.c:1: error: x\nmake: stop\n")
+def test_no_binary_is_no_answer(tmp_path, monkeypatch):
+    """Whatever keeps mk4emu from being built says nothing about a disc; test_mk4emu_dep.py has the cases."""
+    def build(work):
+        raise unit_disc.EmulatorError("make failed for mk4emu")
 
-    monkeypatch.delenv("OCUE_EMU", raising=False)
-    monkeypatch.setattr(unit_disc, "TOOL", tmp_path)
-    monkeypatch.setattr(unit_disc, "locked", lambda work: contextlib.nullcontext())
-    monkeypatch.setattr(unit_disc.subprocess, "run", run)
-    if old_binary:
-        (tmp_path / "build").mkdir()
-        (tmp_path / "build" / "mk4emu").write_bytes(b"")
-    if old_binary and make == "missing":
-        unit_disc.build_emulator(tmp_path)
-        assert capsys.readouterr().out.startswith("INFO make is not there")
-    else:
-        with pytest.raises(unit_disc.CannotRun, match=r"main.c:1: error: x \| make: stop$" if make == "fails" else "cannot be built"):
-            unit_disc.build_emulator(tmp_path)
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="needs a shell script as make")
-def test_build_with_a_make_that_fails(tmp_path, monkeypatch):
-    """The real subprocess.run: a make that ends with an error is not passed over, although an old binary is there."""
-    (tmp_path / "bin").mkdir()
-    (tmp_path / "build").mkdir()
-    (tmp_path / "build" / "mk4emu").write_bytes(b"")
-    make = tmp_path / "bin" / "make"
-    make.write_text('#!/bin/sh\necho "called with $*"\nexit 2\n')
-    make.chmod(0o755)
-    monkeypatch.delenv("OCUE_EMU", raising=False)
-    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
-    monkeypatch.setattr(unit_disc, "TOOL", tmp_path)
-    monkeypatch.setattr(unit_disc, "locked", lambda work: contextlib.nullcontext())
-    with pytest.raises(unit_disc.CannotRun, match="called with -C"):
-        unit_disc.build_emulator(tmp_path)
-    make.write_text("#!/bin/sh\nexit 0\n")
-    unit_disc.build_emulator(tmp_path)
-
-
-@pytest.mark.parametrize("old_binary", [True, False])
-def test_a_work_directory_that_cannot_be_made(tmp_path, monkeypatch, capsys, old_binary):
-    monkeypatch.delenv("OCUE_EMU", raising=False)
-    monkeypatch.setattr(unit_disc, "TOOL", tmp_path)
-    if old_binary:
-        (tmp_path / "build").mkdir()
-        (tmp_path / "build" / "mk4emu").write_bytes(b"")
-    (tmp_path / "file").write_bytes(b"")
-    with pytest.raises(unit_disc.CannotRun, match="work directory .* cannot be written"):
-        unit_disc.build_emulator(tmp_path / "file" / "work")
-    assert capsys.readouterr().out == ""
-
-
-def test_a_given_emulator_is_not_built(tmp_path, monkeypatch):
-    given = tmp_path / "mk4emu"
-    given.write_bytes(b"")
-    monkeypatch.setenv("OCUE_EMU", str(given))
-    monkeypatch.setattr(unit_disc.subprocess, "run", lambda *a, **k: pytest.fail("make was called"))
-    unit_disc.build_emulator(tmp_path)
-    monkeypatch.setenv("OCUE_EMU", str(tmp_path / "none"))
-    with pytest.raises(unit_disc.CannotRun, match="no such file"):
+    monkeypatch.setattr(unit_disc.mk4emu_dep, "build", build)
+    with pytest.raises(unit_disc.CannotRun, match="^make failed for mk4emu$"):
         unit_disc.build_emulator(tmp_path)
 
 

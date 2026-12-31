@@ -5,6 +5,9 @@
     python tools/unit_emulator/accept_matrix.py --only 'cd-bsw' --twice
     python tools/unit_emulator/accept_matrix.py --list
 
+The emulator is the package mk4emu: pip install -r tools/unit_emulator/requirements.txt, or put
+"uv run --with-requirements tools/unit_emulator/requirements.txt" before the command.
+
 A case is an image, a place and changes of single fields (the options of unit_disc.py). `claim` is what a registry claim
 that was read from the firmware by hand says about the case; the column "claim" compares it with the outcome. With a claim that
 the disc is not accepted only "refused" and "unclear" agree; a reset, a crash or "no-disc" is left open there. The table
@@ -28,9 +31,15 @@ from typing import List, NamedTuple, Optional, Sequence, Tuple
 REPO = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(REPO), str(REPO / "evidence" / "checks")]
 
-import unit_disc  # noqa: E402  (puts tools/unit_emulator on sys.path)
+try:
+    import unit_disc  # noqa: E402  (puts tools/unit_emulator on sys.path)
+except ImportError as e:
+    if __name__ != "__main__" or (e.name or "").split(".")[0] != "mk4emu":     # not installed, or a version without a name used here
+        raise
+    print(f"CANNOT RUN: {e}")
+    sys.exit(77)
 from carin.parser.iso import IsoImage  # noqa: E402
-from unit import EmulatorError  # noqa: E402
+from mk4emu.unit import EmulatorError  # noqa: E402
 from unit_firmware import work_dir  # noqa: E402
 from unit_flash import POSITION  # noqa: E402
 

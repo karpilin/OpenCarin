@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Which blocks of the CARiN database the emulated unit reads, and which of them its software asked for.
 
-    uv run python tools/unit_emulator/trace_disc.py dataset/GBR_IR_13_14.img --step scale:-1 --step drive:50:90:60
-    uv run python tools/unit_emulator/trace_disc.py dataset/GBR_IR_13_14.img --run build/unit_emulator/runs/GBR_IR_13_14
+    uv run --with-requirements tools/unit_emulator/requirements.txt \\
+        python tools/unit_emulator/trace_disc.py dataset/GBR_IR_13_14.img --step scale:-1 --step drive:50:90:60
+    uv run --with-requirements tools/unit_emulator/requirements.txt \\
+        python tools/unit_emulator/trace_disc.py dataset/GBR_IR_13_14.img --run build/unit_emulator/runs/GBR_IR_13_14
 
 The first form runs the unit itself (the sequence of run_disc.py, then the steps) and writes blocks.csv, demand.csv,
 trace.json and pictures. The second reads the reads.csv and result.json that run_disc.py left in a directory and adds
@@ -31,7 +33,7 @@ from carin.parser.iso import CARIN_WINDOW, ISO_SECTOR  # noqa: E402
 from disc import FileMap, is_database  # noqa: E402
 from disc_blocks import DiscBlocks, Hit, format_types, type_name  # noqa: E402
 from run_disc import ACCEPTED, NO_DISC, REFUSED, RESET, RESET_CODE, UnitReset, controls, count_traps, default_name, map_drawn, missing_sectors, pane_share, verdict  # noqa: E402
-from unit import EmulatorError, Frame, Read, Unit, format_disc_patch  # noqa: E402
+from mk4emu.unit import EmulatorError, Frame, Read, Unit, format_disc_patch  # noqa: E402
 from unit_firmware import ISO, extract, work_dir  # noqa: E402
 from unit_flash import LANGUAGES, POSITION, join_position, make_flash, parse_position  # noqa: E402
 

@@ -5,6 +5,9 @@
     python tools/unit_emulator/image_patch.py diff ORIGINAL EDITED -o P [--file /carindb]
     python tools/unit_emulator/image_patch.py check IMAGE P [--dump DIR]
 
+Needs the package mk4emu, for the patch format: pip install -r tools/unit_emulator/requirements.txt, or put
+"uv run --with-requirements tools/unit_emulator/requirements.txt" before the command.
+
 No image is written. A block is named by its CARINdb address (BLOCK_ID >> 8), as everywhere in carin.parser, or by file
 and sector in that file, "/DB/DB_1:0x10". Offsets in a block count its bytes on the disc, so in a packed block they are
 offsets into the packed data. Patch files hold database bytes when a whole block is replaced: keep them out of the repository.
@@ -30,7 +33,7 @@ from carin.parser.iso import (BLOCK_HDR, CARIN_WINDOW, CD_DB_NAME, ISO_SECTOR, C
                               CarinVolume, IsoFile, IsoImage)
 from disc import apply_patches  # noqa: E402
 from disc_blocks import SUPERBLOCK  # noqa: E402
-from unit import format_disc_patch, parse_disc_patch  # noqa: E402
+from mk4emu.unit import format_disc_patch, parse_disc_patch  # noqa: E402
 
 Patch = Tuple[int, bytes]        # byte offset in the user data of the disc, new bytes
 PathLike = Union[str, Path]

@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """The emulated RoadRunner unit in the browser, at the speed of the clock on the wall.
 
-    uv run python tools/unit_emulator/live.py GBR_IR_13_14.img [--pos 51.3905,0.1050] [--fresh] [--car LIST] [--monitor 16:9]
+    uv run --with-requirements tools/unit_emulator/requirements.txt \\
+        python tools/unit_emulator/live.py GBR_IR_13_14.img [--pos 51.3905,0.1050] [--fresh] [--car LIST] [--monitor 16:9]
 
 Then open http://127.0.0.1:8377/. The first argument is a file in --discs, or "none". Settings made in the unit are
 kept in <work>/live/ when it is switched off on the page ("Switch off and save"); --fresh starts from a new flash.
 Ctrl-C ends it. Without Linux use live.sh, which runs this script in a container.
 
 The car on the bus is the one built into mk4emu, without telephone and TV: each of the two adds an entry to the main menu, and the
-other tools here run without them. --car LIST takes other modules, "full" all of them. --external-sim starts vehicle_sim.py in place
-of the built-in car, --no-sim leaves only the stand-in that answers for cluster and board monitor; the page then hides its
-panel "Car". The page plays the announcements of the unit in the voices of the flash image.
+other tools here run without them. --car LIST takes other modules, "full" the ten named under --help. --external-sim starts
+vehicle_sim.py of mk4emu in place of the built-in car, --no-sim leaves only the stand-in that answers for cluster and board
+monitor; the page then hides its panel "Car". The page plays the announcements of the unit in the voices of the flash image.
 """
 
 from __future__ import annotations
@@ -25,11 +26,13 @@ from typing import List
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from unit import HERE, EmulatorError, boot_args, emulator_path  # noqa: E402
+import mk4emu_dep  # noqa: E402  (before mk4emu: says what to install when it is missing)
+from mk4emu import SOURCES  # noqa: E402
+from mk4emu.unit import EmulatorError, boot_args, emulator_path  # noqa: E402
 from unit_firmware import ISO, REPO, extract, work_dir  # noqa: E402
 from unit_flash import LANGUAGES, POSITION, join_position, make_flash, parse_position  # noqa: E402
 
-MODULES = ("ike", "bmbt", "rad", "cdc", "gm", "lcm", "pdc", "rls", "tv", "tel")     # what --car of mk4emu knows
+MODULES = ("ike", "bmbt", "rad", "cdc", "gm", "lcm", "pdc", "rls", "tv", "tel")     # those of mk4emu that are used here
 CAR = tuple(m for m in MODULES if m not in ("tv", "tel"))
 
 
@@ -51,7 +54,8 @@ def main(argv: List[str]) -> int:
     ap.add_argument("--lang", choices=LANGUAGES, default="en", help="takes effect with a new flash (--fresh)")
     ap.add_argument("--fresh", action="store_true", help="forget the saved settings")
     car = ap.add_mutually_exclusive_group()
-    car.add_argument("--car", type=car_modules, default=",".join(CAR), metavar="LIST", help="modules on the I-Bus (default: %(default)s)")
+    car.add_argument("--car", type=car_modules, default=",".join(CAR), metavar="LIST",
+                     help=f"modules on the I-Bus: {','.join(MODULES)} (default: %(default)s)")
     car.add_argument("--external-sim", action="store_true", help="vehicle_sim.py in place of the built-in car")
     car.add_argument("--no-sim", action="store_true", help="only the stand-in for cluster and board monitor")
     ap.add_argument("--monitor", choices=("4:3", "16:9"), default="4:3", help="what the board monitor calls itself")
@@ -65,6 +69,7 @@ def main(argv: List[str]) -> int:
     work = work_dir(a.work)
     state = work / "live"
     try:
+        mk4emu_dep.build(work)
         fw = extract(work, a.iso)
         if a.fresh or not (state / "nand.img").exists():
             flash = make_flash(fw, work, a.lang, a.pos)
@@ -76,13 +81,13 @@ def main(argv: List[str]) -> int:
     except (OSError, ValueError, EmulatorError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
-    args += ["--gps", "%.7f,%.7f" % a.pos, "--web", str(a.port), "--web-bind", a.bind, "--web-page", str(HERE / "live.html"),
+    args += ["--gps", "%.7f,%.7f" % a.pos, "--web", str(a.port), "--web-bind", a.bind, "--web-page", str(SOURCES / "live.html"),
              "--bus-sock", str(a.port + 1), "--state", str(state), "--discs", str(a.discs)]
     if a.disc != "none":
         args += ["--disc", str(a.discs / a.disc)]
     args += ["--monitor", a.monitor]
     if a.external_sim:
-        args += ["--vehicle-sim", str(HERE / "vehicle_sim.py")]
+        args += ["--vehicle-sim", str(SOURCES / "vehicle_sim.py")]
     elif not a.no_sim:
         args += ["--car", a.car]
     print(f"page on port {a.port}; the menu can be opened about 12 seconds from now", flush=True)

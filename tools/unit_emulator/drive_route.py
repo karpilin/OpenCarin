@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Boot the emulated RoadRunner unit on a disc, enter a destination, start guidance and drive the car along a track.
 
-    uv run python tools/unit_emulator/drive_route.py dataset/GBR_IR_13_14.img --country "UNITED KINGDOM" \\
+    uv run --with-requirements tools/unit_emulator/requirements.txt \\
+        python tools/unit_emulator/drive_route.py dataset/GBR_IR_13_14.img --country "UNITED KINGDOM" \\
         --town DARTFORD --street "SPITAL STREET" --track examples/08_unit_emulator/track_orpington.txt
-    uv run python tools/unit_emulator/drive_route.py dataset/GBR_IR_13_14.img --pos 51.3905,0.1050 --country "UNITED KINGDOM" \\
+    uv run --with-requirements tools/unit_emulator/requirements.txt \\
+        python tools/unit_emulator/drive_route.py dataset/GBR_IR_13_14.img --pos 51.3905,0.1050 --country "UNITED KINGDOM" \\
         --town DARTFORD --expect result=route
 
 The track is a text file with one "lat,lon" per line, or a GPX file; the car starts at its first point and drives at --speed, or
@@ -40,12 +42,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from carin.parser.iso import IsoImage  # noqa: E402
 from disc import FileMap, is_database, label_lines, write_reads  # noqa: E402
-from nav import Driver, NavError, Navigator, NotArrived, Sample, Track, distance, silent_flash, stopped_since  # noqa: E402
+from mk4emu.nav import Driver, NavError, Navigator, NotArrived, Sample, Track, distance, stopped_since  # noqa: E402
 from run_disc import ACCEPTED, NO_DISC, REFUSED, RESET, RESET_CODE, UNCLEAR, controls, count_traps, verdict  # noqa: E402
-from csf import Word  # noqa: E402
-from unit import Clip, EmulatorError, Frame, parse_disc_patch  # noqa: E402
+from mk4emu.csf import Word  # noqa: E402
+from mk4emu.unit import Clip, EmulatorError, Frame, parse_disc_patch  # noqa: E402
 from unit_firmware import ISO, Firmware, extract, work_dir  # noqa: E402
-from unit_flash import join_position, make_flash, parse_position  # noqa: E402
+from unit_flash import join_position, make_flash, parse_position, silent_flash  # noqa: E402
 
 NO_NAME, NO_ROUTE, ROUTE, DRIVEN = "name-not-found", "no-route", "route", "driven"
 LATE, STOPPED = "not-arrived", "stopped"

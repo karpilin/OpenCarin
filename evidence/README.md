@@ -86,5 +86,7 @@ tools/evidence/target/release/evidence report --out docs/evidence --html docs/si
 
 The emulator checks (`checks/unit_disc.py`, `checks/unit_tool.py`; FW-0073 to FW-0088) are slower: 80 commands of 4 s to about
 90 s each with `--jobs 6`, 38 minutes in sum, and `run --only FW --jobs 6` took 7 minutes (24 threads shared with other work,
-caches filled). With the default of one job expect that sum. They need Linux, make, a C compiler and `NAV_SW(v32).iso`; without these they are skipped. To
-leave them out, run the other areas with `--only`.
+caches filled). With the default of one job expect that sum. They need Linux, make, a C compiler and `NAV_SW(v32).iso`; without these they are skipped.
+They also need the package mk4emu, which `uv run --with-requirements tools/unit_emulator/requirements.txt` in their commands fetches from
+GitHub with git; when uv cannot fetch it, the checks are `failed`, not skipped, and the reason is only in
+`output_tail` of `status.json`. To leave them out, run the other areas with `--only`.

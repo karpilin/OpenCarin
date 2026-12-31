@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Flash contents of an installed RoadRunner (RR) unit, BMWC01S, made from the update CD and nothing else.
 
-    uv run python tools/unit_emulator/unit_flash.py [--lang en] [--pos 51.3905,0.1050] [--voices gb_f,d_f,gb_m]
+    uv run --with-requirements tools/unit_emulator/requirements.txt \\
+        python tools/unit_emulator/unit_flash.py [--lang en] [--pos 51.3905,0.1050] [--voices gb_f,d_f,gb_m]
 
 Prints the path of the image. Images are cached in <work>/flash/; the name holds a digest of everything they depend on.
 
@@ -30,8 +31,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import flash_image as fi  # noqa: E402
+import mk4emu_dep  # noqa: E402  (before mk4emu: says what to install when it is missing)
 from tools.firmware.os9_modules import enumerate_modules  # noqa: E402
-from unit import EmulatorError, Unit, emulator_path  # noqa: E402
+import mk4emu.unit  # noqa: E402
+from mk4emu.unit import EmulatorError, Unit, emulator_path  # noqa: E402
 from unit_firmware import ISO, Firmware, extract, locked, work_dir  # noqa: E402
 
 CODE = ("navboot", "bsw2", "bsw_tools", "ssw_tools", "tioarch.tar", "gsw_tools")
@@ -43,7 +46,7 @@ LANGUAGES: Dict[str, Tuple[int, Tuple[str, ...]]] = {
     "it": (3, ("i_f", "gb_f", "d_f")), "es": (4, ("e_f", "gb_f", "d_f")), "us": (6, ("usa_f", "gb_f", "d_f")),
     "nl": (7, ("nl_f", "gb_f", "d_f"))}
 POSITION = (51.3905, 0.1050)
-# CO_BOARDNET 10 = E83/E85. CO_BMBT_WIDESCREEN 0 = 4:3 board monitor, the type that the stand-in car (car.c,
+# CO_BOARDNET 10 = E83/E85. CO_BMBT_WIDESCREEN 0 = 4:3 board monitor, the type that the stand-in car (mk4emu: car.c,
 # vehicle_sim.py) reports; it also fixes the knob direction in lists: right = down (README.md, "Knob direction").
 CAR_SETTINGS = {"CO_BOARDNET": 10, "CO_BMBT_WIDESCREEN": 0}
 
@@ -150,7 +153,7 @@ def _write(path: Path, content: bytes) -> None:
 def _digest(fw: Firmware, *more: object) -> str:
     h = hashlib.sha256(repr((fw.sha256, more)).encode())
     here = Path(__file__).resolve().parent
-    for path in (here / "unit_flash.py", here / "flash_image.py", here / "unit.py", emulator_path()):
+    for path in (here / "unit_flash.py", here / "flash_image.py", Path(mk4emu.unit.__file__), emulator_path()):
         h.update(hashlib.sha256(path.read_bytes()).digest())
     return h.hexdigest()[:16]
 
@@ -165,6 +168,7 @@ def make_flash(fw: Firmware, work: Path, language: str = "en", position: Optiona
     if len(names) > 4:
         raise ValueError("at most four voices")
     changes = {"CO_UI_LANGUAGE": number, **CAR_SETTINGS, **(settings or {})}
+    mk4emu_dep.build(work)                               # the digest in the name covers the binary
     cache = work / "flash"
     target = cache / f"{language}-{_digest(fw, changes, position, names)}.img"
     if not target.exists():
@@ -172,6 +176,11 @@ def make_flash(fw: Firmware, work: Path, language: str = "en", position: Optiona
             if not target.exists():
                 _build(fw, cache, target, names, changes, position)
     return target
+
+
+def silent_flash(fw: Firmware, work: Path, position: Tuple[float, float]) -> Path:
+    """A flash image without voices: no announcements, and menus in German."""
+    return make_flash(fw, work, position=position, voices=())
 
 
 def _build(fw: Firmware, cache: Path, target: Path, names: Sequence[str], changes: Dict[str, int],

@@ -1380,37 +1380,37 @@ db_rel = [34]
 units = ["roadrunner"]
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file @PVD:0x2D=58 --expect refused --expect-reads 1 --expect-no-read-of /carindb"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file @PVD:0x2D=58 --expect refused --expect-reads 1 --expect-no-read-of /carindb"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file @PVD:0x2E=58 --expect accepted --expect-same-as-unpatched"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file @PVD:0x2E=58 --expect accepted --expect-same-as-unpatched"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --patch-file @PVD:0x2D=58 --expect refused --expect-reads 2 --expect-no-read-of /DB/DB_0"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --patch-file @PVD:0x2D=58 --expect refused --expect-reads 2 --expect-no-read-of /DB/DB_0"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --patch-file @PVD:0x2E=58 --expect accepted --expect-same-as-unpatched"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --patch-file @PVD:0x2E=58 --expect accepted --expect-same-as-unpatched"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/BNL_13_14.img --pos=52.3702,4.8952 --patch-file @PVD:0x2D=58 --expect refused --expect-reads 1 --expect-no-read-of /carindb"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/BNL_13_14.img --pos=52.3702,4.8952 --patch-file @PVD:0x2D=58 --expect refused --expect-reads 1 --expect-no-read-of /carindb"
 needs = ["BNL_13_14.img", "NAV_SW(v32).iso"]
 disc = "21425"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=52.2297,21.0122 --patch-file @PVD:0x2D=58 --expect refused --expect-reads 2 --expect-no-read-of /DB/DB_0"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=52.2297,21.0122 --patch-file @PVD:0x2D=58 --expect refused --expect-reads 2 --expect-no-read-of /DB/DB_0"
 needs = ["NAV_DB_21730.ISO", "NAV_SW(v32).iso"]
 disc = "21730"
 timeout_s = 600
@@ -1428,79 +1428,79 @@ db_rel = [34]
 units = ["roadrunner"]
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --replace '/BIBLIOGR:BSW-REL 10 11=BSW-REL 10 10' --expect refused --expect-no-read-of /DB/DB_0"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --replace '/BIBLIOGR:BSW-REL 10 11=BSW-REL 10 10' --expect refused --expect-no-read-of /DB/DB_0"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --replace '/BIBLIOGR:BSW-REL 10 11=BSW-REL 11.50' --expect accepted --expect-map yes"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --replace '/BIBLIOGR:BSW-REL 10 11=BSW-REL 11.50' --expect accepted --expect-map yes"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --replace '/BIBLIOGR:BSW-REL 10 11=BSW-REL 12 13' --replace '/BIBLIOGR:DB-REL  34=DB-REL  13' --expect refused --expect-no-read-of /DB/DB_0"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --replace '/BIBLIOGR:BSW-REL 10 11=BSW-REL 12 13' --replace '/BIBLIOGR:DB-REL  34=DB-REL  13' --expect refused --expect-no-read-of /DB/DB_0"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --replace '/BIBLIOGR:BSW-REL 10 11=BSW-REL 12 13' --replace '/BIBLIOGR:DB-REL  34=DB-REL  14' --expect accepted --expect-map yes"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --replace '/BIBLIOGR:BSW-REL 10 11=BSW-REL 12 13' --replace '/BIBLIOGR:DB-REL  34=DB-REL  14' --expect accepted --expect-map yes"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --replace '/BIBLIOGR:BSW-REL 10 11=BSW-REL 12 13' --replace '/BIBLIOGR:DB-REL  34=DB-REL  32' --expect accepted --expect-map yes"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --replace '/BIBLIOGR:BSW-REL 10 11=BSW-REL 12 13' --replace '/BIBLIOGR:DB-REL  34=DB-REL  32' --expect accepted --expect-map yes"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --replace '/BIBLIOGR:BSW-REL 10 11=BSW-REL 12 13' --replace '/BIBLIOGR:DB-REL  34=DB-REL  33' --expect refused --expect-no-read-of /DB/DB_0"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --replace '/BIBLIOGR:BSW-REL 10 11=BSW-REL 12 13' --replace '/BIBLIOGR:DB-REL  34=DB-REL  33' --expect refused --expect-no-read-of /DB/DB_0"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --replace '/BIBLIOGR:BSW-REL 96.0 96.1 96.2 97.0 98 10 11=BSW-REL 96.0 96.1 96.2 97.0 98 98 98' --expect refused --expect-no-read-of /carindb"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --replace '/BIBLIOGR:BSW-REL 96.0 96.1 96.2 97.0 98 10 11=BSW-REL 96.0 96.1 96.2 97.0 98 98 98' --expect refused --expect-no-read-of /carindb"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --replace '/BIBLIOGR:BSW-REL 96.0 96.1 96.2 97.0 98 10 11=BSW-REL 96.0 96.1 96.2 97.0 98 98 98' --replace '/BIBLIOGR:DB-REL  34=DB-REL  32' --expect accepted --expect-map yes"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --replace '/BIBLIOGR:BSW-REL 96.0 96.1 96.2 97.0 98 10 11=BSW-REL 96.0 96.1 96.2 97.0 98 98 98' --replace '/BIBLIOGR:DB-REL  34=DB-REL  32' --expect accepted --expect-map yes"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --replace '/BIBLIOGR:BSW-REL 96.0 96.1 96.2 97.0 98 10 11=BSW-REL 96.0 96.1 96.2 97.0 98 10 98' --expect refused --expect-no-read-of /carindb"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --replace '/BIBLIOGR:BSW-REL 96.0 96.1 96.2 97.0 98 10 11=BSW-REL 96.0 96.1 96.2 97.0 98 10 98' --expect refused --expect-no-read-of /carindb"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --replace '/BIBLIOGR:BSW-REL 96.0 96.1 96.2 97.0 98 10 11=BSW-REL 96.0 96.1 96.2 97.0 98 98 11' --expect accepted --expect-map yes"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --replace '/BIBLIOGR:BSW-REL 96.0 96.1 96.2 97.0 98 10 11=BSW-REL 96.0 96.1 96.2 97.0 98 98 11' --expect accepted --expect-map yes"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --replace '/BIBLIOGR:BSW-REL 96.0 96.1 96.2 97.0 98 10 11=BSW-REL 96.0 96.1 96.2 97.0 98 98 98' --replace '/BIBLIOGR:DB-REL  34=DB-REL  13' --expect refused --expect-no-read-of /carindb"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --replace '/BIBLIOGR:BSW-REL 96.0 96.1 96.2 97.0 98 10 11=BSW-REL 96.0 96.1 96.2 97.0 98 98 98' --replace '/BIBLIOGR:DB-REL  34=DB-REL  13' --expect refused --expect-no-read-of /carindb"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --replace '/BIBLIOGR:BSW-REL 96.0 96.1 96.2 97.0 98 10 11=BSW-REL 96.0 96.1 96.2 97.0 98 98 98' --replace '/BIBLIOGR:DB-REL  34=DB-REL  14' --expect accepted --expect-map yes"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --replace '/BIBLIOGR:BSW-REL 96.0 96.1 96.2 97.0 98 10 11=BSW-REL 96.0 96.1 96.2 97.0 98 98 98' --replace '/BIBLIOGR:DB-REL  34=DB-REL  14' --expect accepted --expect-map yes"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --replace '/BIBLIOGR:BSW-REL 96.0 96.1 96.2 97.0 98 10 11=BSW-REL 96.0 96.1 96.2 97.0 98 98 98' --replace '/BIBLIOGR:DB-REL  34=DB-REL  33' --expect refused --expect-no-read-of /carindb"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --replace '/BIBLIOGR:BSW-REL 96.0 96.1 96.2 97.0 98 10 11=BSW-REL 96.0 96.1 96.2 97.0 98 98 98' --replace '/BIBLIOGR:DB-REL  34=DB-REL  33' --expect refused --expect-no-read-of /carindb"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
@@ -1518,25 +1518,25 @@ db_rel = [34]
 units = ["roadrunner"]
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --rename /BIBLIOGR=XIBLIOGR --expect unclear --expect-page please-wait --expect-reads 1 --expect-no-read-of /carindb"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --rename /BIBLIOGR=XIBLIOGR --expect unclear --expect-page please-wait --expect-reads 1 --expect-no-read-of /carindb"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/BNL_13_14.img --pos=52.3702,4.8952 --rename /BIBLIOGR=XIBLIOGR --expect unclear --expect-page please-wait --expect-reads 1 --expect-no-read-of /carindb"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/BNL_13_14.img --pos=52.3702,4.8952 --rename /BIBLIOGR=XIBLIOGR --expect unclear --expect-page please-wait --expect-reads 1 --expect-no-read-of /carindb"
 needs = ["BNL_13_14.img", "NAV_SW(v32).iso"]
 disc = "21425"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --rename /BIBLIOGR=XIBLIOGR --expect unclear --expect-page destination-list --expect-reads 2 --expect-no-read-of /DB/DB_0"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --rename /BIBLIOGR=XIBLIOGR --expect unclear --expect-page destination-list --expect-reads 2 --expect-no-read-of /DB/DB_0"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=52.2297,21.0122 --rename /BIBLIOGR=XIBLIOGR --expect unclear --expect-page destination-list --expect-reads 2 --expect-no-read-of /DB/DB_0"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=52.2297,21.0122 --rename /BIBLIOGR=XIBLIOGR --expect unclear --expect-page destination-list --expect-reads 2 --expect-no-read-of /DB/DB_0"
 needs = ["NAV_DB_21730.ISO", "NAV_SW(v32).iso"]
 disc = "21730"
 timeout_s = 600
@@ -1554,7 +1554,7 @@ db_rel = [34]
 units = ["roadrunner"]
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --replace '/BIBLIOGR:CD-ID  21=CD-ID  00' --expect accepted --expect-same-as-unpatched"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --replace '/BIBLIOGR:CD-ID  21=CD-ID  00' --expect accepted --expect-same-as-unpatched"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
@@ -1572,7 +1572,7 @@ db_rel = [34]
 units = ["roadrunner"]
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --rename /ABSTRACT=XBSTRACT --rename /COPYRIGH=XOPYRIGH --rename /CARINET=XARINET --expect accepted --expect-map yes"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --rename /ABSTRACT=XBSTRACT --rename /COPYRIGH=XOPYRIGH --rename /CARINET=XARINET --expect accepted --expect-map yes"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
@@ -1583,44 +1583,44 @@ statement = "Run in the emulator, the V32 software refuses the CD 21462 and the 
 status = "verified"
 docs = ["tools/unit_emulator/README.md", "docs/carindb/01-architecture.md", "docs/fw/06-rr-v32-disc-behaviour.md#2-what-the-software-requires-before-it-accepts-a-disc"]
 source = "own"
-notes = "Run in the emulator tools/unit_emulator, not on a unit; position 51.3905,0.1050 unless --pos says otherwise. The page is \"Incorrect CD/DVD\", after the superblock was read. Length 255 (000000ff): the DVD is accepted; on the CD the process supervisor of the software asks for a reset of the unit after 3 reads, at 8.2 s emulated, and again every 7 to 10 s, 13 times in 120 s, without a trap, so no page comes up (emulator files of mk4-nav-re commit b30e46b; those of ec53e4c passed over the request, and the unit stayed at \"Please wait a moment ...\"). Why it does so was not traced. The first four bytes of the superblock give the same results for 0, 1, 2, 255 and 257 (accept_matrix.py). On the DVD with 00000001 two READs change places against the unchanged disc, with the same sectors and pictures; a drive latency of 3010 instead of 3000 microseconds changes the order on the unchanged disc too, so that command leaves the order out. Not tried: other software versions, real hardware, other discs, except once 00000101 on CD 21425 and DVD 21730 (refused)."
+notes = "Run in the emulator tools/unit_emulator, not on a unit; position 51.3905,0.1050 unless --pos says otherwise. The page is \"Incorrect CD/DVD\", after the superblock was read. Length 255 (000000ff): the DVD is accepted; on the CD the process supervisor of the software asks for a reset of the unit after 3 reads, at 8.2 s emulated, and again every 7 to 10 s, 13 times in 120 s, without a trap, so no page comes up (an earlier version of the emulator passed over the request, and the unit stayed at \"Please wait a moment ...\"). Why it does so was not traced. The first four bytes of the superblock give the same results for 0, 1, 2, 255 and 257 (accept_matrix.py). On the DVD with 00000001 two READs change places against the unchanged disc, with the same sectors and pictures; a drive latency of 3010 instead of 3000 microseconds changes the order on the unchanged disc too, so that command leaves the order out. Not tried: other software versions, real hardware, other discs, except once 00000101 on CD 21425 and DVD 21730 (refused)."
 [claim.scope]
 discs = ["21462", "21729"]
 db_rel = [34]
 units = ["roadrunner"]
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file /CARINET:0=00000101 --expect refused --expect-reads 2"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file /CARINET:0=00000101 --expect refused --expect-reads 2"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file /CARINET:0=00000000 --expect refused --expect-reads 2"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file /CARINET:0=00000000 --expect refused --expect-reads 2"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file /CARINET:0=00000002 --expect accepted --expect-same-as-unpatched"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file /CARINET:0=00000002 --expect accepted --expect-same-as-unpatched"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --patch-file /CARINET:0=00000101 --expect refused"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --patch-file /CARINET:0=00000101 --expect refused"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --patch-file /CARINET:0=00000000 --expect refused"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --patch-file /CARINET:0=00000000 --expect refused"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --patch-file /CARINET:0=00000001 --expect accepted --expect-same-as-unpatched --reads-in-any-order"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --patch-file /CARINET:0=00000001 --expect accepted --expect-same-as-unpatched --reads-in-any-order"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
@@ -1631,80 +1631,80 @@ statement = "Run in the emulator, superblock +0x22 and not the sector unit selec
 status = "verified"
 docs = ["tools/unit_emulator/README.md", "docs/carindb/04-cf1-codec.md#9117-sub-revision-dependent-widths-the-80-of-blocks-bug", "docs/fw/06-rr-v32-disc-behaviour.md#2-what-the-software-requires-before-it-accepts-a-disc"]
 source = "own"
-notes = "Run in the emulator tools/unit_emulator, not on a unit; position 51.3905,0.1050 unless --pos says otherwise. Answers, for the software and not for the disc makers, what the statement of CODEC-0013 had from data only. Compared: the first 64 bytes of the sections that differ between carin's two decodings, for the tiles in the sectors read; the check wants more tiles with the expected width than with the other. Tiles found as 14 / 16 bits, unchanged and changed: 21462 5/0, 0/5; 21425 10/0, 0/4; 21429 8/0, 1/7 (1/8 with the emulator files of mk4-nav-re commit ec53e4c, the others the same with these and with b30e46b); 21729 0/3, 1/0; 21730 0/4, 4/0; 21735 0/5, 5/0. On a changed disc single sections can match the original width too, cause unknown. Where the software crashes before a tile is in RAM (21462 at Dublin, 21431 at Stockholm with 9) the check ends with code 3, which says nothing. Not looked at: the 0x0E width (13 / 15 bits). Not tried: other software versions, real hardware, values other than 8 and 9 with this check."
+notes = "Run in the emulator tools/unit_emulator, not on a unit; position 51.3905,0.1050 unless --pos says otherwise. Answers, for the software and not for the disc makers, what the statement of CODEC-0013 had from data only. Compared: the first 64 bytes of the sections that differ between carin's two decodings, for the tiles in the sectors read; the check wants more tiles with the expected width than with the other. Tiles found as 14 / 16 bits, unchanged and changed: 21462 5/0, 0/5; 21425 10/0, 0/4; 21429 8/0, 1/7 (1/8 with an earlier version of the emulator, the others the same); 21729 0/3, 1/0; 21730 0/4, 4/0; 21735 0/5, 5/0. On a changed disc single sections can match the original width too, cause unknown. Where the software crashes before a tile is in RAM (21462 at Dublin, 21431 at Stockholm with 9) the check ends with code 3, which says nothing. Not looked at: the 0x0E width (13 / 15 bits). Not tried: other software versions, real hardware, values other than 8 and 9 with this check."
 [claim.scope]
 discs = ["21425", "21429", "21462", "21729", "21730", "21735"]
 db_rel = [34]
 units = ["roadrunner"]
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --expect accepted --expect-s6-bits 14"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --expect accepted --expect-s6-bits 14"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file @SUPERBLOCK:0x22=0009 --expect accepted --expect-s6-bits 16"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file @SUPERBLOCK:0x22=0009 --expect accepted --expect-s6-bits 16"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/BNL_13_14.img --pos=52.3702,4.8952 --expect accepted --expect-s6-bits 14"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/BNL_13_14.img --pos=52.3702,4.8952 --expect accepted --expect-s6-bits 14"
 needs = ["BNL_13_14.img", "NAV_SW(v32).iso"]
 disc = "21425"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/BNL_13_14.img --pos=52.3702,4.8952 --patch-file @SUPERBLOCK:0x22=0009 --expect crashed --expect-s6-bits 16"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/BNL_13_14.img --pos=52.3702,4.8952 --patch-file @SUPERBLOCK:0x22=0009 --expect crashed --expect-s6-bits 16"
 needs = ["BNL_13_14.img", "NAV_SW(v32).iso"]
 disc = "21425"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GER_13_14.img --pos=48.1351,11.5820 --expect accepted --expect-s6-bits 14"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GER_13_14.img --pos=48.1351,11.5820 --expect accepted --expect-s6-bits 14"
 needs = ["GER_13_14.img", "NAV_SW(v32).iso"]
 disc = "21429"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GER_13_14.img --pos=48.1351,11.5820 --patch-file @SUPERBLOCK:0x22=0009 --expect accepted --expect-s6-bits 16"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GER_13_14.img --pos=48.1351,11.5820 --patch-file @SUPERBLOCK:0x22=0009 --expect accepted --expect-s6-bits 16"
 needs = ["GER_13_14.img", "NAV_SW(v32).iso"]
 disc = "21429"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --expect accepted --expect-s6-bits 16"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --expect accepted --expect-s6-bits 16"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --patch-file @SUPERBLOCK:0x22=0008 --expect crashed --expect-s6-bits 14"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --patch-file @SUPERBLOCK:0x22=0008 --expect crashed --expect-s6-bits 14"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=47.4979,19.0402 --expect accepted --expect-s6-bits 16"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=47.4979,19.0402 --expect accepted --expect-s6-bits 16"
 needs = ["NAV_DB_21730.ISO", "NAV_SW(v32).iso"]
 disc = "21730"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=47.4979,19.0402 --patch-file @SUPERBLOCK:0x22=0008 --expect accepted --expect-s6-bits 14"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=47.4979,19.0402 --patch-file @SUPERBLOCK:0x22=0008 --expect accepted --expect-s6-bits 14"
 needs = ["NAV_DB_21730.ISO", "NAV_SW(v32).iso"]
 disc = "21730"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/HIGH_2019_13092018_POI_20210715.iso --pos=55.7558,37.6173 --expect accepted --expect-s6-bits 16"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/HIGH_2019_13092018_POI_20210715.iso --pos=55.7558,37.6173 --expect accepted --expect-s6-bits 16"
 needs = ["HIGH_2019_13092018_POI_20210715.iso", "NAV_SW(v32).iso"]
 disc = "21735"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/HIGH_2019_13092018_POI_20210715.iso --pos=55.7558,37.6173 --patch-file @SUPERBLOCK:0x22=0008 --expect crashed --expect-s6-bits 14"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/HIGH_2019_13092018_POI_20210715.iso --pos=55.7558,37.6173 --patch-file @SUPERBLOCK:0x22=0008 --expect crashed --expect-s6-bits 14"
 needs = ["HIGH_2019_13092018_POI_20210715.iso", "NAV_SW(v32).iso"]
 disc = "21735"
 timeout_s = 600
@@ -1715,68 +1715,68 @@ statement = "Run in the emulator, a sub-revision at superblock +0x22 that does n
 status = "verified"
 docs = ["tools/unit_emulator/README.md", "docs/carindb/04-cf1-codec.md#9117-sub-revision-dependent-widths-the-80-of-blocks-bug", "docs/fw/06-rr-v32-disc-behaviour.md#2-what-the-software-requires-before-it-accepts-a-disc"]
 source = "own"
-notes = "Run in the emulator tools/unit_emulator, not on a unit; position 51.3905,0.1050 unless --pos says otherwise. Crash = traps (address errors, segmentation violations) on the console of the software. In two surveys (9 on the CDs, 8 on the DVDs, 72 places on 14 discs; part of them in accept_matrix.py) 34 places crashed and 38 did not; 13 of the 14 discs have places of both kinds. The surveys were run before the emulator files of mk4-nav-re commit b30e46b came in; with these the 30 places in accept_matrix.py were repeated, and the same 17 crashed. One of them ends otherwise now: on CD 21440 at 48.8566,2.3522 with 9 the process supervisor of the software asks for a reset of the unit 4 s after the trap, before any page (state \"reset\" of unit_disc.py); ec53e4c passed over that request, and the wait note stayed. That reset hangs on small time shifts: with five drive latencies from 2.9 to 3.1 ms it came four times. The other 16 places gave no reset with any of the five, up to 120 s emulated. A place is one position, not a city: 21462 with 9 at 53.4808,-2.2426 and at 53.4794,-2.2453, both in Manchester, gives a black screen and the normal map, with traps in both cases (once). That the wrong section 6 width (FW-0079) leads to the bad pointers is inferred, not traced. Not tried: other software versions, real hardware, destination input or a route with a changed value."
+notes = "Run in the emulator tools/unit_emulator, not on a unit; position 51.3905,0.1050 unless --pos says otherwise. Crash = traps (address errors, segmentation violations) on the console of the software. In two surveys (9 on the CDs, 8 on the DVDs, 72 places on 14 discs; part of them in accept_matrix.py) 34 places crashed and 38 did not; 13 of the 14 discs have places of both kinds. The surveys were run with an earlier version of the emulator; with mk4emu v0.1.0 the 30 places in accept_matrix.py were repeated, and the same 17 crashed. One of them ends otherwise than in the survey: on CD 21440 at 48.8566,2.3522 with 9 the process supervisor of the software asks for a reset of the unit 4 s after the trap, before any page (state \"reset\" of unit_disc.py); the earlier version passed over that request, and the wait note stayed. That reset hangs on small time shifts: with five drive latencies from 2.9 to 3.1 ms it came four times. The other 16 places gave no reset with any of the five, up to 120 s emulated (not repeated with v0.1.0). A place is one position, not a city: 21462 with 9 at 53.4808,-2.2426 and at 53.4794,-2.2453, both in Manchester, gives a black screen and the normal map, with traps in both cases (once). That the wrong section 6 width (FW-0079) leads to the bad pointers is inferred, not traced. Not tried: other software versions, real hardware, destination input or a route with a changed value."
 [claim.scope]
 discs = ["21425", "21462", "21729", "21730"]
 db_rel = [34]
 units = ["roadrunner"]
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/BNL_13_14.img --pos=52.3702,4.8952 --expect accepted --expect-map yes"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/BNL_13_14.img --pos=52.3702,4.8952 --expect accepted --expect-map yes"
 needs = ["BNL_13_14.img", "NAV_SW(v32).iso"]
 disc = "21425"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=52.2297,21.0122 --expect accepted --expect-map yes"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=52.2297,21.0122 --expect accepted --expect-map yes"
 needs = ["NAV_DB_21730.ISO", "NAV_SW(v32).iso"]
 disc = "21730"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --pos=53.3498,-6.2603 --expect accepted --expect-map yes"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --pos=53.3498,-6.2603 --expect accepted --expect-map yes"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --expect accepted --expect-map yes"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --expect accepted --expect-map yes"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/BNL_13_14.img --pos=52.3702,4.8952 --patch-file @SUPERBLOCK:0x22=0009 --expect crashed --expect-page please-wait"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/BNL_13_14.img --pos=52.3702,4.8952 --patch-file @SUPERBLOCK:0x22=0009 --expect crashed --expect-page please-wait"
 needs = ["BNL_13_14.img", "NAV_SW(v32).iso"]
 disc = "21425"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=52.2297,21.0122 --patch-file @SUPERBLOCK:0x22=0008 --expect crashed --expect-page other"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=52.2297,21.0122 --patch-file @SUPERBLOCK:0x22=0008 --expect crashed --expect-page other"
 needs = ["NAV_DB_21730.ISO", "NAV_SW(v32).iso"]
 disc = "21730"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=47.4979,19.0402 --patch-file @SUPERBLOCK:0x22=0008 --expect accepted --expect-map yes"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=47.4979,19.0402 --patch-file @SUPERBLOCK:0x22=0008 --expect accepted --expect-map yes"
 needs = ["NAV_DB_21730.ISO", "NAV_SW(v32).iso"]
 disc = "21730"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file @SUPERBLOCK:0x22=0009 --expect accepted --expect-map yes"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file @SUPERBLOCK:0x22=0009 --expect accepted --expect-map yes"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --pos=53.3498,-6.2603 --patch-file @SUPERBLOCK:0x22=0009 --expect crashed --expect-page please-wait"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --pos=53.3498,-6.2603 --patch-file @SUPERBLOCK:0x22=0009 --expect crashed --expect-page please-wait"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --patch-file @SUPERBLOCK:0x22=0008 --expect crashed --expect-map yes"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --patch-file @SUPERBLOCK:0x22=0008 --expect crashed --expect-map yes"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
@@ -1794,25 +1794,25 @@ db_rel = [34]
 units = ["roadrunner"]
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file @SUPERBLOCK:0x2C=0200 --expect refused --expect-reads 2"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/GBR_IR_13_14.img --patch-file @SUPERBLOCK:0x2C=0200 --expect refused --expect-reads 2"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --patch-file @SUPERBLOCK:0x2C=0800 --expect refused"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --patch-file @SUPERBLOCK:0x2C=0800 --expect refused"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/BNL_13_14.img --pos=52.3702,4.8952 --patch-file @SUPERBLOCK:0x2C=0200 --expect refused --expect-reads 2"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/BNL_13_14.img --pos=52.3702,4.8952 --patch-file @SUPERBLOCK:0x2C=0200 --expect refused --expect-reads 2"
 needs = ["BNL_13_14.img", "NAV_SW(v32).iso"]
 disc = "21425"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=52.2297,21.0122 --patch-file @SUPERBLOCK:0x2C=0800 --expect refused"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=52.2297,21.0122 --patch-file @SUPERBLOCK:0x2C=0800 --expect refused"
 needs = ["NAV_DB_21730.ISO", "NAV_SW(v32).iso"]
 disc = "21730"
 timeout_s = 600
@@ -1830,25 +1830,25 @@ db_rel = [34]
 units = ["roadrunner"]
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --expect accepted --expect-map yes"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --expect accepted --expect-map yes"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --rename /DB/DB_1=XB_1 --expect accepted --expect-map no"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21729.ISO --rename /DB/DB_1=XB_1 --expect accepted --expect-map no"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=52.2297,21.0122 --expect accepted --expect-map yes"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=52.2297,21.0122 --expect accepted --expect-map yes"
 needs = ["NAV_DB_21730.ISO", "NAV_SW(v32).iso"]
 disc = "21730"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=52.2297,21.0122 --rename /DB/DB_1=XB_1 --expect accepted --expect-map no"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_disc.py dataset/NAV_DB_21730.ISO --pos=52.2297,21.0122 --rename /DB/DB_1=XB_1 --expect accepted --expect-map no"
 needs = ["NAV_DB_21730.ISO", "NAV_SW(v32).iso"]
 disc = "21730"
 timeout_s = 600
@@ -1859,20 +1859,20 @@ statement = "Run in the emulator at 51.3905,0.1050, the V32 software asks the da
 status = "verified"
 docs = ["tools/unit_emulator/README.md", "docs/carindb/01-architecture.md", "docs/fw/06-rr-v32-disc-behaviour.md#3-what-the-software-reads"]
 source = "own"
-notes = "Run in the emulator tools/unit_emulator, not on a unit; position 51.3905,0.1050 unless --pos says otherwise. The requests are the reads of the module db_bh_read, taken from its OS-9 calls; the drive delivers more, because it reads 64 sectors at a time (types 0x01, 0x06, 0x0D, 0x13 and others were delivered and never asked for by themselves). The first 0x08 and 0x09 belong to the 0x00 layer, the second to the 0x16 layer. Counted are requests of at least one sector unit, for the blocks they cover whole. Not counted are looks at a block header (24 or 8 bytes: the superblock on both discs, and on the DVD the first block of /DB/DB_1, type 0x00, before 0x07) and what follows the superblock in its 2048-byte read (on the DVD a 0x13 block). After a look of 24 bytes come reads of 8 and of 2048 bytes at offset 0, the run-time counterpart of FW-0039. 0x1B and 0x1A are not a matter of CD or DVD: once, with zeros over layer record 8 of the 0x07 block (the BLOCK_ID of the 0x1B index) DVD 21729 gave the order of CD 21462 and the same map. The place of 0x1B and 0x1A in the order varies with small time shifts: on 21730 (Warsaw, Budapest) both come before the first 0x00 tile, with the emulator files of ec53e4c they came after it (Warsaw). Zeros over everything that was delivered and not asked for left the map picture unchanged on both discs (once). Not tried here: other software versions, real hardware, a flash that already knows a disc, a position without map data."
+notes = "Run in the emulator tools/unit_emulator, not on a unit; position 51.3905,0.1050 unless --pos says otherwise. The requests are the reads of the module db_bh_read, taken from its OS-9 calls; the drive delivers more, because it reads 64 sectors at a time (types 0x01, 0x06, 0x0D, 0x13 and others were delivered and never asked for by themselves). The first 0x08 and 0x09 belong to the 0x00 layer, the second to the 0x16 layer. Counted are requests of at least one sector unit, for the blocks they cover whole. Not counted are looks at a block header (24 or 8 bytes: the superblock on both discs, and on the DVD the first block of /DB/DB_1, type 0x00, before 0x07) and what follows the superblock in its 2048-byte read (on the DVD a 0x13 block). After a look of 24 bytes come reads of 8 and of 2048 bytes at offset 0, the run-time counterpart of FW-0039. 0x1B and 0x1A are not a matter of CD or DVD: once, with zeros over layer record 8 of the 0x07 block (the BLOCK_ID of the 0x1B index) DVD 21729 gave the order of CD 21462 and the same map. The place of 0x1B and 0x1A in the order varies with small time shifts: on 21730 (Warsaw, Budapest) both come before the first 0x00 tile, with an earlier version of the emulator they came after it (Warsaw). Zeros over everything that was delivered and not asked for left the map picture unchanged on both discs (once). Not tried here: other software versions, real hardware, a flash that already knows a disc, a position without map data."
 [claim.scope]
 discs = ["21462", "21729"]
 db_rel = [34]
 units = ["roadrunner"]
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --expect 'map=12 07 08 09 00 0B 08 09 16 0A'"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --expect 'map=12 07 08 09 00 0B 08 09 16 0A'"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py trace_disc.py dataset/NAV_DB_21729.ISO --expect 'map=12 07 08 09 1B 00 1A 0B 08 09 16 0A'"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py trace_disc.py dataset/NAV_DB_21729.ISO --expect 'map=12 07 08 09 1B 00 1A 0B 08 09 16 0A'"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
@@ -1890,73 +1890,73 @@ db_rel = [34]
 units = ["roadrunner"]
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --step scale:2 --expect '1=08 09 15'"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --step scale:2 --expect '1=08 09 15'"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --step scale:3 --expect '1=08 09 1C'"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --step scale:3 --expect '1=08 09 1C'"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --step scale:5 --expect '1=08 09 14'"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --step scale:5 --expect '1=08 09 14'"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --step scale:6 --expect '1=08 09 1D'"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --step scale:6 --expect '1=08 09 1D'"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --step scale:7 --expect '1=08 09 1D'"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --step scale:7 --expect '1=08 09 1D'"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --step scale:8 --expect '1=08 09 1E'"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py trace_disc.py dataset/GBR_IR_13_14.img --step scale:8 --expect '1=08 09 1E'"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py trace_disc.py dataset/NAV_DB_21729.ISO --step scale:2 --expect '1=08 09 15'"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py trace_disc.py dataset/NAV_DB_21729.ISO --step scale:2 --expect '1=08 09 15'"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py trace_disc.py dataset/NAV_DB_21729.ISO --step scale:3 --expect '1=08 09 1C'"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py trace_disc.py dataset/NAV_DB_21729.ISO --step scale:3 --expect '1=08 09 1C'"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py trace_disc.py dataset/NAV_DB_21729.ISO --step scale:5 --expect '1=08 09 14'"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py trace_disc.py dataset/NAV_DB_21729.ISO --step scale:5 --expect '1=08 09 14'"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py trace_disc.py dataset/NAV_DB_21729.ISO --step scale:6 --expect '1=08 09 1D'"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py trace_disc.py dataset/NAV_DB_21729.ISO --step scale:6 --expect '1=08 09 1D'"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py trace_disc.py dataset/NAV_DB_21729.ISO --step scale:7 --expect '1=08 09 1D'"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py trace_disc.py dataset/NAV_DB_21729.ISO --step scale:7 --expect '1=08 09 1D'"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py trace_disc.py dataset/NAV_DB_21729.ISO --step scale:8 --expect '1=08 09 1E'"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py trace_disc.py dataset/NAV_DB_21729.ISO --step scale:8 --expect '1=08 09 1E'"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 600
@@ -1974,13 +1974,13 @@ db_rel = [34]
 units = ["roadrunner"]
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py edit_roundtrip.py dataset/GBR_IR_13_14.img --strict --only reencode,street-name,new-street,place-name,one-tile,shift"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py edit_roundtrip.py dataset/GBR_IR_13_14.img --strict --only reencode,street-name,new-street,place-name,one-tile,shift"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 1200
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py edit_roundtrip.py dataset/NAV_DB_21729.ISO --strict --only reencode,street-name,new-street,place-name,shift"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py edit_roundtrip.py dataset/NAV_DB_21729.ISO --strict --only reencode,street-name,new-street,place-name,shift"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 1200
@@ -1991,20 +1991,20 @@ statement = "This project's encoder for packed (CF=1) scale layer blocks gives b
 status = "verified"
 docs = ["tools/unit_emulator/README.md", "docs/carindb/04-cf1-codec.md", "docs/fw/06-rr-v32-disc-behaviour.md#4-what-the-software-draws-from-edited-blocks"]
 source = "own"
-notes = "Run in the emulator tools/unit_emulator, not on a unit; position 51.3905,0.1050 unless --pos says otherwise. The first command needs no emulator: it packs the decoded block again and compares it with the disc (1,559 blocks on 21462). Bit equality does not hold on the DVDs: of every 20th block of DVD 21729, 710 of 712 are equal and the other two decode to the same bytes. The encoder changes field values, not the length of a section or a text. Not tried: other software versions, real hardware, blocks of the other scale types changed and drawn."
+notes = "Run in the emulator tools/unit_emulator, not on a unit; position 51.3905,0.1050 unless --pos says otherwise. The first command does not run the emulator (the tool still needs its package installed): it packs the decoded block again and compares it with the disc (1,559 blocks on 21462). Bit equality does not hold on the DVDs: of every 20th block of DVD 21729, 710 of 712 are equal and the other two decode to the same bytes. The encoder changes field values, not the length of a section or a text. Not tried: other software versions, real hardware, blocks of the other scale types changed and drawn."
 [claim.scope]
 discs = ["21462"]
 db_rel = [34]
 units = ["roadrunner"]
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python tools/unit_emulator/edit_roundtrip.py dataset/GBR_IR_13_14.img --repack 1 --strict"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python tools/unit_emulator/edit_roundtrip.py dataset/GBR_IR_13_14.img --repack 1 --strict"
 needs = ["GBR_IR_13_14.img"]
 disc = "21462"
 timeout_s = 1200
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py edit_roundtrip.py dataset/GBR_IR_13_14.img --strict --only reencode,street-name,new-street,place-name,one-tile,shift"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py edit_roundtrip.py dataset/GBR_IR_13_14.img --strict --only reencode,street-name,new-street,place-name,one-tile,shift"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 1200
@@ -2022,13 +2022,13 @@ db_rel = [34]
 units = ["roadrunner"]
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py edit_roundtrip.py dataset/GBR_IR_13_14.img --strict --only bad-id,bad-count,bad-offset,bad-size"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py edit_roundtrip.py dataset/GBR_IR_13_14.img --strict --only bad-id,bad-count,bad-offset,bad-size"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 1200
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py edit_roundtrip.py dataset/NAV_DB_21729.ISO --strict --only bad-id,bad-size"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py edit_roundtrip.py dataset/NAV_DB_21729.ISO --strict --only bad-id,bad-size"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 1200
@@ -2046,13 +2046,13 @@ db_rel = [34]
 units = ["roadrunner"]
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py drive_route.py dataset/GBR_IR_13_14.img --country 'UNITED KINGDOM' --town DARTFORD --street 'SPITAL STREET' --track examples/08_unit_emulator/track_orpington.txt --streets --expect result=driven --expect 'town=DARTFORD, KENT' --expect 'street=SPITAL STREET' --expect route_km=21 --expect 'roads=AUSTIN RD.; POVEREST RD.; CRAY AV.'"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py drive_route.py dataset/GBR_IR_13_14.img --country 'UNITED KINGDOM' --town DARTFORD --street 'SPITAL STREET' --track examples/08_unit_emulator/track_orpington.txt --streets --expect result=driven --expect 'town=DARTFORD, KENT' --expect 'street=SPITAL STREET' --expect route_km=21 --expect 'roads=AUSTIN RD.; POVEREST RD.; CRAY AV.'"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 disc = "21462"
 timeout_s = 1200
 [[claim.evidence]]
 kind = "check"
-cmd = "uv run python evidence/checks/unit_tool.py drive_route.py dataset/NAV_DB_21729.ISO --country 'UNITED KINGDOM' --town DARTFORD --street 'SPITAL STREET' --track examples/08_unit_emulator/track_orpington.txt --streets --expect result=driven --expect 'town=DARTFORD, KENT' --expect 'street=SPITAL STREET' --expect route_km=22 --expect 'roads=AUSTIN RD.; POVEREST RD.; CRAY AV.'"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/unit_tool.py drive_route.py dataset/NAV_DB_21729.ISO --country 'UNITED KINGDOM' --town DARTFORD --street 'SPITAL STREET' --track examples/08_unit_emulator/track_orpington.txt --streets --expect result=driven --expect 'town=DARTFORD, KENT' --expect 'street=SPITAL STREET' --expect route_km=22 --expect 'roads=AUSTIN RD.; POVEREST RD.; CRAY AV.'"
 needs = ["NAV_DB_21729.ISO", "NAV_SW(v32).iso"]
 disc = "21729"
 timeout_s = 1200

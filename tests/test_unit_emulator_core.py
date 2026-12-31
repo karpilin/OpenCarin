@@ -1,14 +1,13 @@
-"""tools/unit_emulator: the device models and the lockstep protocol that the tools here rely on, without firmware and without a disc.
+"""tools/unit_emulator: what the tools rely on in the package mk4emu, and live.py, without firmware and without a disc.
 
-Most tests drive the registers of a device from Python: the processor runs a small MIPS program that carries out one register
-access after the other, which it finds in RAM (class Registers). Images, clips and tracks are made here. Adapted from the emulator's
-own tests in its home project, mk4-nav-re. Skipped where mk4emu cannot be built.
+Which start file runs from a flash image of this project, how a reset is reported, which READ commands are listed, and that the
+emulator understands the command line of live.py. The drive is driven from Python: the processor runs a small MIPS program that
+carries out one register access after the other, which it finds in RAM (class Registers). The tests of the emulator itself are
+in its own repository. Skipped when mk4emu is not installed, most of it also when the binary cannot be built.
 """
 
 import argparse
 import json
-import math
-import random
 import re
 import socket
 import struct
@@ -16,20 +15,17 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-import wave
-import zlib
 
 import pytest
 
-from tests.test_unit_emulator import LOOP, RELEASE_HOLD, TOOL, emulator, fake_firmware  # noqa: F401  (TOOL puts the tools on the path)
-import csf  # noqa: E402
+pytest.importorskip("mk4emu", reason="needs the package mk4emu: pip install -r tools/unit_emulator/requirements.txt")
+
+from tests.test_unit_emulator import LOOP, emulator, fake_firmware  # noqa: F401  (puts the tools on the path)
 import flash_image as fi  # noqa: E402
 import live  # noqa: E402
-import nav  # noqa: E402
-import unit  # noqa: E402
+from mk4emu import SOURCES, unit  # noqa: E402
 
 LOWBOOT = 0x80020000                 # where the start file is put and entered
-NOISE = random.Random(1).randbytes(300000)
 
 
 def code(*words):
@@ -90,7 +86,7 @@ def start(emulator, fake_firmware, tmp_path):  # noqa: F811
 
 # ---------------------------------------------------------------- which start file runs
 def lowboot(value, damaged=False):
-    """A third boot stage as bootnand.c accepts it: code, then from 0x4308 on modules with a valid CRC. The code writes
+    """A third boot stage as bootnand.c of mk4emu accepts it: code, then from 0x4308 on modules with a valid CRC. The code writes
     `value` to RAM at 80100000."""
     text = code(0x3C08A010, 0x34090000 | value, 0xAD090000, 0x1000FFFF, 0).ljust(0x4308, b"\0")
     module = struct.pack(">II", 0x4DAD0002, 0x60).ljust(0x5D, b"\7")
@@ -159,19 +155,6 @@ def test_reset_loop_stays(start):
         u.command("V 10")
 
 
-def test_power_cycle_keeps_flash_disc_and_place(start, tmp_path):
-    u = start(RELEASE_HOLD, disc=tmp_path / "disc", gps=(51.5, -0.25), log_dir=tmp_path / "log")
-    u.command("G 51.6,-0.3")
-    u.command("H 45")
-    u.run(100)
-    assert 13000 <= u.power_cycle() <= 13600
-    s = u.status()
-    assert (s["emu_ms"], s["lat"], s["lon"], s["heading"], s["drive"], s["disc_sectors"]) == (0, 51.6, -0.3, 45, 3, 10)
-    assert (u.cycles, u.state, u.run(10)) == (1, "running", "running")
-    assert u.flash != tmp_path / "flash" and u.flash.read_bytes() == (tmp_path / "flash").read_bytes()
-    assert (tmp_path / "log" / "atapi.1.log").exists() and (tmp_path / "log" / "atapi.log").exists()
-
-
 # ---------------------------------------------------------------- drive
 DRIVE = 0xFFC00000
 BSY, DRQ, CHK = 0x80, 8, 1
@@ -198,33 +181,18 @@ class Drive(Registers):
         status = self.read(DRIVE + 0x1C)
         return data, (self.read(DRIVE + 4) & 0xFF) >> 4 if status & CHK else 0, blocks
 
-    def sense(self):
-        s = self.packet(3, 0, 0, 0, 20)[0]
-        return s[2], s[12], s[13]
-
-    def exchange(self, path):
-        """Another disc by hand; the software's part, the eject command, is done here."""
-        self.u.command(f"D {path}")
-        self.u.run(100)
-        self.packet(0x1B, 0, 0, 0, 2)
-        for _ in range(20):
-            self.u.run(500)
-            if (self.u.status()["drive"], self.u.status()["disc"]) == (unit.LOADED, str(path)):
-                return
-        raise AssertionError("the disc is not loaded")
-
 
 def read12(lba, count):
     return 0xA8, 0, *struct.pack(">II", lba, count)
 
 
-def image(path, sectors, label=None, raw=False):
-    volume = (b"\1CD001\1\0" + bytes(32) + (label or b"").ljust(32)).ljust(2048, b"\0")
+def image(path, sectors, label):
+    volume = (b"\1CD001\1\0" + bytes(32) + label.ljust(32)).ljust(2048, b"\0")
     with open(path, "wb") as f:
         for i in range(min(sectors, 40)):
-            data = volume if i == 16 and label else struct.pack(">I", i) * 512
-            f.write(b"\0" + b"\xff" * 10 + b"\0\0\0\0\1" + data + bytes(288) if raw else data)
-        f.truncate(sectors * (2352 if raw else 2048))
+            data = volume if i == 16 else struct.pack(">I", i) * 512
+            f.write(data)
+        f.truncate(sectors * 2048)
     return path
 
 
@@ -242,235 +210,6 @@ def test_drive_blocks_and_errors(start, tmp_path):
     before = u.status()
     assert (before["read_errors"], before["unknown_packets"]) == (1, 0)
     assert d.packet(0xA5)[1] == 5 and u.status()["unknown_packets"] == 1
-
-
-def test_drive_reports_a_new_disc_once(start, tmp_path):
-    u = start(disc=image(tmp_path / "a", 40, b"FIRST DISC"))
-    d = Drive(u)
-    d.exchange(image(tmp_path / "b", 30, b"SECOND", raw=True))
-    assert (u.status()["disc_label"], u.status()["ejects"], u.status()["software_ejects"]) == ("SECOND", 1, 0)
-    assert d.packet(0)[1] == 6 and d.sense() == (6, 0x28, 0)     # UNIT ATTENTION, medium may have changed
-    assert d.sense() == (0, 0, 0) and d.packet(0)[1] == 0
-    assert d.packet(*read12(5, 1))[0] == struct.pack(">I", 5) * 512
-    d.packet(0x1B, 0, 0, 0, 2)                                   # nobody pressed the key: the software's own eject
-    assert (u.status()["ejects"], u.status()["software_ejects"]) == (2, 1)
-    assert d.packet(0)[1] == 2 and d.sense() == (2, 0x3A, 0)     # no disc
-
-
-def test_drive_time_of_a_read(start, tmp_path):
-    """Default: no seek time and 0.4 ms per sector. The options for a slower drive count for the time until the data are there."""
-    disc = image(tmp_path / "a", 5000)
-
-    def took(count, *extra):
-        u = start(disc=disc, extra=extra)
-        d = Drive(u)
-        times = []
-        for lba in (1000, 1000 + count, 3000):                   # the second one goes on where the first one ends
-            begin = u.ms
-            assert d.packet(*read12(lba, count), limit=2048)[1] == 0
-            times.append(u.ms - begin)
-        return times
-
-    plain, slow_rate, seek = took(10), took(10, "--drive-rate", "150"), took(10, "--drive-seek", "200")
-    assert max(plain) - min(plain) <= 2
-    assert slow_rate[0] - plain[0] == pytest.approx(10 * 2048 / 150 - 4, abs=3)
-    assert [round((s - p) / 100) for s, p in zip(seek, plain)] == [2, 0, 2]
-
-
-# ---------------------------------------------------------------- ADC, speech output
-def test_adc_inputs(start):
-    """The selector has nine bits: input 0x012 is not the gyro on 0x002."""
-    u = start(extra=["--adc", "0x0A0=100"])
-    r = Registers(u)
-
-    def convert(selector):
-        r.write(0xFF90700C, selector)
-        r.write(0xFF907004, 1)
-        value = r.read(0xFF907010) >> 8
-        r.write(0xFF907004, 0x80)
-        return value
-
-    assert [convert(s) for s in (0x002, 0x012, 0x00A, 0x1A0, 0x003, 0x0A0)] == [2048, 1489, 1695, 3475, 2048, 100]
-    u.command("W -10")
-    assert (convert(0x002), convert(0x012)) == (2048 - 204, 1489)
-
-
-SPEECH = 0xFF903000
-
-
-def test_speech_output(start, tmp_path):
-    """A clip takes its playing time, 8000 bytes/s; the list of clips, their bytes and --speech-log agree."""
-    u = start(extra=["--speech-log", str(tmp_path / "said")])
-    r = Registers(u)
-    for at in range(0, 4000, 1000):
-        u.poke(0x80200000 + at, NOISE[at:at + 1000])
-    assert u.speech() == []
-    r.write(SPEECH + 8, 9)
-    r.write(SPEECH, 0x200000)
-    r.write(SPEECH + 4, 800)
-    begin = u.ms
-    assert r.read(SPEECH + 12) & 2 == 0
-    while not r.read(SPEECH + 12) & 2:
-        pass
-    assert 98 <= u.ms - begin <= 102
-    r.write(SPEECH + 8, 0xB)
-    assert r.read(SPEECH + 12) & 2 == 0                          # acknowledged
-    r.write(SPEECH, 0x80200003)
-    r.write(SPEECH + 4, 80)
-    u.run(20)
-    clips = u.speech()
-    assert [(c.number, c.size, c.crc) for c in clips] == [(0, 800, zlib.crc32(NOISE[:800])), (1, 80, zlib.crc32(NOISE[3:83]))]
-    assert [u.clip(c.number) for c in clips] == [NOISE[:800], NOISE[3:83]] and u.speech(1) == clips[1:]
-    assert u.status()["clips"] == 2
-    with pytest.raises(unit.EmulatorError):
-        u.clip(2)
-    u.save_speech(tmp_path / "own.wav")
-    u.close()
-    assert [data for _, data in csf.read_log(str(tmp_path / "said"))] == [NOISE[:800], NOISE[3:83]]
-    with wave.open(str(tmp_path / "said.wav")) as f:
-        assert (f.getframerate(), f.getnchannels(), f.getsampwidth(), f.getnframes()) == (16000, 1, 2, 2 * 880)
-        assert f.readframes(9999) == csf.decode(NOISE[:800]).tobytes() + csf.decode(NOISE[3:83]).tobytes()
-
-
-def test_adpcm_coder():
-    tone = [round(9000 * math.sin(i * 0.17) + 6000 * math.sin(i * 0.05)) for i in range(8001)]
-    back = csf.decode(csf.encode(tone))
-    assert len(back) == 8002
-    assert math.sqrt(sum((a - b) ** 2 for a, b in zip(back[200:], tone[200:])) / 7800) < 200
-
-
-# ---------------------------------------------------------------- debugger
-def count_program(n):
-    """n times `t0 += 1`, then a loop that changes nothing."""
-    return code(*[0x25080001] * n, 0x25290000, 0x1000FFFE, 0)
-
-
-@pytest.mark.parametrize("n", [2000, 3999, 4000, 4001, 8000])    # the CPU looks at the devices every 2000 instructions
-def test_breakpoint_stops_in_front_of_the_instruction(start, n):
-    u = start(count_program(20000))
-    before = u.regs()["r"][8]
-    u.set_break(LOWBOOT + 4 * n)
-    assert u.run(50) == "stopped"
-    assert u.regs()["r"][8] - before == n and u.status()["stop"]
-    u.unbreak()
-    assert u.run(50) == "running" and u.regs()["r"][8] - before == 20000 and u.places() == []
-
-
-def test_breakpoints_do_not_change_the_run(start):
-    plain = start(count_program(3000))
-    plain.run(20)
-    u = start(count_program(3000))
-    u.set_break(LOWBOOT + 12000)
-    stops = 0
-    while u.ms < 20 and stops < 5000:
-        stops += u.run(20 - u.ms) == "stopped"
-    assert stops > 10 and u.regs() == plain.regs()
-
-
-def test_memory_and_refusals(start):
-    u = start(LOOP)
-    u.poke(0x80300001, b"abcde")
-    assert u.mem(0x80300000, 8) == b"\0abcde\0\0" and u.word(0x80300004) == 0x64650000
-    for bad in ('break a"b+10', "clip", "clip x", "run 5 x", "save nand", "speech"[:3], "J door.fl=1", "mem", "T go 40", "T add 91,0"):
-        with pytest.raises(unit.EmulatorError):
-            u.command(bad)
-    assert u.run(5) == "running"                                 # a refused line changes nothing
-
-
-# ---------------------------------------------------------------- frames on the bus, modules of the car
-def test_frames_put_on_the_bus_are_read_back(start):
-    u = start(LOOP)
-    assert u.frames() == []
-    u.send(0xF0, 0xFF, 0x48, 0x34)
-    u.send(0xF0, 0x3B, 0x49, 0x81)
-    u.run(200)
-    frames = u.frames()
-    assert [(f.number, f.line, f.sent, f.data) for f in frames] == [(0, 1, False, unit.ibus_frame(0xF0, 0xFF, 0x48, 0x34)),
-                                                                    (1, 1, False, unit.ibus_frame(0xF0, 0x3B, 0x49, 0x81))]
-    assert u.frames(1) == frames[1:] and frames[0].ms < frames[1].ms
-
-
-def test_car_modules(start):
-    assert start(LOOP).car_state() is None
-    u = start(LOOP, extra=["--car", "ike,bmbt,gm"])
-    assert set(u.car_state()["modules"]) == {"ike", "bmbt", "gm"}
-    u.car(**{"door.fl": 1})
-    assert u.car_state()["door.fl"] == 1
-    for bad in ("door.fl=2", "door.xx=1", "door.fl=0 gear=7"):
-        with pytest.raises(unit.EmulatorError):
-            u.command("J " + bad)
-    assert u.car_state()["door.fl"] == 1                         # nothing of a refused line is kept
-
-
-# ---------------------------------------------------------------- track player (track.c)
-AT = (1.0, 1.0)
-METRE = 1 / 111195.0
-TRACK = [(AT[0] + n * METRE, AT[1] + e * METRE / math.cos(math.radians(AT[0])))
-         for n, e in ((0, 0), (120, 0), (120, 90), (60, 160), (60, 260), (200, 260), (210, 265), (330, 265))]
-
-
-def follow(u, piece=1000):
-    """Place and heading once a second until the car has arrived."""
-    seen = []
-    while len(seen) < 300:
-        end = u.ms + 1000
-        while u.ms < end:
-            u.run(min(piece, end - u.ms))
-        s = u.status()
-        seen.append((s["lat"], s["lon"], s["heading"]))
-        if s["track"]["state"] != "driving":
-            return seen, s
-    raise AssertionError("the car does not arrive")
-
-
-def test_track_player_drives_like_nav_driver(start):
-    """The car of the player stays within 0.2 m of one steered by nav.Driver, and pauses of the script do not matter."""
-    u = start(LOOP, gps=AT)
-    u.track(TRACK)
-    track = nav.Track(TRACK)
-    assert (u.track_state()["state"], u.track_state()["points"]) == ("ready", len(TRACK))
-    assert u.track_state()["length_m"] == pytest.approx(track.length, abs=0.01)
-    u.command("I 3")
-    u.go(50)
-    seen, s = follow(u)
-    driver, place, heading, want = nav.Driver(track, 50), TRACK[0], 0.0, []
-    while True:                                                  # the car of sensors.c
-        speed, rate = driver.step(place, heading, 0.2)
-        if driver.arrived:
-            break
-        heading = (heading + (rate * 0.2 if speed else 0)) % 360
-        step = speed / 3.6 * 0.2 / 111320
-        lat = place[0] + step * math.cos(math.radians(heading))
-        place = lat, place[1] + step * math.sin(math.radians(heading)) / math.cos(math.radians(lat))
-        want.append(place)
-    apart = [min(nav.distance(p[:2], q) for q in want[5 * i + 3:5 * i + 5]) for i, p in enumerate(seen) if 5 * i + 3 < len(want)]
-    assert len(apart) > 40 and max(apart) < 0.2 and abs(len(seen) - len(want) / 5) <= 1.2
-    assert max(track.project(p[:2])[1] for p in seen) < driver.worst + 0.5
-    assert (s["track"]["state"], s["kmh"], s["turn"], s["track"]["left_s"]) == ("arrived", 0, 0, 0)
-    again = start(LOOP, gps=AT)
-    again.track(TRACK)
-    again.command("I 3")
-    again.go(50)
-    assert follow(again, 37)[0] == seen
-
-
-def test_track_player_gives_way_to_the_script(start):
-    u = start(LOOP, gps=AT)
-    u.track([(*p, 100 + 10 * i) for i, p in enumerate(TRACK)])
-    u.command("T seek 60")
-    s = u.status()
-    assert s["track"]["at_m"] == pytest.approx(60, abs=0.01) and s["alt"] == pytest.approx(105, abs=0.1)
-    for command, state, kmh in (("V 30", "ready", 30), ("W 5", "ready", None), ("T stop", "ready", 0), ("I 0", "ready", 0)):
-        u.command("I 3")
-        u.go(50)
-        u.run(1000)
-        assert u.track_state()["state"] == "driving"
-        u.command(command)
-        u.run(300)
-        s = u.status()
-        assert s["track"]["state"] == state and kmh in (None, s["kmh"]), command
-    with pytest.raises(unit.EmulatorError):                      # ignition off
-        u.go(50)
 
 
 # ---------------------------------------------------------------- live mode
@@ -502,9 +241,10 @@ def free_ports():
 
 @pytest.fixture
 def live_command(fake_firmware, tmp_path, monkeypatch):  # noqa: F811
-    """The command line that live.py ends in, for options of live.py."""
-    ran = []
+    """The command line that live.py ends in, for options of live.py. Each start must have the binary built, also when it needs no new flash."""
+    ran, built = [], []
     (tmp_path / "lowboot").write_bytes(LOOP)
+    monkeypatch.setattr(live.mk4emu_dep, "build", built.append)
     monkeypatch.setattr(live, "extract", lambda work, iso: fake_firmware)
     monkeypatch.setattr(live, "make_flash", lambda fw, work, lang, pos: tmp_path / "flash")
     monkeypatch.setattr(live, "emulator_path", lambda: tmp_path / "mk4emu")
@@ -513,13 +253,14 @@ def live_command(fake_firmware, tmp_path, monkeypatch):  # noqa: F811
     def build(*options):
         live.main(["disc", "--discs", str(tmp_path), "--work", str(tmp_path / "work"), *options])
         path, args = ran.pop()
+        assert built.pop() == tmp_path / "work" and not built
         assert path == args[0] == str(tmp_path / "mk4emu")
         return args[1:]
     return build
 
 
 CAR_SETS = [([], ["--car", ",".join(live.CAR)], "4:3"), (["--car", "full", "--monitor", "16:9"], ["--car", ",".join(live.MODULES)], "16:9"),
-            (["--external-sim"], ["--vehicle-sim", str(TOOL / "vehicle_sim.py")], "4:3"), (["--no-sim"], [], "4:3")]
+            (["--external-sim"], ["--vehicle-sim", str(SOURCES / "vehicle_sim.py")], "4:3"), (["--no-sim"], [], "4:3")]
 
 
 @pytest.mark.parametrize("options, car, monitor", CAR_SETS)
@@ -528,7 +269,7 @@ def test_live_command_line(live_command, tmp_path, options, car, monitor):
     state = tmp_path / "work" / "live"
     assert live_command(*options) == [
         *unit.boot_args(tmp_path, state / "nand.img"), "--realtime", "--quiet", "--gps", "%.7f,%.7f" % live.POSITION,
-        "--web", "8377", "--web-bind", "127.0.0.1", "--web-page", str(TOOL / "live.html"), "--bus-sock", "8378",
+        "--web", "8377", "--web-bind", "127.0.0.1", "--web-page", str(SOURCES / "live.html"), "--bus-sock", "8378",
         "--state", str(state), "--discs", str(tmp_path), "--disc", str(tmp_path / "disc"), "--monitor", monitor, *car]
     assert (state / "nand.img").read_bytes() == (tmp_path / "flash").read_bytes()
     args = live_command(*options, "--bind", "0.0.0.0", "--port", "9000")
@@ -567,9 +308,9 @@ def test_live_page_is_served(emulator, tmp_path, car):  # noqa: F811
         a.bind(("127.0.0.1", 0))
         b.bind(("127.0.0.1", 0))
         port, bus = a.getsockname()[1], b.getsockname()[1]
-    page = (TOOL / "live.html").read_bytes()
+    page = (SOURCES / "live.html").read_bytes()
     process = subprocess.Popen([str(emulator), "--load", f"{tmp_path}/program@{LOWBOOT:#x}", "--entry", f"{LOWBOOT:#x}", "--quiet",
-                                "--realtime", "--web", str(port), "--web-page", str(TOOL / "live.html"), "--bus-sock", str(bus),
+                                "--realtime", "--web", str(port), "--web-page", str(SOURCES / "live.html"), "--bus-sock", str(bus),
                                 *(["--car", ",".join(live.CAR)] if car else [])],
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

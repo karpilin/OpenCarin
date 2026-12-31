@@ -3,6 +3,8 @@
 
     python examples/08_unit_emulator/trip.py dataset/GBR_IR_13_14.img [update CD]
 
+Needs the package mk4emu: pip install -r tools/unit_emulator/requirements.txt
+
 Prints what the unit shows; pictures go to <work>/example_08/. The full command with all options is
 tools/unit_emulator/drive_route.py.
 """
@@ -13,8 +15,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parents[1]), str(HERE.parents[1] / "tools" / "unit_emulator")]
 
-from nav import Navigator, Track, silent_flash  # noqa: E402
+import mk4emu_dep  # noqa: E402, F401  (before mk4emu: says what to install when it is missing)
+from mk4emu.nav import Navigator, Track  # noqa: E402
 from unit_firmware import ISO, extract, work_dir  # noqa: E402
+from unit_flash import silent_flash  # noqa: E402
 
 COUNTRY, TOWN, STREET = "UNITED KINGDOM", "DARTFORD", "SPITAL STREET"
 

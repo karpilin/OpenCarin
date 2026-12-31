@@ -13,66 +13,63 @@ This tool adds no firmware to the repository. (`firmware_extracted/` already hol
 `d93f10c1...5a07`) and a map disc image. All products go to `build/unit_emulator/`, which git ignores: they contain
 firmware, do not publish them. **Never write a flash image from this tool to a real unit**: it has no second boot stage.
 
-Ported from the mk4-nav-re workspace of karpilin and contributed by its author under this repository's licence. The emulator is
-developed there; the 23 files `*.c`, `*.h`, `live.html`, `unit.py`, `nav.py`, `csf.py` and `vehicle_sim.py` here are its files of commit b30e46b, unchanged.
-All other files of this directory belong to OpenCarin. Comments in the shared files that name `NOTES.md` or `tools/ibus_decode.py` mean files of the home project, which are not part of this repository.
+The emulator itself is [mk4emu](https://github.com/karpilin/mk4emu), a project of its own that is not part of this repository. It is fetched as a Python package at the
+commit named in `requirements.txt`, v0.1.0, and compiled on the machine that runs it. In this directory are OpenCarin's own tools on top of it. The reference of the emulator is
+its `NOTES.md` at that commit. `flash_image.py` was ported from the mk4-nav-re workspace of karpilin and contributed by its author under this repository's licence.
 
-**What changed with the port of b30e46b** (before: ec53e4c). The stored numbers of this file were measured again, with the old and the new emulator side by side:
-91 commands of the tools and the 224 cases of `accept_matrix.py`. The few that were not are marked where they stand. Four outcomes changed, all because the emulator now carries out a reset that the
-software asks for: the update CD as a disc, and three discs with a changed field. The other differences:
+**Stored numbers.** With v0.1.0, 107 commands of the tools and the 224 cases of `accept_matrix.py` gave the results stored here. The numbers that were not measured again come from the
+version just before it, whose sources of the processor, the drive, the flash, the sensors and the picture are the same. "An earlier version" below is an older one that can give other results.
 
-- Pictures. The GPS receiver reports an altitude of 45 m, so the map page says "50 m" instead of "0 m", and every digest of that page is a new one. The map itself is the same while
-  the car stands. Wheel pulses reach the software, so a driving car is drawn about a pixel away from where it was, and it goes on along the map without GPS.
-- Reads. Images of DVD size are presented as a DVD: the first read is longer by 16 sectors. Requests that run side by side can change their order.
-- The third boot stage is started from the flash image, not from the extracted update CD.
-- A reset no longer ends the emulator. In a script it is an error, unless the script allows it.
-
-## Why C
-
-Long-running tools of this project are Rust by principle. This one is C because it is a port of a working emulator core
-without dependencies (libc, pthread and libm). A rewrite would have to be proven equal first. The first port (of commit 52f5e12) was compared with the
-original in one batch run: equal RAM, display registers, console, bus log and packet log. What was then changed here on purpose (lockstep mode, disc patches, raw images,
-the disc change by the eject key, exit codes) has gone back to the original, so there is one emulator, and a later port only copies its files.
+**Another commit of mk4emu:** change it in `requirements.txt`, and `VERSION` in `mk4emu_dep.py` with it. The numbers in this file, `KNOWN_MAPS` in `edit_roundtrip.py`, the digests in
+`unit_disc.py` and the claims FW-0073 to FW-0088 must then be measured again (`evidence run --only FW`, `accept_matrix.py --twice`, the commands below).
+`evidence` is the runner of the claims; how to build it is in [`evidence/README.md`](../../evidence/README.md), section Runner. That needs cargo, which the image of `Dockerfile` does not have. Another installed version gives a warning.
 
 ## Requirements
 
-- Linux on a little-endian host, GCC or Clang, make, Python >= 3.9 (standard library only). About 75 MB for the caches, 35 MB more for every further position or language.
-- Windows and macOS: Docker. `Dockerfile` holds the tools, the repository is mounted. In PowerShell:
+- Linux on a little-endian host, GCC or Clang, make, Python >= 3.9. About 75 MB for the caches, 35 MB more for every further position or language.
+- The package mk4emu, installed with `pip install -r tools/unit_emulator/requirements.txt` or by `uv run --with-requirements`. That needs git, network access and read access to its
+  repository. The tools need nothing else outside the standard library.
+  All of them but `unit_firmware.py` need the package, also for `--help` and also where they run no emulator (`image_patch.py`).
+- `uv run --with-requirements` keeps a copy of its own in the cache of uv and fetches it at the first run, also where pip has installed the package. In a new container that is every time, unless
+  the cache directory of uv is mounted.
+- Windows and macOS: Docker. The image of `Dockerfile` has the compiler, uv and mk4emu, the repository is mounted. Build it again when `requirements.txt` changes. In PowerShell:
 
 ```
 docker build -t opencarin-unit tools/unit_emulator
 docker run --rm -it -v "${PWD}:/repo" opencarin-unit bash
 ```
 
-`python` below is `python` in that container, `uv run python` elsewhere.
+`python` below is `python` in that container or in an environment with the package, elsewhere
+`uv run --with-requirements tools/unit_emulator/requirements.txt python`.
 
 ## Commands
 
 ```
-make -C tools/unit_emulator                       # builds tools/unit_emulator/build/mk4emu
 python tools/unit_emulator/unit_firmware.py       # takes the unit's software out of the update CD
 python tools/unit_emulator/unit_flash.py          # builds the flash image; runs the first boot
 python tools/unit_emulator/run_disc.py dataset/GBR_IR_13_14.img --pos 51.3905,0.1050
 ```
 
-Only `make` must be run by hand: the tools below do the extraction and the flash themselves when they are missing.
+The first two are not needed: the tools below do the extraction and the flash themselves when they are missing. The first tool that needs the emulator compiles it, from a copy of the sources in
+`<work>/mk4emu-<version>-<digest of the sources>/`; nothing is written into the installed package.
 
 | Tool | What it does |
 |---|---|
 | `run_disc.py` | boots on a disc image, opens the map, says whether the disc is accepted and what was read |
 | `trace_disc.py` | which database blocks the drive delivered, and which of them the software asked for |
-| `image_patch.py` | makes a disc patch from edits of the database, and reads a patched disc back with the project's parser; no emulator |
+| `image_patch.py` | makes a disc patch from edits of the database, and reads a patched disc back with the project's parser; runs no emulator |
 | `edit_roundtrip.py` | edits the database with the project's code and compares the maps drawn with and without the edit |
 | `evidence/checks/unit_disc.py` | check for the evidence registry: one image, changes of single fields, expectations, exit code |
-| `evidence/checks/unit_tool.py` | check for the evidence registry: builds the emulator and runs `trace_disc.py` or `drive_route.py` (with `--expect`) or `edit_roundtrip.py` (with `--strict`); exit code 3 when one of the first two ended with an error, 1 when the software reset the unit in them (0 for `drive_route.py` with `--expect result=reset`), 77 when it cannot run here |
+| `evidence/checks/unit_tool.py` | check for the evidence registry: runs `trace_disc.py` or `drive_route.py` (with `--expect`) or `edit_roundtrip.py` (with `--strict`); exit code 3 when one of the first two ended with an error, 1 when the software reset the unit in them (0 for `drive_route.py` with `--expect result=reset`), 77 when it cannot run here |
 | `accept_matrix.py` | runs 224 cases through `unit_disc.py` and prints a table |
 | `drive_route.py` | enters a destination, starts guidance, drives the car along a track |
 | `live.py`, `live.sh` | the unit in the browser; `live.sh` is the same in Docker, also from Git Bash |
-| `unit.py`, `nav.py`, `csf.py` | libraries: class `Unit` (knob, keys, time, pictures, disc reads, memory, breakpoints, bus, power), class `Navigator` (destination, guidance, driving), voice files |
+| `mk4emu_dep.py` | finds the package mk4emu, checks its version, builds the binary. A script imports it before anything of mk4emu |
+| `mk4emu.unit`, `mk4emu.nav`, `mk4emu.csf` | libraries in the package: class `Unit` (knob, keys, time, pictures, disc reads, memory, breakpoints, bus, power), class `Navigator` (destination, guidance, driving), voice files |
 
 Options of every tool that runs the unit: `--iso` (update CD) and `--work` (work directory). For a read-only source tree set `OCUE_WORK` (work
-directory) and `OCUE_EMU` (the binary) and build with `make OUT=/some/dir`. Several processes may share a work directory: whoever comes first
-fills the caches under a lock (`<work>/lock`), the others wait. An incomplete image of the update CD is an error and is not cached. Two runs
+directory) and, for `uv run`, `UV_PROJECT_ENVIRONMENT` (a directory for the environment that uv makes, else `.venv` in the source tree). `MK4EMU_BIN`, or its older name `OCUE_EMU`, names a finished binary, which is then taken as it is. Several processes may share a work directory: whoever comes first
+builds the binary and fills the caches under a lock (`<work>/lock`), the others wait. An incomplete image of the update CD is an error and is not cached. Two runs
 at the same time need different `--out` directories if they have the same disc and options. The default directory is named after the options
 (`drive_route.py`: with a digest of them), so a later run with the same ones replaces the files of the earlier. `edit_roundtrip.py` has no
 `--out` and names its directory after the image file only: use different `--work` directories.
@@ -86,10 +83,7 @@ Other files:
 |---|---|
 | `disc.py`, `disc_blocks.py` | sector to file mapping, label lines, `reads.csv`; sector to block, type, layer and area |
 | `unit_firmware.py`, `unit_flash.py`, `flash_image.py` | extraction; contents of the flash; its format, settings and position |
-| `Dockerfile`, `live.html`, `vehicle_sim.py` | the container; the live page; an external simulated car (`live.py --external-sim`) |
-| `cpu.c` `machine.c` `devices.c` `nand.c` `bootnand.c` `atapi.c` `sensors.c` `picture.c` | the machine, and the start from the flash |
-| `car.c` `carmods.c` `track.c` `control.c` `live.c` `main.c` | the car around it, its modules on the bus, the track player, lockstep mode, live mode, command line |
-| `os9.c` `debug.c` | processes and modules of the running software, system calls; breakpoints and memory |
+| `requirements.txt`, `Dockerfile` | the commit of mk4emu; the container |
 
 In this file "GB CD" is `GBR_IR_13_14.img` (CD-ID 21462, 2013/14), "DVD 21729" is `NAV_DB_21729.ISO`, "DVD 21730" `NAV_DB_21730.ISO` and
 "DVD 21735" `HIGH_2019_13092018_POI_20210715.iso`. Other five-digit numbers are CD-IDs too, see the table under "Names entered" (section "Trips") and
@@ -333,7 +327,7 @@ Limits:
 - Pointers from other blocks into an edited tile are not updated. `new-street` moves records that `0x0E`, `0x04`, neighbour tiles
   and others point at, so address search, routes and house numbers would be wrong; only drawing was looked at.
 - Names of equal length only. A name that several tiles hold must be changed in all of them, as `one-tile` shows.
-- One place, two scales, two discs. `KNOWN_MAPS` holds for the flash image and the emulator it was made with; when the unpatched
+- One place, two scales, two discs. `KNOWN_MAPS` holds for the flash image and the emulator (mk4emu v0.1.0) it was made with; when the unpatched
   maps differ, only the computed boxes are checked. On the DVD `shift` moves the area, and its label is not drawn any more; the reason was not looked for.
 
 ## Which discs are accepted: unit_disc.py and accept_matrix.py
@@ -361,7 +355,7 @@ changes on the unchanged disc too when the drive answers after 3010 instead of 3
 | 0, 1 | the expectations hold; one does not |
 | 2 | usage, also a change that does not fit the disc |
 | 3 | the run ended with an error; or READ commands failed or the image is shorter than its volume descriptor says (`--allow-damaged` judges the expectations all the same); or there is no road tile in RAM to judge the width by and no other expectation failed. That can happen where the map is drawn, for example on the unchanged 21735 at Paris and at Berlin: take another place |
-| 77 | cannot run here: not Linux, no compiler, no update CD, no image, the work directory cannot be written, or `make` fails. An older binary is used only where there is no `make`, and the output says so |
+| 77 | cannot run here: not Linux, mk4emu not installed, no compiler, no update CD, no image, the work directory cannot be written, or `make` fails. When `uv` cannot fetch mk4emu, it ends with a code of its own before the check starts |
 
 `accept_matrix.py` gives 0 when every case ran on a sound image (with `--twice`: and came out the same both times), whatever the outcomes, else 1, or 77.
 
@@ -418,16 +412,16 @@ black screen, and 53.4794,-2.2453, about 240 m away, one trap and the normal map
 | traps (1 to about 37600), black screen | 21462 Manchester (53.4808,-2.2426), 21426 Geneva, 21429 Frankfurt, 21730 Warsaw |
 
 Almost every disc behaves differently from place to place: of 72 places tried on the 14 discs 34 crashed, and 13 discs had places of both
-kinds (21431 crashed at all four cities tried). That count was made with the emulator of ec53e4c. The matrix has two or more cities of every disc, 30 of the 72 places;
-with b30e46b the same 17 of these 30 crash. The other places were not repeated.
+kinds (21431 crashed at all four cities tried). That count was made with an earlier version of the emulator. The matrix has two or more cities of every disc, 30 of the 72 places;
+with v0.1.0 the same 17 of these 30 crash. The other places were not repeated.
 So one place without a crash, or a normal map, does not prove that a disc is right: look at the traps, and try several places.
 Why the processes crash was not traced; that the wrong width leads to bad pointers is an inference.
 
-## Trips: drive_route.py and nav.py
+## Trips: drive_route.py and mk4emu.nav
 
 `drive_route.py` boots on a disc, enters a destination through the unit's speller, starts guidance and drives the car along a track.
-`nav.py` has the parts: class `Navigator` (a `Unit`) with `enter_destination`, `start_guidance`, `finest_scale`, `face`, `drive`, `responds`,
-class `Track`, and `silent_flash`. Short example: `examples/08_unit_emulator`.
+`mk4emu.nav` has the parts: class `Navigator` (a `Unit`) with `enter_destination`, `start_guidance`, `finest_scale`, `face`, `drive`, `responds`,
+and class `Track`. Short example: `examples/08_unit_emulator`.
 
 ```
 python tools/unit_emulator/drive_route.py dataset/GBR_IR_13_14.img --country "UNITED KINGDOM" --town DARTFORD \
@@ -462,7 +456,7 @@ With `--expect`, failed READ commands end the tool with 1. Processor exceptions 
 
 ### Voices and the language of the menus
 
-By default trips use `silent_flash()`, a flash image without voices: nothing is announced, and **the menus are in German**, because the software
+By default trips use `silent_flash()` of `unit_flash.py`, a flash image without voices: nothing is announced, and **the menus are in German**, because the software
 falls back to it without a voice of the menu's language; names come from the disc and do not change. `--speech` installs the voices: English menus, and the
 announcements go to the emulated speech output. The first trip above with `--speech` ended with exit code 0, "driven", 38 reads and 2416 sectors, the same
 totals as without voices. All other numbers of this section are from runs without voices.
@@ -470,16 +464,16 @@ totals as without voices. All other numbers of this section are from runs withou
 `trip.json` lists what is said as `words`: for every clip its time, its length, the voice file and the number of the word in it. The bytes of a clip are compared with the voice files in the
 flash, so the number is certain; the voice files hold no text, so which word it stands for is not said, and nobody listened. The first trip above with `--speech` has 22 clips, all of the voice `gb_f`, and
 `--expect "words=174 176 90 177 178 181; 157 110 141 148 149 89 62 51; 57 200 191; 28 29 32 30 53"` holds for it (`;` = a pause). The number of clips depends on small time shifts: the
-turn 80 m ahead is announced with or without its distance (17 clips with the emulator of ec53e4c). Every run with a route phase ends with the MENU key and, if that does nothing, a detent: when neither changes the picture, the result
+turn 80 m ahead is announced with or without its distance (17 clips with an earlier version of the emulator). Every run with a route phase ends with the MENU key and, if that does nothing, a detent: when neither changes the picture, the result
 is `stopped`, exit code 10. That is a check on the emulator too: without its speech output the software stopped for good in trips with voices.
 
 ### How the pages are read
 
 The speller draws all its characters at fixed places, on a grid of 14 pixels: offered ones white, the others black, the cursor on
-orange. The lists under it use the same font. So `nav.py` learns the shapes from the running unit's picture and compares them bit for
-bit; the repository holds the geometry, no font. A character is entered by counting the offered cells up to it and
+orange. The lists under it use the same font. So `mk4emu.nav` learns the shapes from the running unit's picture and compares them bit for
+bit; it holds the geometry, no font. A character is entered by counting the offered cells up to it and
 is checked after every move. The list under the speller scrolls down but not up: to the left the cursor climbs the four visible rows and goes to the
-speller, which brings the top of the list back; that is how `nav.py` returns to an entry. The unit completes letters that leave no choice (`DARTF` is enough for DARTFORD) and jumps to the list when the
+speller, which brings the top of the list back; that is how it returns to an entry. The unit completes letters that leave no choice (`DARTF` is enough for DARTFORD) and jumps to the list when the
 letters are a complete name. Assumptions: 400 x 234 pixels, the colours of the 4:3 setting that `unit_flash.py` makes, right = down in
 lists, the order of the entries of "Destination input", names in capitals. Characters the speller does not have read as `?` (a slash:
 `M25?A21`); an accented letter in a country name matches `?`. Tried with German and English menus.
@@ -498,7 +492,7 @@ try the plain spelling: `KOBENHAVN` and `A CORUNA` work, `KØBENHAVN`, `A CORUÑ
 Hyphens and apostrophes must be as on the disc: `STOKE ON TRENT` and `KINGS LYNN` work, `STOKE-ON-TRENT` and `KING'S LYNN` do not.
 The disc's order of words counts too: `CALLE MAYOR`, but `GRAN VÍA CALLE` and `MARSZALKOWSKA ULICA`.
 
-Names entered, each at least twice with the same result, with the emulator of ec53e4c; with b30e46b only the names of the trips measured below were entered again. "Entered" means that the page and the list show the name asked for; whether it is the right place on the ground was not checked.
+Names entered, each at least twice with the same result, with an earlier version of the emulator; later only the names of the trips measured below were entered again. "Entered" means that the page and the list show the name asked for; whether it is the right place on the ground was not checked.
 
 | Disc | Entered |
 |---|---|
@@ -584,14 +578,14 @@ Limits:
 - `--speech` was tried with the first trip above on the GB CD only.
 - One start point and one track, driven once, at 15 km/h, and four times to and fro (4.1 km). Leaving the route makes the unit calculate again; that was seen, not studied.
 
-## Lockstep protocol (`--control`) and unit.py
+## Lockstep protocol (`--control`) and mk4emu.unit
 
 For scripts. Emulated time advances only while `run` is carried out; between commands the machine stands still. There is
 no host clock, host date, standard input, thread or child process in this mode.
 
 `--control fd:N` uses an inherited connected socket, `--control PATH` creates a Unix socket, waits for one client and
 removes the path. A Unix socket was chosen over TCP because it needs no port number, cannot be reached from the network and,
-as a `socketpair`, leaves nothing to race for or clean up; `unit.py` uses that form. When the client goes away the emulator
+as a `socketpair`, leaves nothing to race for or clean up; `mk4emu.unit` uses that form. When the client goes away the emulator
 ends (exit code 5), also in the middle of a `run`.
 
 One line per command (at most 2047 characters), one answer: `ok ...` or `err <reason>`. The first line, sent unasked, is `ok mk4emu lockstep 1`.
@@ -616,7 +610,7 @@ One line per command (at most 2047 characters), one answer: `ok ...` or `err <re
 | `mem` `peek` `poke` `regs` `bt` `ps` `events` `mods` `svcs` `break` `unbreak` `hook` `unhook` `places` `watch` `calltrace` `log` | see "Debugging" |
 | `quit` | end; `--nand-save`, `--dump`, `--shot` files are written |
 
-`unit.py` has methods for most of them; the others (`V`, `W`, `H`, `G`, `T stop` and so on) go through `Unit.command("...")`.
+`mk4emu.unit` has methods for most of them; the others (`V`, `W`, `H`, `G`, `T stop` and so on) go through `Unit.command("...")`.
 
 **Changing the disc.** The software looks for a new disc only while it knows of none (once per second), and it learns that a disc has left only
 because it ejects it itself, when the eject key is pressed. So with a disc in the drive, `E` presses the key and takes the disc out of the
@@ -634,7 +628,8 @@ gives `4a10ebd45b7b...` with a flash made for that place and `4fd0efb9ecc7...` w
 
 ```python
 import sys; sys.path[:0] = [".", "tools/unit_emulator"]
-from unit import Unit; from unit_firmware import extract, work_dir; from unit_flash import make_flash
+from unit_firmware import extract, work_dir; from unit_flash import make_flash      # these first: they say what is missing
+from mk4emu.unit import Unit
 work = work_dir(); fw = extract(work)
 with Unit(fw, make_flash(fw, work), disc="dataset/GBR_IR_13_14.img", gps=(51.3905, 0.1050)) as u:
     u.boot_to_menu(); u.to_map().save("build/map.png")
@@ -644,7 +639,7 @@ with Unit(fw, make_flash(fw, work), disc="dataset/GBR_IR_13_14.img", gps=(51.390
 The examples of the next three sections begin with the same imports and with
 
 ```python
-from nav import Navigator, Track
+from mk4emu.nav import Navigator, Track
 work = work_dir(); fw = extract(work); flash = make_flash(fw, work); GB = "dataset/GBR_IR_13_14.img"; KENT = (51.3905, 0.1050)
 ```
 
@@ -652,7 +647,7 @@ work = work_dir(); fw = extract(work); flash = make_flash(fw, work); GB = "datas
 
 **Start.** The boot stages 1 and 2 are not known; a stand-in (`--boot-nand`) reads the flash image and starts the third one, `/compunit/boot/code/lowboot`, or its
 reserve `lowboo1` when that is missing or damaged, else the file of `--boot-fallback`. `stderr.txt` says which. `Unit(..., lowboot=)`: `"flash"` (default, with the `lowboot` of the update CD
-as fallback), `"flash-only"`, `"firmware"` (the one of the update CD, as before b30e46b). All three give the same menu, map and reads with the images made here.
+as fallback), `"flash-only"`, `"firmware"` (the one of the update CD). All three give the same menu, map and reads with the images made here.
 
 **Reset.** When the software asks for a reset, the unit starts again in place: RAM, flash and emulated time are kept. `Unit.run()` then raises `EmulatorError`, unless `allow_reset=True`;
 `Unit.resets` counts. A batch run ends with exit code 3 unless `--reset-continue` is given.
@@ -690,7 +685,7 @@ So start a new run, or call `power_cycle()`, before you look at an edit. A chang
 ## Bus, speech, GPS, drive
 
 **Bus.** `frames()` lists what was sent on the bus lines in both directions, `wait_frame("3b .. 80", 60000)` runs until a frame comes, `send()` puts one on the bus. During guidance the unit sends town and
-road as text in frames from 7F to C8 with command A4, so a test can compare names without reading the picture. **Speech.** `spoken()` names the clips by voice file and word number and gives 11 recordings of `gb_f` a name (`label`, for example "left"; the reading of the emulator's author, not checked here),
+road as text in frames from 7F to C8 with command A4, so a test can compare names without reading the picture. **Speech.** `spoken()` names the clips by voice file and word number and gives the recordings a name (`label`, for example "left"; transcripts that come with mk4emu, not checked here),
 `save_speech()` writes them as a WAV file. It holds voices of the update CD: do not publish it. Both in one trip:
 
 ```python
@@ -711,7 +706,7 @@ along the map without GPS, by wheel pulses and gyro, when it has driven with GPS
 15 reads, the last at 33.9 instead of 32.8 s. `open_map()` ends at 50.0 s either way because of its own waits, so take times from `reads()`.
 
 **Not described here**, because no tool of this repository uses it: the car modules of `--car` (radio, CD changer, telephone and others; `Unit.car()`), changing voice files with `csf.py`, installing an update disc
-(`run_update()`), and discs built from a folder (`insert_folder()`, which needs `genisoimage`; the `Dockerfile` does not install it). Their description is in the emulator's home project; `mk4emu` without arguments lists the options.
+(`run_update()`), and discs built from a folder (`insert_folder()`, which needs `genisoimage`; the `Dockerfile` does not install it). They are described in `NOTES.md` of mk4emu; its binary without arguments lists the options.
 
 ## Debugging
 
@@ -752,16 +747,16 @@ emulator):
 - The monitor's presence frame `F0 04 FF 02 xx` overrides it, but only if it arrives while the software starts up: injected at 6.665 to
   6.72 s it worked, at 6.66 s or earlier and 6.725 s or later it did not. With bits 4 and 5 of `xx` both set (30, 31, 71,
   B1) the monitor is 16:9, with 00, 01, 10, 11, 20, 41 it is 4:3.
-- No effect: `CO_BM_SCREENRATIO`, `CO_BOARDNET`, the cluster's region frame (all 16 cluster types), the ignition frames (tried with the emulator of ec53e4c only).
+- No effect: `CO_BM_SCREENRATIO`, `CO_BOARDNET`, the cluster's region frame (all 16 cluster types), the ignition frames (tried with an earlier version of the emulator only).
 
-So the direction can differ between runs: `vehicle_sim.py` and the built-in module `bmbt` of `--car` announce the monitor (4:3 unless `--monitor 16:9` is given) at the unit's first bus
+So the direction can differ between runs: `vehicle_sim.py` of mk4emu and the built-in module `bmbt` of `--car` announce the monitor (4:3 unless `--monitor 16:9` is given) at the unit's first bus
 frame and hit the window; batch runs and the stand-in without `--car` do not. Flash images from `unit_flash.py` set
 `CO_BMBT_WIDESCREEN=0`, which agrees with a 4:3 monitor, so **right moves down in lists in every mode** except with `--monitor 16:9`. What a real car
 does was not checked.
 
 ## Batch mode and other options
 
-`build/mk4emu` without arguments lists all options. `--bus-script FILE` injects frames (`<ms> <line> <hex bytes without
+The binary (`<work>/mk4emu-.../mk4emu`) without arguments lists all options. `--bus-script FILE` injects frames (`<ms> <line> <hex bytes without
 checksum>`), `--max-insn N` ends the run (60,000,000 instructions = 1 emulated second), `--shot FILE.png` writes the picture,
 `--dump` the RAM, `--gdc-regs` the display registers. `unit.boot_args()` gives the options that start the software. Keep
 standard input at `/dev/null`: it is the console.
@@ -788,13 +783,13 @@ python tools/unit_emulator/live.py GBR_IR_13_14.img      # a file in dataset/ or
 sh tools/unit_emulator/live.sh GBR_IR_13_14.img          # the same in Docker
 ```
 
-`live.py` runs at the speed of the clock. The page has the picture, the keys of the monitor, the car, the bus and a map; it plays the announcements after a click. It is larger than this repository
-needs, and its parts are described in the emulator's home project only.
+`live.py` runs at the speed of the clock. The page has the picture, the keys of the monitor, the car, the bus and a map; it plays the announcements after a click. It comes
+with mk4emu and is described in its `NOTES.md`, "Live window".
 
-The car on the bus is the one built into the emulator (`--car ike,bmbt,rad,cdc,gm,lcm,pdc,rls`; telephone and TV are left out, because each adds an entry to the main menu; `--car full` has them). `--monitor 16:9`
-makes the monitor a wide one, `--external-sim` runs `vehicle_sim.py` in place of the built-in car, `--no-sim` leaves only the stand-in for cluster and monitor.
+The car on the bus is the one built into the emulator (`--car ike,bmbt,rad,cdc,gm,lcm,pdc,rls`; telephone and TV are left out, because each adds an entry to the main menu; `--car full` has them. The module `dsp` of mk4emu is not offered). `--monitor 16:9`
+makes the monitor a wide one, `--external-sim` runs `vehicle_sim.py` of mk4emu in place of the built-in car, `--no-sim` leaves only the stand-in for cluster and monitor.
 
-Port 8377 (`--port`) serves the page `/`, its WebSocket `/ws`, `GET /status` and `GET /os9` (JSON; processes and modules), `GET /frame.png`, `GET /nand.img` and `GET /nvram.bin` (flash and NVSRAM as they are now), and `POST /cmd`.
+Port 8377 (`--port`) serves the page `/`, its WebSocket `/ws`, `GET /status` and `GET /os9` (JSON; processes and modules), `GET /speech.json` (names of the recordings), `GET /frame.png`, `GET /nand.img` and `GET /nvram.bin` (flash and NVSRAM as they are now), and `POST /cmd`.
 Requests from other web sites to this port are refused. **The flash image contains firmware:** keep the page on 127.0.0.1, the default of `--bind`. Port 8378 (127.0.0.1) is a
 bus port for other programs: `T <ms> <line> <hex>` out, `R <line> <hex>` in. **It does not check where a line comes from:** it carries out the lines of an HTTP POST too, so a web page open in a browser on the same machine might send it commands (tried with a socket, not with a browser). The commands are the capital letters of the lockstep mode;
 `D` takes a file name from `--discs`, `X` restarts (with the new disc, if a change is under way), `Z 1|0` pauses, `F 1|0` runs as fast as the host can, `S 1|0` starts and stops `vehicle_sim.py` (only with `--external-sim`).
@@ -808,8 +803,8 @@ This mode depends on the host's clock and date and is not reproducible.
 from `tioarch.tar`. The settings `config_def` and the position file `nv_dp_rr` are written by the firmware: `unit_flash.py` boots once
 without them and without a disc, switches off with `P 0`, and takes them out of the flash (8 s). Then it sets
 `CO_UI_LANGUAGE`, `CO_BOARDNET=10`, `CO_BMBT_WIDESCREEN=0` and the position. `--lang` takes de en fr it es us nl; the menu needs
-a voice of its language. `--voices` takes up to four; three are the default, as the unit's updater installs them. The same input gives the same bytes; images are cached under a digest of all inputs, of these scripts
-and of the emulator.
+a voice of its language. `--voices` takes up to four; three are the default, as the unit's updater installs them. The same input gives the same bytes; images are cached under a digest of all inputs, of the scripts
+that make them and of the emulator.
 
 `flash_image.py` also builds images of 64 and 128 MB: the menu, the map and the reads of the GB CD were the same as with 32 MB. They have 512 entries in the root directory, 32 MB has 256, so that each copy of the FAT
 lies inside one flash block; with a copy across two blocks the software resets the unit about 5 s after the start.
@@ -858,13 +853,13 @@ starts its block cache at sector 0, with a CD at 16.
 - `compunit.tib` and `swl.tib` are composed by hand; a unit's factory data (serial number, production date) are missing.
 
 Not modelled: the sound path after the speech output (clips take their playing time and can be decoded; the rate of 8000 bytes/s, 16 kHz,
-is inferred in the original from the pitch of the voices, not read from a register; volume and fader do nothing), the traffic receiver. Radio and telephone exist only as frames on the bus, with `--car`. Not drawn: the crosshair, the effect of display registers
+is inferred by the author of the emulator from the pitch of the voices, not read from a register; volume and fader do nothing), the traffic receiver. Radio and telephone exist only as frames on the bus, with `--car`. Not drawn: the crosshair, the effect of display registers
 404/444. Written but never exercised: run-length picture mode, overlay tiles.
 
 ## Measured
 
 `run_disc.py` and the emulator itself; the other tools have their numbers in their sections. Docker Desktop on Windows 11, 24 threads, GCC 14.2,
-2026-12-30. Build: 0 warnings. The host times were taken with five runs side by side on a machine busy with other work.
+2026-12-30, the results again with mk4emu v0.1.0 on 2026-12-31. The host times were taken with five runs side by side on a machine busy with other work.
 
 | Run | Result | Reads / sectors | `map` digest | Host time |
 |---|---|---|---|---|
@@ -883,8 +878,8 @@ is inferred in the original from the pitch of the voices, not read from a regist
 - All reads of these runs come before 33 s emulated time: the map around the car is loaded at start-up, before the map is opened. At the cities of other discs reads go on to 41.4 s.
 - Disc change at 52.52,13.40 (Berlin; flash made for that place), lockstep: GB CD (grey map), eject ("No CD/DVD" page), German CD in: 16 reads, as in a run
   with the German CD from power-on (map `4a10ebd45b7b...`), and the same map but for one character of the position text beside it (`24'00` against `24' 0`). Then, while driving at 50 km/h, the BNL CD and back to the German CD:
-  each change starts again at sector 16, no read errors. The session (155.5 s, 6 pictures) was run twice with identical results. In live mode such changes were made over HTTP with the emulator of ec53e4c;
-  with b30e46b only a disc was taken out and put back there.
+  each change starts again at sector 16, no read errors. The session (155.5 s, 6 pictures) was run twice with identical results. In live mode such changes were made over HTTP too, last
+  with v0.1.0: GB CD, German CD, disc out.
 - Three `run_disc.py` processes started together: all exit 0 with identical results, 34 s.
 - **Volume identifier patched to `XAV_DB`**: the loader state stays 3, there is no additional drive error, the software reads sectors 16-63 once
   (volume descriptors, `/BIBLIOGR`, `/COPYRIGH`, `/ABSTRACT`, the start of `/CARINET`) and nothing after that, neither `/carindb`
@@ -896,29 +891,33 @@ is inferred in the original from the pitch of the voices, not read from a regist
 - Nothing was compared with a real unit. Acceptance in the emulator is not acceptance by a drive: copy protection, media type,
   reflectivity and read errors do not exist here. The same holds for an edited database: nothing here says how a burned disc behaves.
 - What was tried is in the tables, for `trace_disc.py`, `edit_roundtrip.py` and `drive_route.py` at few places on few discs; their sections have limits of their own.
-- `open_main()` counts from the entry it opened last; turning the knob in the main menu by hand breaks that, and so does a reset that the script allowed. `open_map()` relies on
+- `open_main()` counts from the entry it opened last; turning the knob in the main menu by hand breaks that, and so does a reset that the script allowed. When a crash of the software left no complete list of the entries in memory,
+  `mk4emu_dep.py` lets it count on the four entries of a unit without `--car`. `open_map()` relies on
   "Map" being the last entry but one of the destination list that can be selected, and `change_scale()` on "Scale" being three detents down in the menu of the map.
   `to_map()` needs `boot_to_menu()` before; without it the picture is the start logo, and no error is raised.
 - The stand-in car answers ignition and presence polls only. The unit's request for region and clock (`3B 03 80 14`,
   `3B 05 80 41 ..`) stays unanswered in lockstep mode without `--car`, so no clock is shown.
-- The start-up window of the monitor frame was measured in 5 ms steps with one flash image and no other traffic. It lies about 0.15 s later than with the emulator of ec53e4c, whose serial ports were faster.
-- `Unit.voices()`, and with it `spoken()`, takes about 14 s of host time at its first call after a start.
-- The live page was checked with scripts over HTTP and WebSocket in Docker on Windows, not in a browser since the port; macOS was not tried.
+- The start-up window of the monitor frame was measured in 5 ms steps with one flash image and no other traffic. It lies about 0.15 s later than with an earlier version of the emulator, whose serial ports were faster.
+- The live page was checked with scripts over HTTP and WebSocket in Docker on Windows, with v0.1.0 not in a browser; macOS was not tried.
 - A disc change was tried with the discs above only, not with a DVD. Removing a disc without the eject key (a fault, not a normal case) is not modelled.
-- The CPU core has no test of its own here; the original workspace compares it with Unicorn.
+- The CPU core has no test here; the tests of mk4emu compare it with Unicorn.
 
 ## Tests
 
-`python -m pytest tests/test_unit_emulator*.py` needs no firmware and no dataset. The whole suite of the repository, these included: 645 passed (Linux container). With the address and undefined behaviour sanitizers of GCC the same tests passed without a report, and so did one `run_disc.py` with the GB CD (live mode, `--car`, speech and the debugger were not covered with the real software).
+`python -m pytest tests/test_unit_emulator*.py tests/test_mk4emu_dep.py` needs no firmware and no dataset. With uv:
+`uv run --with pytest --with-requirements tools/unit_emulator/requirements.txt python -m pytest ...`. The whole suite of the repository, these included: 587 passed (Linux container); without
+the package mk4emu 202 passed and 17 skipped. The emulator has tests of its own in its repository.
 
 | File in `tests/` | Covers |
 |---|---|
-| `test_unit_emulator.py` | flash image, disc patches, `run_disc.py`, and the emulator itself: with make and a C compiler on Linux it is built, and a small MIPS program reads flat, Mode 1 and Mode 2 images through the emulated drive, with patches across sector boundaries, and ejects discs; otherwise those tests are skipped |
-| `test_unit_emulator_core.py` | start from the flash, resets, power cycle, drive options, ADC, speech output, debugger, bus read-back, car modules, track player, live page, each with a small MIPS program; skipped in the same case |
-| `test_unit_emulator_trace.py` | `trace_disc.py`, `disc_blocks.py` |
+| `test_mk4emu_dep.py` | the pin, the messages when mk4emu is missing or another version, the build in the work directory, the main menu after a crash |
+| `test_unit_emulator_files.py` | `flash_image.py`, `unit_firmware.py`, `disc_blocks.py`; needs no mk4emu |
+| `test_unit_emulator.py` | contents of the flash, disc patches, `run_disc.py`, and what the stored results need of the emulator: a small MIPS program reads flat, Mode 1 and Mode 2 images through the emulated drive, with patches across sector boundaries, and ejects discs |
+| `test_unit_emulator_core.py` | start from the flash, resets, READ commands, `live.py` and its page |
+| `test_unit_emulator_trace.py` | `trace_disc.py` |
 | `test_unit_emulator_patch.py` | `image_patch.py`, `edit_roundtrip.py` |
 | `test_unit_emulator_accept.py` | `unit_disc.py`, `accept_matrix.py`, exit codes of `unit_tool.py` |
-| `test_unit_emulator_nav.py` | `nav.py`, `drive_route.py` |
+| `test_unit_emulator_nav.py` | `drive_route.py`, and of `mk4emu.nav` the speller and the reading of the pages |
 
-They use synthetic data and stand-ins for the unit. What needs the real software, the way through the menus and what the pages look like, is
+Without mk4emu they are skipped, except `test_unit_emulator_files.py` and a part of `test_mk4emu_dep.py`; those that run the emulator also without Linux, make or a C compiler. They use synthetic data and stand-ins for the unit. What needs the real software, the way through the menus and what the pages look like, is
 covered only by the measured runs above, not by the tests.

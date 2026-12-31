@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Boot the emulated RoadRunner unit on a disc image, open the map, and say whether the unit accepted the disc.
 
-    uv run python tools/unit_emulator/run_disc.py dataset/GBR_IR_13_14.img --pos 51.3905,0.1050
-    uv run python tools/unit_emulator/run_disc.py none
+    uv run --with-requirements tools/unit_emulator/requirements.txt \\
+        python tools/unit_emulator/run_disc.py dataset/GBR_IR_13_14.img --pos 51.3905,0.1050
+    uv run --with-requirements tools/unit_emulator/requirements.txt \\
+        python tools/unit_emulator/run_disc.py none
 
 Writes menu.png, navigation.png, map.png (only for an accepted disc), reads.csv and result.json into --out.
 Exit codes: 0 accepted and a map was drawn; 1 error; 2 usage; 3 the unit says that there is no disc; 4 the unit
@@ -27,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from carin.parser.iso import ISO_SECTOR, RAW_CD_SECTOR, IsoFile, IsoImage  # noqa: E402
 from disc import FileMap, is_database, label_lines, write_reads  # noqa: E402
-from unit import LOADED, EmulatorError, Frame, Unit, parse_disc_patch  # noqa: E402
+from mk4emu.unit import LOADED, EmulatorError, Frame, Unit, parse_disc_patch  # noqa: E402
 from unit_firmware import ISO, Firmware, extract, locked, work_dir  # noqa: E402
 from unit_flash import LANGUAGES, POSITION, join_position, make_flash, parse_position  # noqa: E402
 

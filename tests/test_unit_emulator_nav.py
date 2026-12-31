@@ -1,4 +1,7 @@
-"""tools/unit_emulator: nav.py and drive_route.py without firmware and without a disc.
+"""tools/unit_emulator: drive_route.py without firmware and without a disc, on the driver nav.py of the package mk4emu.
+
+Of nav.py itself only what a trip of drive_route.py goes through is tested: the speller, the route and the drive.
+Skipped when mk4emu is not installed.
 
 The pages of the unit are drawn here from invented character shapes; the fake unit behind the speller offers letters from a
 small list of invented names, as the real one does.
@@ -12,120 +15,19 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("mk4emu", reason="needs the package mk4emu: pip install -r tools/unit_emulator/requirements.txt")
+
 TOOL = Path(__file__).resolve().parents[1] / "tools" / "unit_emulator"
 sys.path.insert(0, str(TOOL))
 
 import drive_route  # noqa: E402
-import nav  # noqa: E402
-from nav import NavError, NotArrived, Track  # noqa: E402
-from csf import Word  # noqa: E402
-from unit import Clip, EmulatorError, Frame, Read  # noqa: E402
+from mk4emu import nav  # noqa: E402
+from mk4emu.nav import NavError, Track  # noqa: E402
+from mk4emu.csf import Word  # noqa: E402
+from mk4emu.unit import Clip, EmulatorError, Frame, Read  # noqa: E402
 
 W, H = 400, 234
 BACKGROUND = b"\x08\x00\x21"
-
-
-# ---------------------------------------------------------------- track geometry
-def test_bearing_and_distance():
-    assert nav.distance((51.0, 0.0), (52.0, 0.0)) == pytest.approx(111195, abs=1)
-    assert nav.distance((0.0, 179.9995), (0.0, -179.9995)) == pytest.approx(111.2, abs=0.1)
-    assert nav.bearing((51.0, 0.0), (52.0, 0.0)) == pytest.approx(0)
-    assert nav.bearing((0.0, 0.0), (0.0, 1.0)) == pytest.approx(90)
-    assert nav.bearing((52.0, 0.0), (51.0, 0.0)) == pytest.approx(180)
-    assert nav.bearing((0.0, 0.0), (0.0, -1.0)) == pytest.approx(270)
-
-
-@pytest.mark.parametrize("angle, short", [(0, 0), (190, -170), (-190, 170), (180, -180), (359, -1), (721, 1)])
-def test_wrap(angle, short):
-    assert nav.wrap(angle) == pytest.approx(short)
-
-
-def test_track_position_heading_and_projection():
-    track = Track([(51.0, 0.0), (51.001, 0.0), (51.001, 0.002)])
-    north = nav.distance((51.0, 0.0), (51.001, 0.0))
-    assert track.length == pytest.approx(north + nav.distance((51.001, 0.0), (51.001, 0.002)))
-    assert track.position(-5) == (51.0, 0.0) and track.position(1e9) == pytest.approx((51.001, 0.002))
-    assert track.position(north / 2) == pytest.approx((51.0005, 0.0))
-    assert track.heading(1) == pytest.approx(0) and track.heading(north + 1) == pytest.approx(90, abs=0.01)
-    s, off = track.project((51.0005, 0.0001))
-    assert s == pytest.approx(north / 2, abs=0.1) and off == pytest.approx(7.0, abs=0.1)
-
-
-def test_position_across_180_degrees():
-    track = Track([(10.0, 179.999), (10.0, -179.999)])
-    lat, lon = track.position(track.length * 0.75)
-    assert lat == pytest.approx(10.0) and lon == pytest.approx(-179.9995)
-
-
-def test_projection_stays_in_its_window():
-    """A track that comes back on itself: the car must not jump to the way back."""
-    track = Track([(51.0, 0.0), (51.01, 0.0), (51.0, 0.00001)])
-    assert track.project((51.001, 0.0), 0.0, 200.0)[0] == pytest.approx(111, abs=1)
-    assert track.project((51.001, 0.0), 1800.0, 400.0)[0] == pytest.approx(track.length - 111, abs=1)
-
-
-def test_parse_track():
-    assert nav.parse_track("# a road\n51.5, -0.25  # start\n\n51.5,-0.25\n-51.6,0.25\n") == [(51.5, -0.25), (-51.6, 0.25)]
-
-
-@pytest.mark.parametrize("text, message", [
-    ("51,0\n51.1\n", "line 2"), ("51,0\nx,1\n", "line 2"), ("51,0\n95,1\n", "line 2"), ("51,0\nnan,1\n", "line 2"),
-    ("51,0\n51,0,3\n", "line 2"), ("51,0\n", "two different"), ("51,0\n51,0\n", "two different"), ("", "two different")])
-def test_parse_track_errors(text, message):
-    with pytest.raises(ValueError, match=message):
-        nav.parse_track(text)
-
-
-def simulate(track, kmh, heading, step=0.2, limit=5000):
-    """The car as the emulator moves it: heading and place integrated from turn rate and speed."""
-    driver, (lat, lon), path = nav.Driver(track, kmh), track.points[0], []
-    while not driver.arrived:
-        speed, rate = driver.step((lat, lon), heading, step)
-        for _ in range(10):
-            heading = (heading + rate * step / 10) % 360
-            metres = speed / 3.6 * step / 10
-            lat += metres * math.cos(math.radians(heading)) / 111195
-            lon += metres * math.sin(math.radians(heading)) / (111195 * math.cos(math.radians(lat)))
-        path.append((lat, lon, heading, speed, driver.off, rate))
-        assert len(path) < limit, "the car does not arrive"
-    return path
-
-
-def test_driver_follows_a_track_with_right_angles():
-    corner = [(51.0, 0.0), (51.002, 0.0), (51.002, 0.003), (51.001, 0.003), (51.001, 0.0)]
-    path = simulate(Track(corner), 50, 0.0)
-    assert max(p[4] for p in path) < 5
-    assert 45 < max(p[3] for p in path) <= 50.0001
-    assert max(abs(p[5]) for p in path) <= nav.Driver.MAX_TURN
-    assert nav.distance(path[-1][:2], corner[-1]) < 3
-    assert abs(nav.wrap(path[-1][2] - 270)) < 5
-
-
-def test_driver_across_north_takes_the_short_way():
-    driver = nav.Driver(Track([(51.0, 0.0), (51.01, 0.0002)]), 40)
-    assert driver.step((51.0, 0.0), 359.0, 0.2)[1] > 0
-    assert driver.step((51.0, 0.0), 3.0, 0.2)[1] < 0
-
-
-def test_no_progress_without_driving():
-    """The car at the far end of the track, 700 m off: it has to drive to the start first, and then all of the track."""
-    track = Track([(51.0, 0.0), (51.002, 0.0), (51.002, 0.003), (51.001, 0.003), (51.001, 0.01)])
-    driver, place = nav.Driver(track, 40), track.points[-1]
-    driver.step(place, 270.0, 0.2)
-    assert driver.s == 0 and driver.off > 600 and not driver.joined
-    for _ in range(50):                          # it stands still, whatever is asked for
-        driver.step(place, 270.0, 0.2)
-    assert driver.s == 0 and driver.worst == 0 and not driver.arrived
-    driver = nav.Driver(track, 40)
-    for _ in range(5):                           # on the track: never farther than twice the way driven
-        before, last = driver.s, driver.last
-        driver.step(track.position(20.0), 0.0, 0.2)
-        assert driver.s - before <= 2 * last + 1e-6
-
-
-def test_driver_refuses_a_speed_of_zero():
-    with pytest.raises(ValueError):
-        nav.Driver(Track([(51.0, 0.0), (51.01, 0.0)]), 0)
 
 
 # ---------------------------------------------------------------- pictures with invented characters
@@ -203,14 +105,6 @@ def test_five_empty_columns_are_no_space(glyphs):
     assert glyphs.text(shape("A") + [0] * 5 + shape("B") + [0] * 6 + shape("C")) == "AB C"
 
 
-def test_characters_that_touch(glyphs):
-    a, y = shape("A"), shape("Y")
-    a, y = a[:-1] + [0b1000], [0b100000] + y      # invented pair: Y begins in the last column of A
-    glyphs = nav.Glyphs()
-    glyphs.shapes = {tuple(a): "A", tuple(y): "Y"}
-    assert glyphs.text(a[:-1] + [a[-1] | y[0]] + y[1:]) == "AY"
-
-
 @pytest.mark.parametrize("text, metres", [("19 I", None), ("", None), ("KM", None), ("19", None)])
 def test_remaining_needs_a_number_and_a_unit(glyphs, text, metres):
     page = Canvas()
@@ -235,24 +129,6 @@ def test_manoeuvre():
 
 
 # ---------------------------------------------------------------- planning
-def test_detents_count_offered_cells_only():
-    offered = ("back", "A", "D", "H", "Z", "'", "delete")
-    assert nav.detents("D", "D", offered) == 0
-    assert nav.detents("A", "H", offered) == 2
-    assert nav.detents("E", "H", offered) == 1          # the cursor may stand on a cell that is not offered
-    assert nav.detents("H", "back", offered) == -3
-    assert nav.detents("H", "delete", offered) == 3
-    with pytest.raises(NavError, match="'B'"):
-        nav.detents("A", "B", offered)
-
-
-@pytest.mark.parametrize("read, wanted, same", [
-    ("DARTFORD, KENT", "DARTFORD", True), ("DARTFORD, KENT", "DARTFORD, KENT", True), ("DARTFORD, KENT", "DART", False),
-    ("DARTFORD, KENT", "DARTFORD, DEVON", False), ("BELGI?", "BELGIË", True), ("BELGI?", "BELGIE", False)])
-def test_entry_matches(read, wanted, same):
-    assert nav.entry_matches(read, wanted) is same
-
-
 def fold(name):
     """The order of the unit's lists: an accent does not count."""
     return name.translate(str.maketrans("ÁÄÍÜ", "AAIU"))
@@ -348,139 +224,6 @@ def test_spelling_a_name_that_is_not_there(glyphs, name):
         FakeUnit(NAMES, glyphs)._spell(name)
 
 
-MANY = ["ELM, " + c for c in ("ASH", "BATH", "CORK", "DEAL", "ELY", "FLINT")]
-DOZEN = ["ELM, " + c for c in "ABCDEFGHIJKL"]
-
-
-@pytest.mark.parametrize("names, name, chosen, also", [
-    (MANY + ["ELMS", "FIR", "OAK", "YEW"], "ELM", "ELM, ASH", MANY[1:]),                        # scrolled: there is no way back up
-    (MANY + ["ELMS", "FIR", "OAK", "YEW"], "ELM, ELY", "ELM, ELY", []),
-    (DOZEN + ["FIR"], "ELM", "ELM, A", DOZEN[1:]),
-    (MANY, "ELM", "ELM, ASH", MANY[1:]),                                                    # up to the end of the list
-    (["ELM"] + MANY + ["ELMS"], "ELM", "ELM", MANY[:3]),                                    # the plain name is taken at once
-    (MANY[:5] + ["ELM"] + MANY[5:], "ELM", "ELM", MANY[:5]),                                # and also when it comes late
-    (["ÁSH, X", "ÁSH, Y", "ASH, EAST", "ASH, WEST", "BOX"], "ASH", "ASH, EAST", ["?SH, X", "?SH, Y", "ASH, WEST"]),
-    (["ÁSH, X", "ASH, EAST", "ASH, WEST", "BOX"], "ASH, WEST", "ASH, WEST", []),
-    (["MÜN, A", "MÜN, B", "MUN", "MÜN, CITY", "MÜNA", "NIL", "OAK", "PEA"], "MÜN", "MÜN, A", ["MÜN, B", "MUN", "MÜN, CITY"]),
-    (["MÜN, A", "MÜN, B", "MUN", "MÜN, CITY", "MÜNA"], "MÜN, CITY", "MÜN, CITY", []),
-    (["ELM, A", "ELM HILL", "ELM ROAD", "ELM, B", "ELM TOP", "ELM, C", "FIR"], "ELM", "ELM, A", ["ELM, B", "ELM, C"])])      # others in between
-def test_same_names_and_variants(glyphs, names, name, chosen, also):
-    unit = FakeUnit(names, glyphs)
-    entry = unit._spell(name)
-    assert unit.chosen == entry.chosen == chosen and entry.also == tuple(also)
-
-
-def test_the_search_ends(glyphs):
-    """After three other names in a row, not at the end of the alphabet; the message says what was there."""
-    unit = FakeUnit(["ASH, EAST", "ASH, WEST"] + [f"B{a}{b}" for a in "ADE" for b in "ABCDEFGH"], glyphs)
-    unit.typed, unit.row = "ASH", 0
-    unit._complete()
-    with pytest.raises(NavError, match="'ASH, NORTH' is not among the 5 entries looked at below 'ASH': ASH, EAST; ASH, WEST; BAA; BAB; BAC"):
-        unit._pick_name("ASH, NORTH", "ASH", "")
-
-
-def test_longer_names_end_the_search_once_an_entry_was_found(glyphs):
-    """"ELMA" begins with "ELM", but is another name: three of these are looked at, not all."""
-    unit, looked = FakeUnit(["ELM, ASH"] + ["ELM" + c for c in "ABCDEFGH"], glyphs), []
-    step = unit._next
-    unit._next = lambda layout, now: looked.append(now.text) or step(layout, now)
-    assert unit._spell("ELM") == ("E", "ELM, ASH", ())
-    assert looked == ["ELM, ASH", "ELMA", "ELMB", "ELMC"]
-
-
-def test_a_long_list_is_shortened_in_the_message(glyphs):
-    unit = FakeUnit(DOZEN + ["FIR", "OAK", "YEW", "ZOO"], glyphs)
-    unit.typed, unit.row = "ELM", 0
-    unit._complete()
-    with pytest.raises(NavError, match="'ELM, NORTH' is not among the 15 entries looked at below 'ELM': "
-                                       "ELM, A; ELM, B; ELM, C; ...; ELM, L; FIR; OAK; YEW$"):
-        unit._pick_name("ELM, NORTH", "ELM", "")
-
-
-def test_an_accent_that_the_unit_completes_by_itself(glyphs):
-    """It cannot be entered, but a name with one can be reached; it must be asked for with the accent."""
-    names = ["GRAN CANAL", "GRAN VÍA CALLE"]
-    unit = FakeUnit(names, glyphs)
-    assert unit._spell("GRAN VÍA CALLE") == ("GV", "GRAN V?A CALLE", ()) and unit.chosen == names[1]
-    with pytest.raises(NavError, match=r"'GRAN VIA CALLE': the unit completed the letters to 'GRAN V\?A CALLE' \(\? is a character"):
-        FakeUnit(names, glyphs)._spell("GRAN VIA CALLE")
-    with pytest.raises(NavError, match="after 'GRAN V' the unit offers only"):
-        FakeUnit(["GRAN VERDE", "GRAN VIEJO", "GRAN VÍA"], glyphs)._spell("GRAN VÍA")
-
-
-def test_a_cursor_that_does_not_come_back_is_an_error(glyphs):
-    unit = FakeUnit(MANY, glyphs)
-    unit.typed = "ELM, "
-    unit._complete()
-    unit.row = 0
-    with pytest.raises(NavError, match="does not come back"):
-        unit._to_entry(2, "ELM, ASH")
-
-
-def test_letters_that_are_not_offered(glyphs):
-    with pytest.raises(NavError, match="after '' the unit offers only 'ABCDS'"):        # the one under the cursor (A) too
-        FakeUnit(NAMES, glyphs)._spell("abba")
-
-
-@pytest.mark.parametrize("read, wanted, yes", [("M?N", "MÜN", True), ("MUN", "MÜN", True), ("MÖN", "MÜN", False), ("MUNA", "MUN", False)])
-def test_similar(read, wanted, yes):
-    assert nav.similar(read, wanted) is yes
-
-
-class FakeCountries(FakeUnit):
-    """The wide list: six rows; it scrolls like the other one."""
-    def __init__(self, names, glyphs):
-        self.glyphs, self.names, self.top, self.row, self.ms, self.chosen = glyphs, names, 0, 0, 0, None
-
-    def frame(self):
-        page, layout = Canvas(), nav.WIDE_LIST
-        for i, name in enumerate(self.names[self.top:self.top + layout.rows]):
-            page.text(layout.x0 + 2, layout.text_top + i * layout.pitch, name, nav.LIST_TEXT)
-        page.fill(layout.x0 - 2, layout.frame_top + self.row * layout.pitch, 340, 2, nav.CURSOR)
-        return page.frame()
-
-    def turn(self, steps, gap=500):
-        assert steps == 1
-        if self.top + self.row + 1 < len(self.names):
-            self.row, self.top = (self.row + 1, self.top) if self.row < 5 else (5, self.top + 1)
-
-    def push(self):
-        self.chosen = self.names[self.top + self.row]
-
-
-def test_countries(glyphs):
-    names = ["EAST", "WEST", "NORTH", "SOUTH", "UP", "DOWN", "IN", "IN", "OUT"]
-    unit = FakeCountries(names, glyphs)
-    assert unit._pick(nav.WIDE_LIST, lambda text: text == "OUT", "OUT").chosen == unit.chosen == "OUT"
-    with pytest.raises(NavError, match="'FAR' is not in the list: " + "; ".join(names) + "$"):
-        FakeCountries(names, glyphs)._pick(nav.WIDE_LIST, lambda text: text == "FAR", "FAR")
-
-
-def test_a_page_without_characters_is_not_the_speller(glyphs):
-    unit = object.__new__(nav.Navigator)
-    unit.glyphs, unit.push, unit.run, unit.settle = nav.Glyphs(), lambda: None, lambda ms: None, lambda *a: None
-    unit._open = lambda row: Canvas().frame()
-    with pytest.raises(NavError, match="not the speller"):
-        unit._learn()
-
-
-def test_rows_of_the_destination_list():
-    """Country, town, street, "Dest. guide", as they stand in the unit's list."""
-    unit, opened = object.__new__(nav.Navigator), []
-    unit.left, unit._learn, unit._open = lambda n: opened.append("top" if n >= 6 else n), lambda: None, opened.append
-    unit._pick = lambda layout, wanted, name, *rest: nav.Entry("", "THE COUNTRY")
-    unit._spell = lambda name: nav.Entry(name, name)
-    assert unit.enter_destination("T", "S", "THE COUNTRY")["street"].chosen == "S"
-    assert opened == ["top", 0, 1, 2]                      # the list may have been scrolled
-    assert nav.GUIDANCE == 5
-
-    def fail(name):
-        raise NavError("not offered")
-    unit._spell = fail
-    with pytest.raises(NavError, match="town in THE COUNTRY: not offered"):
-        unit.enter_destination("T")
-
-
 # ---------------------------------------------------------------- guidance and driving, with a car but without firmware
 def guidance_page(km=None, manoeuvre=False, road="", next_road="", mark=0):
     """Places as measured on the unit's page: distance at 216, road at 192, next road at 4."""
@@ -567,17 +310,6 @@ def test_a_route_is_waited_for_until_the_distance_rests(glyphs):
     assert 30000 <= restless.distances[-1][0] <= 31000                     # and not longer
 
 
-def test_face_turns_the_short_way_with_the_gyro(glyphs):
-    for wanted in (195.0, 100.0):
-        car = FakeCar(glyphs)
-        car.face(wanted)
-        turned = [heading for line, heading in car.log if line.startswith("H ")][-1]        # before the heading is set
-        assert abs(nav.wrap(turned - wanted)) < 1.5
-        assert car.heading == wanted and (car.lat, car.lon) == pytest.approx((51.0, 0.0)) and car.kmh == 0
-        rate = float(next(line for line, _ in car.log if line.startswith("W "))[2:])
-        assert (rate < 0) == (wanted > 180)
-
-
 @pytest.mark.parametrize("turns", ["gyro", "jump"])
 def test_drive_reaches_the_end_and_reads_the_page(glyphs, turns):
     track, seen = Track([(51.0, 0.0), (51.001, 0.0), (51.001, 0.002), (51.0, 0.002)]), []
@@ -591,32 +323,11 @@ def test_drive_reaches_the_end_and_reads_the_page(glyphs, turns):
     assert any(line.startswith("W ") and line != "W 0" for line, _ in car.log) == (turns == "gyro")
 
 
-def test_drive_in_time_or_not_at_all(glyphs):
-    seen = []
-    with pytest.raises(NotArrived, match="of 1112 m"):
-        FakeCar(glyphs).drive(Track([(51.0, 0.0), (51.01, 0.0)]), 40, timeout=5000, on_sample=lambda s, f: seen.append(s))
-    assert len(seen) == 6
-    car = FakeCar(glyphs)
-    car.kmh = 0
-    car.run = lambda ms: setattr(car, "ms", car.ms + ms)                   # the car does not move: the default limit ends it
-    with pytest.raises(NotArrived):
-        car.drive(Track([(51.0, 0.0), (51.001, 0.0)]), 40)
-    assert 60000 < car.ms < 110000
-
-
 def test_responds(glyphs):
     car = FakeCar(glyphs)
     assert car.responds()
     car.dead = True
     assert not car.responds()
-
-
-def test_stopped_since():
-    class S:
-        def __init__(self, ms, frame):
-            self.ms, self.frame = ms, frame
-    assert nav.stopped_since([S(1, "a"), S(2, "b"), S(3, "c"), S(4, "c"), S(5, "c")]) == 3
-    assert nav.stopped_since([S(1, "a"), S(2, "a")]) == 1
 
 
 # ---------------------------------------------------------------- drive_route.py
