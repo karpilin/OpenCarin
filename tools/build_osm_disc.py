@@ -1,42 +1,63 @@
 #!/usr/bin/env python3
-"""Build a small CARiN map CD image from an OpenStreetMap extract.
+"""Build a CARiN map CD image from an OpenStreetMap extract.
 
     python tools/build_osm_disc.py OSM.json --donor DONOR.img --out build/osm_disc/map.iso
-        [--place NAME --region NAME --country NAME] [--centre LAT,LON] [--box W,S,E,N] [--cd-id N]
+        [--box W,S,E,N] [--without FEATURE ...] [--centre LAT,LON] [--cd-id N]
+        [--place NAME --region NAME --country NAME]
 
-OSM.json is an Overpass answer (query and filter: carin/osm/graph.py). DONOR is the image of a 2013/14 BMW CD (DB-REL 34,
-2048-byte units, e.g. CD-ID 21462). Only constants that nobody can compute yet are read from it, and the tool prints which;
-no road, name or map block of it goes on the new disc.
+OSM.json is an Overpass answer: that of tools/build_osm_disc.overpassql for a full map, or an extract of roads alone (query in
+carin/osm/graph.py). DONOR is the image of a 2013/14 BMW CD (DB-REL 34, 2048-byte units, e.g. CD-ID 21462). Only constants
+that nobody can compute yet are read from it, and the tool prints which; no road, name or map block of it goes on the new
+disc.
 
-The image holds street tiles with names, the main roads for the scales from 1 km up, and the lists for destination entry:
-one country, one town, all named streets of the map. A street is listed under that town also when it lies in another one, and
-two streets of the same name are one entry. There are no areas (water, green, buildings), no house numbers and no points of
-interest. The tool names the streets that no road on the map joins to the rest, as happens at the edge of an extract; they
-can still be chosen as a destination, but guidance does not reach them. Such images were run in the emulator
-(tools/unit_emulator) only; nothing was tried on a real unit. Give the emulator a position inside the map: --pos LAT,LON.
+What the extract holds goes on the disc:
+  streets        with names and road numbers; private and gated ones as destinations that no route leads through
+  towns          and districts with their streets, for destination entry; a town without a street leads to its centre
+  numbers        of houses, where OSM has them. The software replaces one that the disc does not have by one that it has
+  restrictions   on turns; those for certain hours only are left out
+  barriers       gates and bollards that no route passes
+  ground         parks, woods, water, built-up land, railways and place names at all scales. Needs shapely
+  coarse         the main roads once more as a coarse road level, for planning long routes. Not on a map without ground, and not when
+                 they do not hang together; the tool says so
+A map of roads alone has the main roads for the scales from 1 km up, and one town, --place, with all named streets. --without
+leaves a feature out. There are no points of interest.
 
-The image holds bytes of the donor: do not publish or commit it. The map data in it is (c) OpenStreetMap contributors,
-ODbL 1.0; the attribution is in /COPYRIGH.
+The tool says what it could not place, and names the streets that no road on the map joins to the rest, as happens at the
+edge of an extract; they can still be chosen as a destination, but no road of the map leads to them. Such images were run in the
+emulator (tools/unit_emulator) only; nothing was tried on a real unit, and what this text says of the software was seen there. Give the emulator a position inside the map: --pos LAT,LON.
+
+The image is for private use: it holds some bytes of the donor. Its map data is (c) OpenStreetMap contributors, ODbL 1.0;
+/COPYRIGH on the disc says so.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import sys
+from collections import Counter, defaultdict
+from dataclasses import replace
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Collection, Dict, Iterable, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from carin.osm.disc import build_database, build_image, default_cd_id  # noqa: E402
-from carin.osm.graph import load_overpass  # noqa: E402
-from carin.osm.streets import Place, cut_off_streets  # noqa: E402
+from carin.osm.disc import MapDatabase, build_image, build_map, default_cd_id  # noqa: E402
+from carin.osm.extract import Ground, MapInput, read_extract  # noqa: E402
+from carin.osm.graph import Plane, RoadGraph, overpass_elements  # noqa: E402
+from carin.osm.numbers import NO_NUMBERS  # noqa: E402
+from carin.osm.rules import CLOSED_BLOCKED, CLOSED_THROUGH, OFF_MAP, PASSABLE, ROAD_END, WAY_IN  # noqa: E402
+from carin.osm.streets import Place, TileGrid, cut_off_streets  # noqa: E402
 from carin.parser.cf1.tile00 import TileError  # noqa: E402
 from carin.parser.countries import COUNTRY_IDS  # noqa: E402
-from carin.parser.iso import CarinVolume, open_image  # noqa: E402
+from carin.parser.iso import CarinVolume, open_image, to_wgs84  # noqa: E402
 from carin.serializer.database import SECTOR, read_constants  # noqa: E402
 
 COUNTRY_ID_OF = {iso: number for number, iso in COUNTRY_IDS.items()}
+FEATURES = ("towns", "numbers", "restrictions", "barriers", "ground", "coarse")
+OUTCOMES = {                       # of a barrier, in the order in which they are printed
+    CLOSED_BLOCKED: "closed, no car passes", CLOSED_THROUGH: "closed, on a road that goes on at both sides",
+    WAY_IN: "a way in but not a way through", ROAD_END: "at the end of a road", PASSABLE: "open to cars"}
+BARE = 500                         # metres the map square may reach beyond the roads without a word
 
 
 def box_of(text: str) -> Tuple[float, float, float, float]:
@@ -64,38 +85,201 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     p.add_argument("osm", type=Path, metavar="OSM.json", help="Overpass JSON with ways and their nodes")
     p.add_argument("--donor", type=Path, required=True, help="image of a 2013/14 BMW CD, read for constants only")
     p.add_argument("--out", type=Path, required=True, help="the image to write")
-    p.add_argument("--place", default="Chislehurst", help="place of all streets (default %(default)s)")
-    p.add_argument("--region", default="Kent", help="region of that place (default %(default)s)")
-    p.add_argument("--country", default="United Kingdom", help="country of that place (default %(default)s)")
-    p.add_argument("--country-code", default="gb", choices=sorted(COUNTRY_ID_OF), metavar="ISO",
-                   help="ISO 3166 code of the country (default %(default)s)")
-    p.add_argument("--centre", type=position_of, metavar="LAT,LON",
-                   help="middle of the place, for a destination without a street: the nearest main road is taken "
-                        "(default: the middle of the map)")
     p.add_argument("--box", type=box_of, metavar="W,S,E,N",
                    help="write only the street tiles that touch this box, in degrees (default: all of the extract); "
                         "a west below 0 needs the form --box=-0.1,51.4,0.1,51.5")
+    p.add_argument("--without", action="append", default=[], choices=FEATURES, metavar="FEATURE",
+                   help=f"leave a feature out, repeatable: {', '.join(FEATURES)}. Without towns all streets are in --place; without "
+                        "barriers gates and bollards are open, and private streets are ordinary ones")
+    p.add_argument("--place", default="Chislehurst",
+                   help="the name of the map; also the town of all streets when the extract has no places (default %(default)s)")
+    p.add_argument("--region", default="Kent",
+                   help="region of that place, and of every town whose region is not in the extract (default %(default)s)")
+    p.add_argument("--country", default="United Kingdom", help="country of the map (default %(default)s)")
+    p.add_argument("--country-code", default="gb", choices=sorted(COUNTRY_ID_OF), metavar="ISO",
+                   help="ISO 3166 code of the country (default %(default)s)")
+    p.add_argument("--centre", type=position_of, metavar="LAT,LON",
+                   help="middle of --place, for a destination without a street: a main road near it is taken "
+                        "(default: where the extract has the place, else the middle of the map)")
     p.add_argument("--cd-id", type=int, metavar="N",
                    help="CD-ID in /BIBLIOGR, up to five digits, not the donor's (default: 90000-99999, from the content)")
     return p.parse_args(argv)
 
 
+def leave_out(data: MapInput, features: Collection[str]) -> MapInput:
+    """The input without these FEATURES; "coarse" is no part of it. The roads and their order stay, since the turn restrictions count on it."""
+    def roads(**changes) -> RoadGraph:
+        return RoadGraph(tuple(replace(r, **changes) for r in data.graph.roads))
+
+    if "towns" in features:
+        data = replace(data, graph=roads(filed=None), centres={})
+    if "numbers" in features:
+        data = replace(data, addresses=())
+    if "restrictions" in features:
+        data = replace(data, rules=(), rules_left_out=())
+    if "barriers" in features:
+        data = replace(data, graph=roads(restricted=False), closed={}, barriers=())
+    if "ground" in features:
+        data = replace(data, ground=Ground())
+    return data
+
+
+# ------------------------------------------------------------------ what is printed
+def counted(things: Iterable[str]) -> str:
+    return ", ".join(f"{n} {thing}" for thing, n in Counter(things).most_common()) or "none"
+
+
+def by_reason(what: str, left_out: Iterable[Tuple[str, str]]) -> List[str]:
+    """One line per reason, with the OSM ids."""
+    ids: Dict[str, List[str]] = defaultdict(list)
+    for osm, reason in left_out:
+        ids[reason].append(osm)
+    return [f"note: {what} left out, {reason} ({len(found)}): {', '.join(found)}" for reason, found in ids.items()]
+
+
+def bounds_of(built: MapDatabase) -> Tuple[float, float, float, float]:
+    """West, south, east, north of the street tiles, in degrees."""
+    return tuple(f(v) for f, v in zip((min, min, max, max), zip(*(s.tile.frame.bounds for s in built.tiles.values()))))
+
+
+def bare_edge(built: MapDatabase, extent: Tuple[float, float, float, float]) -> float:
+    """How far the map square reaches beyond the roads of the extract, in metres."""
+    grid = built.grid
+    (west, south), (east, north) = to_wgs84(grid.x0, grid.y0), to_wgs84(grid.x0 + grid.side, grid.y0 + grid.side)
+    plane = Plane((south + north) / 2)
+    return max((extent[0] - west) * plane.kx, (east - extent[2]) * plane.kx,
+               (extent[1] - south) * plane.ky, (north - extent[3]) * plane.ky)
+
+
+def streets_report(built: MapDatabase) -> List[str]:
+    out = []
+    for key, street in built.tiles.items():
+        t = street.tile
+        names = {label.name for label in street.labels if label.name}
+        out.append(f"tile {key}: block {built.block_ids[key]:#x}, {len(t.segs)} segments, {len(t.nodes5)} nodes, "
+                   f"{len(t.nodes6)} edge nodes, {len(names)} names, {street.size()} bytes")
+    out += [f"main roads: block {block_id:#x}, {count} lines" for block_id, count in built.lines.items()]
+    if not built.lines:
+        out.append("note: no road is tertiary or higher, so the map is empty from 1 km up; in the emulator the software starts at 1 km, zoom in to see it")
+    x0, y0, x1, y1 = bounds_of(built)
+    roads = [road for street in built.tiles.values() for road in street.roads]
+    out.append(f"area: {x0:.4f},{y0:.4f},{x1:.4f},{y1:.4f} (W,S,E,N)")
+    out.append(f"total: {len(built.tiles)} street tiles, {len(roads)} segments, {sum(r.restricted for r in roads)} of them in private or "
+               f"gated streets, {sum(r.connector for r in roads)} in service roads that join a street to the rest")
+    if built.grid.width < TileGrid.width:
+        out.append(f"note: the streets are dense, so all street tiles are {built.grid.width} x {built.grid.height} CARIN units, not "
+                   f"{TileGrid.width} x {TileGrid.height}")
+    unwritable = {road.name for street in built.tiles.values() for road, label in zip(street.roads, street.labels) if road.name and not label.name}
+    if unwritable:
+        out.append(f"note: {len(unwritable)} street names have no letter that the disc can store; these streets are on it without a name")
+    return out
+
+
+def coarse_report(built: MapDatabase) -> List[str]:
+    coarse = built.coarse
+    if not coarse.tiles:
+        return [f"note: no coarse road level 0x03, {coarse.left_out}; in the emulator most routes of more than some 20 km got no manoeuvre without it"]
+    tiles = [t.tile for t in coarse.tiles.values()]
+    segments = [s for t in tiles for s in t.segs]
+    return [f"coarse road level 0x03: {len(tiles)} tiles, {len(segments)} segments, {sum(s.u16(0x0C) for s in segments) / 1000:.0f} km, "
+            f"{len(coarse.nodes)} nodes, {sum(len(s.turns) for s in segments)} entries for turns and barriers, "
+            f"at most {max(t.used() for t in tiles)} bytes"]
+
+
+def places_report(built: MapDatabase) -> List[str]:
+    out = []
+    for town, streets in built.lists.items():
+        key, offset = built.centres[town]
+        street = built.tiles[key]
+        label = street.labels[list(street.tile.offsets()[0].values()).index(offset)]
+        links = [len(found) for found in streets.values()]
+        out.append(f"destinations: {town.name}{', ' + town.region if town.region else ''}: {len(streets)} streets, {sum(links)} links, "
+                   f"at most {max(links, default=0)} per street; centre: tile {key}, segment at {offset:#x} ({label.name or 'no name'})")
+    out += [f"note: {', '.join(filter(None, street))} in {town.name}: {n} pieces are not in its record, which is full"
+            for (town, street), n in built.links_left_out.items()]
+    numbered = {(label.town, label.name): False for street in built.tiles.values() for label in street.labels if label.name}
+    segments = 0
+    for street in built.tiles.values():
+        for label, numbers in zip(street.labels, street.numbers):
+            if numbers.scheme != NO_NUMBERS:
+                numbered[label.town, label.name] = True
+                segments += 1
+    if segments:
+        without = sum(not has for has in numbered.values())
+        out.append(f"house numbers: {segments} segments in {len(numbered) - without} streets; {without} of {len(numbered)} streets "
+                   f"({100 * without / len(numbered):.0f} %) have none")
+    return out
+
+
+def rules_report(built: MapDatabase, data: MapInput) -> List[str]:
+    """Restrictions and barriers of the map; the extract can be larger."""
+    out = []
+    here = {road.key for street in built.tiles.values() for road in street.roads}
+    word_of = {rule.relation: rule.word for rule in data.rules}
+    elsewhere = {rule.relation for rule in data.rules
+                 if any(data.graph.roads[i].key not in here for i in (rule.source, *rule.via, rule.target))}
+    if data.rules or data.rules_left_out:
+        out.append(f"turn restrictions: {counted(word for relation, word in word_of.items() if relation not in elsewhere)}; "
+                   f"{built.placed.bans} entries on the disc")
+        if elsewhere:
+            out.append(f"note: {len(elsewhere)} turn restrictions name roads that are not in the tiles of the map")
+        out += by_reason("turn restrictions", ((f"r{relation}", reason) for relation, reason in data.rules_left_out))
+    west, south, east, north = bounds_of(built)
+    barriers = [b for b in data.barriers if b.outcome != OFF_MAP and west <= b.position[0] <= east and south <= b.position[1] <= north]
+    if barriers:
+        out.append(f"barriers on the roads of the map: {len(barriers)}; {built.placed.closed} entries on the disc")
+        for outcome, text in OUTCOMES.items():
+            found = [b for b in barriers if b.outcome == outcome]
+            if found:
+                out.append(f"  {text}: {counted(b.kind for b in found)}")
+        out += [f"  closed: {b.kind} n{b.node} at {b.position[1]:.5f},{b.position[0]:.5f}" for b in barriers if b.closed]
+    ids = {f"r{relation}" for relation in elsewhere}
+    return out + by_reason("entries for turns and barriers", (entry for entry in built.placed.left_out if entry[0] not in ids))
+
+
+def ground_report(built: MapDatabase, data: MapInput) -> List[str]:
+    if not data.ground:
+        return []
+    out = [f"ground: {counted(a.kind for a in data.ground.areas)}", f"lines: {counted(line.kind for line in data.ground.lines)}"]
+    out += by_reason("parts of areas", ((f"r{relation}", fault) for relation, fault in data.ground.faults))
+    edge = bare_edge(built, data.graph.extent())
+    if edge > BARE:
+        out.append(f"note: the map square reaches {edge / 1000:.1f} km beyond the roads of the extract; the ground is bare there")
+    return out
+
+
+def cut_off_report(built: MapDatabase) -> List[str]:
+    out = []
+    cut_off = cut_off_streets(built.tiles, built.grid)
+    for whole, what in ((True, "not joined to the rest of the map"), (False, "partly not joined to the rest of the map")):
+        streets = [street for street, all_of_it in cut_off.items() if all_of_it == whole]
+        if streets:
+            out.append(f"note: {what}, {len(streets)} streets: {', '.join(streets)}")
+    return out
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     a = parse_args(argv)
     try:
-        graph = load_overpass(a.osm)
-        west, south, east, north = a.box or graph.extent()
+        data = leave_out(read_extract(overpass_elements(a.osm)), a.without)
+        west, south, east, north = a.box or data.graph.extent()
         image = open_image(str(a.donor))
         try:
             constants = read_constants(CarinVolume(image), (west + east) / 2, (south + north) / 2)
         finally:
             image.close()
         place = Place(a.place, a.region, a.country, COUNTRY_ID_OF[a.country_code])
-        built = build_database(graph, constants, place, box=a.box, centre=a.centre and (a.centre[1], a.centre[0]))
+        built = build_map(data, constants, place, box=a.box, centre=a.centre and (a.centre[1], a.centre[0]),
+                          coarse_level=False if "coarse" in a.without else None)
         cd_id = default_cd_id(built.data) if a.cd_id is None else a.cd_id
         iso = build_image(built.data, constants, a.place, cd_id)
         a.out.parent.mkdir(parents=True, exist_ok=True)
         a.out.write_bytes(iso)
+    except ModuleNotFoundError as e:
+        if e.name != "shapely":
+            raise
+        print("error: the ground needs the package shapely; install it or build --without ground", file=sys.stderr)
+        return 1
     except (OSError, ValueError, TileError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
@@ -103,33 +287,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     print("taken from the donor:")
     for line in constants.taken:
         print(f"  {line}")
-    names = set()
-    for key, street in built.tiles.items():
-        t = street.tile
-        own = {t.text(r[0][1]) for r in t.passive[2] if r[0]}
-        names |= own
-        print(f"tile {key}: block {built.block_ids[key]:#x}, {len(t.segs)} segments, {len(t.nodes5)} nodes, "
-              f"{len(t.nodes6)} edge nodes, {len(own)} names, {street.size()} bytes")
-    for block_id, count in built.lines.items():
-        print(f"main roads: block {block_id:#x}, {count} lines")
-    if not built.lines:
-        print("note: no road is tertiary or higher, so the map is empty from 1 km up; the unit starts at 1 km, zoom in to see it")
-    x0, y0, x1, y1 = (f(v) for f, v in zip((min, min, max, max), zip(*(s.tile.frame.bounds for s in built.tiles.values()))))
-    print(f"area: {x0:.4f},{y0:.4f},{x1:.4f},{y1:.4f} (W,S,E,N)")
-    print(f"total: {len(built.tiles)} street tiles, {sum(len(s.tile.segs) for s in built.tiles.values())} segments, "
-          f"{len(names)} names, all in {a.place}, {a.region}, {a.country}")
-    key, offset = built.centre
-    tile = built.tiles[key].tile
-    offsets = tile.offsets()[0]
-    name = tile.passive[2][next(s for s in tile.segs if offsets[id(s)] == offset).name][0]
-    longest = max(map(len, built.links.values()), default=0)
-    print(f"destinations: {len(built.links)} streets, {sum(map(len, built.links.values()))} links, at most {longest} per street; "
-          f"centre of {a.place}: tile {key}, segment at {offset:#x} ({tile.text(name[1]) if name else 'no name'})")
-    cut_off = cut_off_streets(built.tiles, built.grid)
-    for whole, what in ((True, "not joined to the rest of the map"), (False, "partly not joined to the rest of the map")):
-        streets = [street for street, all_of_it in cut_off.items() if all_of_it == whole]
-        if streets:
-            print(f"note: {what}, {len(streets)} streets: {', '.join(streets)}")
+    for line in (*streets_report(built), *coarse_report(built), *places_report(built), *rules_report(built, data), *ground_report(built, data),
+                 *cut_off_report(built)):
+        print(line)
+    if data.notes:
+        print(f"note: in the extract, {', '.join(f'{n} {what}' for what, n in data.notes.items())}")
     print(f"/CARINDB: {len(built.data) // SECTOR} sectors, sha256 {hashlib.sha256(built.data).hexdigest()}")
     print(f"{a.out}: {len(iso)} bytes, CD-ID {cd_id}, sha256 {hashlib.sha256(iso).hexdigest()}")
     return 0

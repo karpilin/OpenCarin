@@ -21,7 +21,7 @@ its `NOTES.md` at that commit. `flash_image.py` was ported from the mk4-nav-re w
 version just before it, whose sources of the processor, the drive, the flash, the sensors and the picture are the same. "An earlier version" below is an older one that can give other results.
 
 **Another commit of mk4emu:** change it in `requirements.txt`, and `VERSION` in `mk4emu_dep.py` with it. The numbers in this file, `KNOWN_MAPS` in `edit_roundtrip.py`, the digests in
-`unit_disc.py` and the claims FW-0073 to FW-0095 must then be measured again (`evidence run --only FW`, `accept_matrix.py --twice`, the commands below).
+`unit_disc.py` and the claims FW-0073 to FW-0106 must then be measured again (`evidence run --only FW`, `accept_matrix.py --twice`, the commands below).
 `evidence` is the runner of the claims; how to build it is in [`evidence/README.md`](../../evidence/README.md), section Runner. That needs cargo, which the image of `Dockerfile` does not have. Another installed version gives a warning.
 
 ## Requirements
@@ -61,7 +61,7 @@ The first two are not needed: the tools below do the extraction and the flash th
 | `edit_roundtrip.py` | edits the database with the project's code and compares the maps drawn with and without the edit |
 | `evidence/checks/unit_disc.py` | check for the evidence registry: one image, changes of single fields, expectations, exit code |
 | `evidence/checks/unit_tool.py` | check for the evidence registry: runs `trace_disc.py` or `drive_route.py` (with `--expect`) or `edit_roundtrip.py` (with `--strict`); exit code 3 when one of the first two ended with an error, 1 when the software reset the unit in them (0 for `drive_route.py` with `--expect result=reset`), 77 when it cannot run here |
-| `evidence/checks/osm_disc.py` | check for the evidence registry: builds a small disc from made-up roads and runs `unit_disc.py`, `trace_disc.py` or `drive_route.py` with it, or compares the maps of three such discs (`drawn`) |
+| `evidence/checks/osm_disc.py` | check for the evidence registry: builds a small disc from made-up roads, or with `--map` from a made-up map with everything (`evidence/checks/invented_map.py`), and runs `unit_disc.py`, `trace_disc.py` or `drive_route.py` with it, or compares the maps of several such discs (`drawn`, `ground`) |
 | `accept_matrix.py` | runs 224 cases through `unit_disc.py` and prints a table |
 | `drive_route.py` | enters a destination, starts guidance, drives the car along a track |
 | `live.py`, `live.sh` | the unit in the browser; `live.sh` is the same in Docker, also from Git Bash |
@@ -432,7 +432,8 @@ python tools/unit_emulator/drive_route.py dataset/GBR_IR_13_14.img --pos 51.3905
 
 The second form has no track: it ends when there is a route. The track has one `lat,lon` per line, `#` starts a comment, or it is a GPX file: then `--replay` drives at
 the times recorded in it, with its stops, instead of at `--speed` (`late_s` in `trip.json`: how many seconds the car was behind at most), and its altitudes go to the GPS receiver. The car starts at its first
-point unless `--pos` says otherwise (at most 1 km away; it then drives to the start first). Without `--street` the destination is the town. Without `--country` it is
+point unless `--pos` says otherwise (at most 1 km away; it then drives to the start first). Without `--street` the destination is the town. `--number N` enters a house number in the street; for one that the disc does
+not have the unit takes another of the same (odd or even) side, a lower one in all runs so far, and says which (`number` below), and a street without house numbers ends the run with exit code 7. Without `--country` it is
 in the first entry of the unit's list, wherever the car is: "EUROPE" on DVD 21729, Andorra on the French CD 21440. Countries are written as
 on the disc (`DEUTSCHLAND`, `NEDERLAND`); a wrong one is answered with the list. `--streets` drives on
 the 100 m scale, which shows street names and reads more of the disc. Output, by default in `<work>/trips/<image>+<track>+<digest of the options>` (`route` without a track; `--expect` does not count):
@@ -443,14 +444,15 @@ of road names, digests of the picture and of the manoeuvre, reads so far). `driv
 | Exit code | |
 |---|---|
 | 0 | route found, and the track, if given, driven to its end |
-| 7 | the country, town or street was not found, or a menu did not react as expected; the message says where it looked and what stood there. When the software had processor exceptions before, the message says that too: then the name need not be the reason |
+| 7 | the country, town or street was not found, the street has no house numbers for `--number`, or a menu did not react as expected; the message says where it looked and what stood there. When the software had processor exceptions before, the message says that too: then the name need not be the reason |
 | 8 | no route within 60 s emulated time |
 | 9 | the car did not reach the end of the track in time (four times what the way takes at `--speed`, and a minute) |
 | 10 | the software stopped on the way; `stopped_ms` in `trip.json` is the time of its last picture |
 | 11 | an `--expect` does not hold |
 | 12 | the software reset the unit; `reset_ms` in `trip.json` |
 
-`--expect KEY=VALUE` (repeatable) compares with `facts` in `trip.json`: `result`, `traps`, `country`, `town`, `street`, `route_km` (as shown), `roads` (the road
+`--expect KEY=VALUE` (repeatable) compares with `facts` in `trip.json`: `result`, `traps`, `country`, `town`, `street`, `number` (the entry
+as shown afterwards, in the language of the menus: `HAUSNUMMER 222`, with `--speech` `HOUSE NUMBER 222`), `route_km` (as shown), `roads` (the road
 line of the guidance page in the order of driving, up to the first comma), `words` (what was said, with `--speech`), and `<phase>_reads`, `<phase>_sectors` for the phases `start`, `destination`, `route`, `scale`,
 `drive`. With `--expect result=no-route` a run without a route is the good case and gives 0. A bad result that no `--expect result=` names keeps its own code.
 With `--expect`, failed READ commands end the tool with 1. Processor exceptions alone do not change the exit code.
@@ -575,7 +577,8 @@ Limits:
 
 - The unit's clock is not set in lockstep mode, so the arrival time stays `--:--`.
 - The distances were not compared with another router.
-- Not tried: house numbers, points of interest, route options, other languages than German and English, a track on DVD 21730 or DVD 21735.
+- `--number` was tried on small discs made by `tools/build_osm_disc.py` only.
+- Not tried: junctions as a destination, points of interest, route options, other languages than German and English, a track on DVD 21730 or DVD 21735.
 - `--speech` was tried with the first trip above on the GB CD only.
 - One start point and one track, driven once, at 15 km/h, and four times to and fro (4.1 km). Leaving the route makes the unit calculate again; that was seen, not studied.
 

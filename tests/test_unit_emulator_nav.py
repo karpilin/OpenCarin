@@ -427,6 +427,67 @@ def test_results_of_a_trip(tmp_path, monkeypatch, glyphs):
     assert "driven" in trip["message"] and trip["samples"][-1]["ms"] > 35000
 
 
+class NumberPages:
+    """The pages behind "House No. / junction": a street with houses 3, 49 and 222, or with junctions only."""
+    HOUSES = (3, 49, 222)
+
+    def __init__(self, glyphs, houses=True, takes=True):
+        self.glyphs, self.houses, self.takes = glyphs, houses, takes
+        self.page, self.typed, self.cell = "menu", "", "1"
+
+    def _open(self, row):
+        assert row == drive_route.HOUSE_NUMBER
+        self.page = "buttons" if self.houses else "junctions"
+        return self.settle()
+
+    def _turn_to(self, cell):
+        assert self.page == "digits"
+        self.cell = cell
+
+    def _to_list(self, now):
+        assert now.typed == self.typed
+        self.cell = None
+
+    def push(self):
+        if self.page == "buttons":
+            self.page = "digits"
+        elif self.cell:
+            self.typed += self.cell
+        elif self.takes:
+            self.page = "menu"
+
+    def run(self, ms):
+        pass
+
+    def settle(self, ms=0):
+        if self.page == "buttons":
+            return Canvas().frame()
+        if self.page != "menu":
+            return speller_page(["1", "2", "9"], self.cell or ("A" if self.page == "junctions" else None), self.typed)
+        page, layout = Canvas(), nav.MENU_LIST
+        near = min(self.HOUSES, key=lambda n: abs(n - int(self.typed)))
+        page.text(layout.x0 + 2, layout.text_top + drive_route.HOUSE_NUMBER * layout.pitch, f"HOUSE NUMBER {near}", nav.LIST_TEXT)
+        page.fill(layout.x0 - 2, layout.frame_top + drive_route.HOUSE_NUMBER * layout.pitch, 200, 2, nav.CURSOR)
+        return page.frame()
+
+
+def test_house_number(glyphs):
+    assert drive_route.enter_number(NumberPages(glyphs), "222") == nav.Entry("222", "HOUSE NUMBER 222")
+    assert drive_route.enter_number(NumberPages(glyphs), "999").chosen == "HOUSE NUMBER 222"       # what the unit takes, not what was typed
+    with pytest.raises(NavError, match="junctions only"):
+        drive_route.enter_number(NumberPages(glyphs, houses=False), "5")
+    with pytest.raises(NavError, match="did not take"):
+        drive_route.enter_number(NumberPages(glyphs, takes=False), "5")
+
+
+def test_trip_to_a_house_number(tmp_path, monkeypatch, glyphs):
+    monkeypatch.setattr(drive_route, "enter_number", lambda unit, number: nav.Entry(number, "HOUSE NUMBER 385"))
+    trip = run_trip(tmp_path, monkeypatch, glyphs, track=False, number="999")
+    assert trip["facts"]["number"] == "HOUSE NUMBER 385" and trip["destination"]["number"]["typed"] == "999"
+    assert drive_route.exit_code(trip, [("number", "HOUSE NUMBER 999")]) == 11 and "number: HOUSE NUMBER 385" in drive_route.summary(trip)
+    assert "number" not in run_trip(tmp_path, monkeypatch, glyphs, track=False)["destination"]
+
+
 def test_a_reset_is_a_result(tmp_path, monkeypatch, glyphs):
     """It ends the run wherever it comes, and what was driven until then is kept."""
     trip = run_trip(tmp_path, monkeypatch, glyphs, reset_at=38000)
@@ -558,7 +619,8 @@ def trip_args(tmp_path):
 def test_command_line_errors(trip_args, tmp_path, monkeypatch, capsys):
     (tmp_path / "bad.txt").write_text("51\n")
     for more in (["--track", str(tmp_path / "bad.txt")], ["--speed", "0"], ["--pictures", "0"], ["--track", str(tmp_path / "no")],
-                 ["--pos", "52,0"], ["--expect", "route_km"], ["--replay"], ["--replay", "--speed", "30"]):
+                 ["--pos", "52,0"], ["--expect", "route_km"], ["--number", "5"], ["--street", "S", "--number", "12a"],
+                 ["--street", "S", "--number", "0"], ["--replay"], ["--replay", "--speed", "30"]):
         with pytest.raises(SystemExit) as e:
             drive_route.main(trip_args + more)
         assert e.value.code == 2
@@ -624,7 +686,8 @@ def test_trips_with_other_options_get_other_directories(trip_args, tmp_path, mon
         monkeypatch.setattr(drive_route, name, lambda *a, **k: None)
     monkeypatch.setattr(drive_route, "drive_route", fake)
     others = [["--town", "Y"], ["--street", "Z"], ["--country", "C"], ["--pos", "51.001,0"], ["--speech"], ["--streets"], ["--speed", "30"],
-              ["--turns", "jump"], ["--turns", "player"], ["--start-turn", "jump"], ["--patch", "p.txt"], ["--pictures", "500"]]
+              ["--turns", "jump"], ["--turns", "player"], ["--start-turn", "jump"], ["--patch", "p.txt"], ["--pictures", "500"],
+              ["--street", "Z", "--number", "5"]]
     for more in ([], *others):
         assert drive_route.main(trip_args + more) == 0
     assert len(set(seen)) == len(others) + 1 and {p.parent for p in seen} == {tmp_path / "work" / "trips"}

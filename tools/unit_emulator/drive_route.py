@@ -8,6 +8,11 @@
         python tools/unit_emulator/drive_route.py dataset/GBR_IR_13_14.img --pos 51.3905,0.1050 --country "UNITED KINGDOM" \\
         --town DARTFORD --expect result=route
 
+With --number the destination is a house in --street. For a number that the disc does not have the unit takes
+another one of the same (odd or even) side, a lower one in all runs so far, and shows it without a message; the
+fact "number" is what it shows then, "HAUSNUMMER 5", or with --speech "HOUSE NUMBER 5". A street without house numbers is an
+error (exit code 7).
+
 The track is a text file with one "lat,lon" per line, or a GPX file; the car starts at its first point and drives at --speed, or
 with --replay at the times recorded in the GPX file. Without --track the car stays at
 --pos and the run ends when there is a route. Names in capitals, as the unit writes them. Writes destination.png, route.png,
@@ -20,7 +25,7 @@ every run checks that the software still reacts.
 
 Exit codes: 0 a route was found, and the track, if any, driven to its end; 1 error, also when --expect is given and READ
 commands failed; 2 usage; 3 the unit says that there is no disc; 4 the unit refuses the disc; 6 neither refused nor accepted; 7 the name (country, town or street)
-was not found, or a menu did not react as expected; 8 no route; 9 the car did not reach the end of the track in time; 10 the
+was not found, the street has no house numbers, or a menu did not react as expected; 8 no route; 9 the car did not reach the end of the track in time; 10 the
 software stopped on the way (trip.json: stopped_ms); 12 the software reset the unit, which ends the run (reset_ms). With --expect: 0 every expectation holds, 11 one does not; when "result" is
 not among them, a result other than "driven" or "route" keeps its own exit code. Processor exceptions of the software are counted
 in trip.json (traps); they do not change the exit code, but after one a name that is not found (7) need not be the reason.
@@ -42,7 +47,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from carin.parser.iso import IsoImage  # noqa: E402
 from disc import FileMap, is_database, label_lines, write_reads  # noqa: E402
-from mk4emu.nav import Driver, NavError, Navigator, NotArrived, Sample, Track, distance, stopped_since  # noqa: E402
+from mk4emu.nav import (MENU_LIST, Driver, Entry, NavError, Navigator, NotArrived, Sample, Track, distance, list_text,  # noqa: E402
+                        read_speller, selected_row, stopped_since)
 from run_disc import ACCEPTED, NO_DISC, REFUSED, RESET, RESET_CODE, UNCLEAR, controls, count_traps, verdict  # noqa: E402
 from mk4emu.csf import Word  # noqa: E402
 from mk4emu.unit import Clip, EmulatorError, Frame, parse_disc_patch  # noqa: E402
@@ -53,6 +59,7 @@ NO_NAME, NO_ROUTE, ROUTE, DRIVEN = "name-not-found", "no-route", "route", "drive
 LATE, STOPPED = "not-arrived", "stopped"
 EXIT = {DRIVEN: 0, ROUTE: 0, NO_DISC: 3, REFUSED: 4, UNCLEAR: 6, NO_NAME: 7, NO_ROUTE: 8, LATE: 9, STOPPED: 10, RESET: RESET_CODE}
 UNEXPECTED = 11
+HOUSE_NUMBER = 3                 # entry "House No. / junction" of the list "Destination input"
 BYTES_PER_MS = 8                 # of the speech output
 PAUSE = 100.0                    # ms without a clip after which the next one begins another announcement
 
@@ -96,11 +103,36 @@ def way_of_player(samples: Sequence[Sample]) -> Tuple[float, float]:
     return metres, max(off[joined:], default=0.0)
 
 
+def enter_number(unit: Navigator, number: str) -> Entry:
+    """A house number for the street that was entered last, from the list "Destination input", which is open again afterwards.
+
+    The entry leads to two buttons, "House number" with the cursor and "Junction"; for a street without house numbers it opens the
+    speller for junctions at once. The page behind the first button takes digits only, and has one entry below them, "Enter"."""
+    if read_speller(unit._open(HOUSE_NUMBER), unit.glyphs).cursor is not None:
+        raise NavError(f"number {number}: the street has no house numbers, the unit offers its junctions only")
+    unit.push()
+    unit.run(1500)
+    for digit in number:
+        unit._turn_to(digit)
+        unit.push()
+        unit.run(700)
+    page = read_speller(unit.settle(500), unit.glyphs)
+    if not page.typed.endswith(number):
+        raise NavError(f"number {number}: the page shows {page.typed!r}")
+    unit._to_list(page)
+    unit.push()
+    unit.run(1500)
+    frame = unit.settle()
+    if selected_row(frame, MENU_LIST) is None:
+        raise NavError(f"number {number}: the unit did not take it")
+    return Entry(number, list_text(frame, MENU_LIST, unit.glyphs, HOUSE_NUMBER))
+
+
 def drive_route(fw: Firmware, flash: Path, work: Path, disc: Path, position: Tuple[float, float],
                 track: Optional[Track], out: Path,
                 town: str, street: Optional[str] = None, country: Optional[str] = None, kmh: Optional[float] = 40.0, every: int = 1000,
                 pictures: int = 10000, turns: str = "gyro", streets: bool = False, patches: Sequence[Path] = (),
-                start_turn: Optional[str] = None) -> dict:
+                start_turn: Optional[str] = None, number: Optional[str] = None) -> dict:
     """The whole trip; returns what is written to trip.json. `result` is one of the keys of EXIT. `kmh` = None: at the
     recorded times of the track."""
     start_turn = start_turn or ("jump" if turns == "jump" else "gyro")
@@ -170,6 +202,8 @@ def drive_route(fw: Firmware, flash: Path, work: Path, disc: Path, position: Tup
         else:
             unit.command("H %.3f" % track.heading(0.0))
         trip["destination"] = {k: v._asdict() for k, v in unit.enter_destination(town, street, country).items()}
+        if number:
+            trip["destination"]["number"] = enter_number(unit, number)._asdict()
         keep("destination", unit.frame())
         phase("destination")
         route = unit.start_guidance()
@@ -294,9 +328,17 @@ def summary(trip: dict) -> str:
 def default_name(a: argparse.Namespace, position: Tuple[float, float]) -> str:
     """Directory name that differs for trips with other options, those that do not change the trip left out."""
     options = {k: str(v) for k, v in vars(a).items() if k not in ("disc", "expect", "out", "iso", "work")}
+    if options["number"] == "None":              # as before there was this option
+        del options["number"]
     options.update(pos=str(tuple(position)), start_turn=a.start_turn or ("jump" if a.turns == "jump" else "gyro"))
     digest = hashlib.sha256(json.dumps(options, sort_keys=True).encode()).hexdigest()[:8]
     return f"{a.disc.stem}+{a.track.stem if a.track else 'route'}+{digest}"
+
+
+def house_number(text: str) -> str:
+    if not (text.isascii() and text.isdigit() and int(text)):
+        raise ValueError
+    return str(int(text))
 
 
 def positive(text: str) -> float:
@@ -312,6 +354,7 @@ def main(argv: List[str]) -> int:
     ap.add_argument("--track", type=Path, metavar="FILE", help='one "lat,lon" per line, # starts a comment, or GPX; without it: only the route')
     ap.add_argument("--town", required=True)
     ap.add_argument("--street")
+    ap.add_argument("--number", type=house_number, metavar="N", help="house number in --street, digits only; one that is not on the disc becomes another one, see the fact number")
     ap.add_argument("--country", help="default: the first of the unit's list, not the one the car is in")
     ap.add_argument("--pos", type=parse_position, metavar="LAT,LON", help="where the car stands (default: start of the track, at most 1 km from it)")
     pace = ap.add_mutually_exclusive_group()
@@ -332,6 +375,8 @@ def main(argv: List[str]) -> int:
     a = ap.parse_args(join_position(argv))
     if not a.disc.is_file():
         ap.error(f"no such image: {a.disc}")
+    if a.number and not a.street:
+        ap.error("--number needs --street")
     if a.pictures <= 0:
         ap.error("--pictures must be positive")
     try:
@@ -357,7 +402,7 @@ def main(argv: List[str]) -> int:
         fw = extract(work, a.iso)
         flash = make_flash(fw, work, position=position) if a.speech else silent_flash(fw, work, position)
         trip = drive_route(fw, flash, work, a.disc, position, track, out, a.town, a.street,
-                           a.country, None if a.replay else a.speed, 1000, a.pictures, a.turns, a.streets, a.patch, a.start_turn)
+                           a.country, None if a.replay else a.speed, 1000, a.pictures, a.turns, a.streets, a.patch, a.start_turn, a.number)
     except (OSError, ValueError, EmulatorError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
