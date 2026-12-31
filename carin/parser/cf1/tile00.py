@@ -6,6 +6,7 @@ segment of each node cycle, its shape points, its turns ...). `build()` lays the
 sections out again in the canonical order and writes every pointer field of the
 catalog below, so records can be added or removed without chasing offsets.
 Two tiles that differ only in where their sections sit have equal `graph()`s.
+`Tile00.new(...)` starts an empty street tile, without a tile of a disc to edit.
 
 Pointer catalog (docs/carindb/03-road-network.md section 6.7, 04-cf1-codec.md 9.11.4;
 every one of these is an absolute in-tile byte offset of the decoded block):
@@ -33,7 +34,7 @@ from .constants import (T_DESC_BASE, T_PROLOG, T_REC_S0, T_REC_S3, T_REC_S4, T_R
                         T_REC_S7, T_REC_S9, T_REC_S10, T_REC_S11, T_REC_S12, T_REC_S13,
                         T_REC_S14, T_TAIL_S4)
 
-SECTOR = 512
+SECTOR = 512                                                      # default unit; a CD volume mostly counts 2048-byte units
 ORDER = (0, 1, 2, 3, 4, 5, 6, 7, 9, 8, 10, 11, 12, 13, 14)     # physical order of the sections
 S8_REC = 4                                                        # u32 BLOCK_ID per cell (coarse tiles)
 
@@ -106,33 +107,70 @@ class Tile00:
         self.blob = b""
         self.extra_sectors = 0
         self.hdr_words = b""
+        self.sector = SECTOR                      # unit of the block length: build() pads to it
+        self.align: Optional[int] = None          # None: `gaps` as they are; n: every section starts at a multiple of n
+        self.coarse = False
+        self.zero_empty: set = set()
 
-    # ------------------------------------------------------------------ parse
+    # ------------------------------------------------------------------ create
     @classmethod
-    def parse(cls, d: bytes, table: dict) -> "Tile00":
-        from .decoder_00 import text_end
+    def new(cls, table: dict, bbox: tuple, *, tile_id: int = 0, levels: int = 7, words: bytes = b"",
+            sector: int = SECTOR, align: int = 4) -> "Tile00":
+        """An empty plain (CF=0) street tile over `bbox` = (x0, y0, x1, y1) in CARIN units.
+
+        `table` is the disc's RECORD_SIZE_TABLE. `levels` is the number of level groups (section 3), one per road class.
+        `words` are the header bytes after the bbox (+0x54 on), zeros when left out. The unit reads the sections of the discs
+        at multiples of 4 bytes, so `align` is 4; the donor's gaps of a parsed tile are kept instead (`align` None).
+        """
+        from ..geometry import TileFrame
         t = cls()
-        t.table = table
-        T = table
-        t.coarse = False
+        t.table, t.tile_id, t.sector, t.align = table, tile_id, sector, align
+        t.rec4, t.tail, t._rec = cls._records(table)
+        x0, y0, x1, y1 = bbox
+        box = table[T_DESC_BASE] + 4 * 15
+        if len(words) > table[T_PROLOG] - box - 16:
+            raise TileError(f"{len(words)} header bytes after the bbox, there is room for {table[T_PROLOG] - box - 16}")
+        t.prolog = (struct.pack(">IHBB", tile_id, 0, 0, 0).ljust(box, b"\0") + struct.pack(">4i", *bbox) +
+                    bytes(words)).ljust(table[T_PROLOG], b"\0")
+        t.frame = TileFrame(x0=x0, y0=y0, width=x1 - x0, height=y1 - y0)
+        t.groups = [[0, 0] for _ in range(levels)]
+        t.passive = {0: [], 1: [], 2: [], 14: []}
+        t.raw_sections = {8: [], 9: []}
+        t.s4_sentinel = bytes(t.rec4)
+        return t
+
+    @staticmethod
+    def _records(T: dict) -> tuple:
+        """(S4 record size, offset of its street-record pointer, record size of every section) of a street tile."""
         rec4, tail = T[T_REC_S4], T[T_TAIL_S4]
         if rec4 != 32 or tail != 26:
             raise TileError(f"only the DB-REL >= 27 record layout is modelled (rec {rec4}, tail {tail})")
+        return rec4, tail, {
+            0: T[T_REC_S0], 1: T[T_REC_S0], 2: T[T_REC_S0], 3: T[T_REC_S3], 4: rec4,
+            5: T[T_REC_S5], 6: T[T_REC_S6], 7: T[T_REC_S7], 8: S8_REC, 9: T[T_REC_S9],
+            10: T[T_REC_S10], 11: T[T_REC_S11], 12: T[T_REC_S12], 13: T[T_REC_S13], 14: T[T_REC_S14]}
+
+    # ------------------------------------------------------------------ parse
+    @classmethod
+    def parse(cls, d: bytes, table: dict, sector: int = SECTOR) -> "Tile00":
+        """The model of a decoded tile; `sector` is the volume's unit (CarinVolume.sector_size)."""
+        from .decoder_00 import text_end
+        t = cls()
+        t.table, t.sector = table, sector
+        T = table
+        rec4, tail, rec = cls._records(T)
         base = T[T_DESC_BASE]
         ent = {i: struct.unpack_from(">HH", d, base + 4 * i) for i in range(15)}
         if struct.unpack_from(">H", d, 4)[0] in (1, 2, 3):        # BLOCK_TYPE 0x01-0x03
             rec4, tail = 26, None                       # coarse tiles (0x01-0x03): no street record, flags or signposts
             t.coarse = True
-        rec = {0: T[T_REC_S0], 1: T[T_REC_S0], 2: T[T_REC_S0], 3: T[T_REC_S3], 4: rec4,
-               5: T[T_REC_S5], 6: T[T_REC_S6], 7: T[T_REC_S7], 8: S8_REC, 9: T[T_REC_S9],
-               10: T[T_REC_S10], 11: T[T_REC_S11], 12: T[T_REC_S12], 13: T[T_REC_S13], 14: T[T_REC_S14]}
+            rec[4] = rec4
         extra = {3: 1, 4: 1}
         t.tile_id = struct.unpack_from(">I", d, 0)[0]
         t.prolog = bytes(d[:T[T_PROLOG]])
         start = {s: ent[s][0] for s in ORDER}
         count = {s: ent[s][1] for s in ORDER}
         pos = T[T_PROLOG]
-        t.zero_empty = set()
         for s in ORDER:
             if not count[s] and start[s] == 0 and pos:
                 t.zero_empty.add(s)                    # an empty section may be written as offset 0 (coarse S14)
@@ -153,7 +191,7 @@ class Tile00:
         text_start = pos
         t.blob = bytes(d[text_start:text_end(d, text_start) + 1]) if text_start < len(d) else b""
         used = text_start + len(t.blob)
-        t.extra_sectors = (len(d) - -(-used // SECTOR) * SECTOR) // SECTOR
+        t.extra_sectors = (len(d) - -(-used // sector) * sector) // sector
         if t.extra_sectors < 0 or any(d[used:]):
             raise TileError("data after the name blob")
         if (len(d) - text_start - len(t.blob)) and any(d[used:]):
@@ -307,7 +345,8 @@ class Tile00:
         start, pos = {}, T[T_PROLOG]
         for s in ORDER:
             start[s] = pos
-            pos += (count[s] + extra.get(s, 0)) * rec[s] + len(self.gaps.get(s, b""))
+            pos += (count[s] + extra.get(s, 0)) * rec[s]
+            pos += len(self.gaps.get(s, b"")) if self.align is None else -pos % self.align
         return count, start, pos
 
     def offsets(self):
@@ -317,6 +356,10 @@ class Tile00:
         return ({id(s): start[4] + rec[4] * i for i, s in enumerate(self.segs)},
                 {id(n): start[5] + rec[5] * i for i, n in enumerate(self.nodes5)},
                 {id(n): start[6] + rec[6] * i for i, n in enumerate(self.nodes6)})
+
+    def used(self) -> int:
+        """Bytes the tile takes up without the padding to whole sectors."""
+        return self._layout()[2] + len(self.blob)
 
     def build(self) -> bytes:
         T = self.table
@@ -328,11 +371,11 @@ class Tile00:
         fields = [(0x04, 7), (0x12, 10), (0x14, 12), (0x16, 13)] + ([(tail + 4, 11)] if tail is not None else [])
         extra = {3: 1, 4: 1}
         total = text_start + len(self.blob)
-        size = (-(-total // SECTOR) + self.extra_sectors) * SECTOR
+        size = (-(-total // self.sector) + self.extra_sectors) * self.sector
         out = bytearray(size)
         out[:len(self.prolog)] = self.prolog
         if self.coarse and self.prolog[6] == 2:                    # zlib block: header +7 is the decoded size in sectors
-            out[7] = size // SECTOR
+            out[7] = size // self.sector
         base = T[T_DESC_BASE]
         for s in range(15):
             struct.pack_into(">HH", out, base + 4 * s, 0 if (s in self.zero_empty and not count[s]) else start[s], count[s])
@@ -410,7 +453,7 @@ class Tile00:
         for s in (8, 9):
             for i, r in enumerate(self.raw_sections[s]):
                 out[start[s] + rec[s] * i: start[s] + rec[s] * (i + 1)] = r
-        for s, g in self.gaps.items():
+        for s, g in self.gaps.items() if self.align is None else ():
             e = start[s] + (count[s] + extra.get(s, 0)) * rec[s]
             out[e:e + len(g)] = g
         out[text_start:text_start + len(self.blob)] = self.blob
