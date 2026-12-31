@@ -1,0 +1,365 @@
+"""Overpass JSON -> everything the full map is made of: roads, bans, barriers, addresses, places, areas, railways, water.
+
+    data = read_extract(overpass_elements("chislehurst.json"))
+    data.graph.roads[i]        pieces of road as `graph.build_graph` makes them, and private streets; split at gates and closed
+                               barriers too, with `restricted`, `connector` (rules.py) and `filed` (places.py)
+    data.rules                 forbidden turns, by index into graph.roads
+    data.closed                the closed barriers: node -> position
+    data.addresses, data.places, data.centres, data.ground
+
+Input are the `elements` of an answer with `out body` (or a richer form), in any order: nodes with their tags, ways with
+`nodes`, relations with `members`. The member ways of a relation have to be there with all their nodes; members with a
+`geometry` (`out geom`) and objects with a `center` do too. Only a road with a missing node is an error, an area or line
+with one is left out and counted in `notes`. An extract of roads alone gives a graph without the extras: the same roads
+as `build_graph` when it has no barriers, no private streets and no unnamed service road that a street hangs on.
+
+Nothing is cut to tiles here, and all positions are (lon, lat) in degrees.
+
+Data from OpenStreetMap is (c) OpenStreetMap contributors, ODbL 1.0, https://www.openstreetmap.org/copyright.
+"""
+from __future__ import annotations
+
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field, replace
+from typing import Collection, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+
+from .graph import LonLat, Plane, RoadGraph, Tags, split_ways
+from .numbers import Address, interpolated, numbered
+from .places import (KINDS, MAP_KINDS, REGION_LEVELS, Boundary, CityAddress, Gazetteer, PlacePoint, centres, file_roads, inside,
+                     join_rings, signed_area)
+from .rules import (BLOCKED, OPEN, Ban, Barrier, for_cars, judge_barriers, mark_connectors, mark_restricted, private_lane, read_bans,
+                    verdict)
+
+# ------------------------------------------------------------------ what the ground is made of
+AREA_KINDS = {
+    ("natural", "water"): "water", ("landuse", "reservoir"): "water", ("landuse", "basin"): "water",
+    ("waterway", "riverbank"): "water", ("waterway", "dock"): "water",
+    ("landuse", "cemetery"): "cemetery", ("amenity", "grave_yard"): "cemetery",
+    ("leisure", "golf_course"): "golf",
+    ("leisure", "park"): "park", ("leisure", "nature_reserve"): "park", ("leisure", "common"): "park", ("leisure", "dog_park"): "park",
+    ("landuse", "recreation_ground"): "park", ("landuse", "village_green"): "park", ("boundary", "national_park"): "park",
+    ("leisure", "garden"): "garden",
+    ("leisure", "pitch"): "sport", ("leisure", "track"): "sport", ("leisure", "sports_centre"): "sport",
+    ("leisure", "stadium"): "sport", ("leisure", "playground"): "sport", ("landuse", "playing_fields"): "sport",
+    ("natural", "wood"): "wood", ("landuse", "forest"): "wood",
+    ("natural", "scrub"): "scrub", ("natural", "heath"): "scrub",
+    ("landuse", "grass"): "grass", ("landuse", "meadow"): "grass", ("natural", "grassland"): "grass",
+    ("landuse", "allotments"): "allotments",
+    ("landuse", "farmland"): "farm", ("landuse", "farmyard"): "farm", ("landuse", "orchard"): "farm",
+    ("landuse", "residential"): "residential", ("landuse", "retail"): "commercial", ("landuse", "commercial"): "commercial",
+    ("landuse", "industrial"): "industrial", ("landuse", "railway"): "industrial",
+    ("aeroway", "aerodrome"): "airport", ("amenity", "hospital"): "hospital",
+    ("amenity", "school"): "education", ("amenity", "college"): "education", ("amenity", "university"): "education",
+    ("landuse", "education"): "education",
+    ("amenity", "parking"): "parking",
+    **{("landuse", v): "built" for v in ("religious", "garages", "construction", "depot", "brownfield")},
+}
+AREA_KEYS = ("natural", "waterway", "landuse", "leisure", "boundary", "amenity", "aeroway")
+BEFORE_OTHERS = ("water", "cemetery", "golf", "park")                 # a park tagged natural=wood too stays a park
+RAILWAYS = ("rail", "light_rail", "subway", "tram")
+WATERWAYS = {"river": "river", "canal": "river", "stream": "stream"}
+
+
+class Area(NamedTuple):
+    """One outer ring with its holes. A multipolygon with several outer rings gives several areas with the same `osm`."""
+    osm: str                           # "w123" or "r123"
+    kind: str                          # a value of AREA_KINDS
+    name: Optional[str]
+    outer: Tuple[LonLat, ...]          # counter-clockwise, the first point not repeated
+    holes: Tuple[Tuple[LonLat, ...], ...]    # clockwise
+    size: float                        # square metres, without the holes
+    tags: Tags                         # all of them, for a finer choice than `kind`
+
+
+class MapLine(NamedTuple):
+    kind: str                          # rail, light_rail, subway, tram, river, stream
+    name: Optional[str]
+    tunnel: bool
+    points: Tuple[LonLat, ...]
+
+
+class Ground(NamedTuple):
+    areas: Tuple[Area, ...] = ()
+    lines: Tuple[MapLine, ...] = ()
+    faults: Tuple[Tuple[int, str], ...] = ()   # (relation id, what is wrong with it)
+
+    def __bool__(self) -> bool:
+        return bool(self.areas or self.lines)
+
+
+@dataclass(frozen=True)
+class MapInput:
+    graph: RoadGraph
+    rules: Tuple[Ban, ...] = ()
+    rules_left_out: Tuple[Tuple[int, str], ...] = ()         # (relation id, reason)
+    closed: Mapping[int, LonLat] = field(default_factory=dict)       # nodes no car passes; ends of all roads that have them
+    barriers: Tuple[Barrier, ...] = ()                       # all of them, with what was done
+    addresses: Tuple[Address, ...] = ()
+    places: Tuple[PlacePoint, ...] = ()                      # for names on the map
+    centres: Mapping[str, Tuple[LonLat, ...]] = field(default_factory=dict)    # middles of the places of a name in Road.filed
+    ground: Ground = Ground()
+    notes: Mapping[str, int] = field(default_factory=dict)   # counts of what was not understood
+
+
+# ------------------------------------------------------------------ elements
+class _Elements:
+    """The elements by id. Where an object is in the answer twice, the two are put together."""
+
+    def __init__(self, elements: Iterable[dict]):
+        self.by_type: Dict[str, Dict[int, dict]] = {"node": {}, "way": {}, "relation": {}}
+        for e in elements:
+            known = self.by_type.get(e["type"])
+            if known is not None:
+                known[e["id"]] = {**e, **known[e["id"]]} if e["id"] in known else e
+        self.ways, self.relations = self.by_type["way"], self.by_type["relation"]
+        self.at: Dict[int, LonLat] = {i: (e["lon"], e["lat"]) for i, e in self.by_type["node"].items()}
+
+    def __iter__(self):
+        """Nodes, ways, relations, each in the order of the ids."""
+        return (e for kind in ("node", "way", "relation") for _, e in sorted(self.by_type[kind].items()))
+
+    def line(self, way: Optional[dict]) -> Optional[List[LonLat]]:
+        """The points of a way or of a member with `geometry`; None when one is missing."""
+        if way is None:
+            return None
+        if way.get("nodes"):
+            points = [self.at.get(n) for n in way["nodes"]]
+        else:
+            points = [p and (p["lon"], p["lat"]) for p in way.get("geometry", ())]
+        return points if points and None not in points else None
+
+    def member_lines(self, relation: dict, inner: bool = False) -> List[Optional[List[LonLat]]]:
+        """The lines of its outer (or inner) member ways; None for one that is not all there."""
+        return [self.line(self.ways.get(m["ref"])) or self.line(m) for m in relation.get("members", ())
+                if m["type"] == "way" and (m.get("role") == "inner") == inner]
+
+    def position(self, e: dict) -> Optional[LonLat]:
+        """A node; the label of a relation; else the middle of the box around an object, as `out center` gives it."""
+        if e["type"] == "node":
+            return self.at[e["id"]]
+        label = next((m["ref"] for m in e.get("members", ()) if m["type"] == "node" and m.get("role") in ("label", "admin_centre")), None)
+        if label in self.at:
+            return self.at[label]
+        if "center" in e:
+            return e["center"]["lon"], e["center"]["lat"]
+        points = self.line(e) or [] if e["type"] == "way" else [p for line in self.member_lines(e) for p in line or ()]
+        if not points:
+            return None
+        lon, lat = zip(*points)
+        return (min(lon) + max(lon)) / 2, (min(lat) + max(lat)) / 2
+
+
+def _tags(e: dict) -> Tags:
+    return e.get("tags") or {}
+
+
+def _osm(e: dict) -> str:
+    return e["type"][0] + str(e["id"])
+
+
+# ------------------------------------------------------------------ roads
+def _read_roads(data: _Elements) -> dict:
+    """The road part of MapInput, not filed yet."""
+    ways = [w for w in data.ways.values() if for_cars(_tags(w))]
+    if not ways:
+        raise ValueError("there are no roads in the extract")
+    lanes = {i: w for i, w in data.ways.items() if private_lane(_tags(w)) and data.line(w)}
+    if lanes:                                                         # those that alone join a street to the rest are wanted
+        used = {r.way for r in _marked_roads(data, ways + list(lanes.values()), lanes)["graph"].roads if r.connector}
+        ways += [w for i, w in lanes.items() if i in used]
+    return _marked_roads(data, ways, lanes)
+
+
+def _marked_roads(data: _Elements, ways: Sequence[dict], private: Collection[int]) -> dict:
+    """The same, of these ways; the lanes of `private` become connectors only where no other lane joins a street."""
+    of_node: Dict[int, List[int]] = defaultdict(list)
+    for w in ways:
+        for n in set(w.get("nodes", ())):
+            of_node[n].append(w["id"])
+    barriers = {n: (data.at[n], tags, of_node[n]) for n, e in data.by_type["node"].items()
+                for tags in [_tags(e)] if "barrier" in tags and n in of_node}
+    shut = {n: v for n, (_, tags, _) in barriers.items() for v in [verdict(tags)] if v != OPEN}
+    restrictions = [r for r in data.relations.values() if _tags(r).get("type", "").startswith("restriction")]
+    vias = {m["ref"] for r in restrictions for m in r.get("members", ()) if m["type"] == "node" and m.get("role") == "via"}
+
+    roads = split_ways(ways, data.at, set(shut) | vias & set(of_node))
+    plane = Plane(roads[0].points[0][1])
+    blocked = {n for n, v in shut.items() if v == BLOCKED}
+    roads = mark_connectors(roads, blocked, plane, avoid=private)
+    if any(w["id"] in private for w in ways):
+        roads = mark_connectors(roads, blocked, plane)
+    roads = mark_restricted(roads, {w["id"]: _tags(w) for w in ways}, shut)
+    judged = judge_barriers(roads, barriers)
+    bans, left_out = read_bans(restrictions, roads, plane)
+    return dict(graph=RoadGraph(tuple(roads)), rules=tuple(bans), rules_left_out=tuple(left_out), barriers=tuple(judged),
+                closed={b.node: b.position for b in judged if b.closed})
+
+
+# ------------------------------------------------------------------ ground
+def area_kind(tags: Tags) -> Optional[str]:
+    """What an area is on the map; None for what is not drawn."""
+    if tags.get("location") == "underground":
+        return None
+    found = [AREA_KINDS[k, tags[k]] for k in AREA_KEYS if (k, tags.get(k)) in AREA_KINDS]
+    return next((k for k in found if k in BEFORE_OTHERS), found[0] if found else None)
+
+
+def _read_areas(data: _Elements, plane: Plane, notes: Counter) -> Tuple[List[Area], List[Tuple[int, str]]]:
+    areas: List[Area] = []
+    faults: List[Tuple[int, str]] = []
+    in_relation = set()
+
+    def size(ring: Sequence[LonLat]) -> float:
+        return signed_area([plane(p) for p in ring])
+
+    def add(e: dict, kind: str, outer: Sequence[LonLat], holes: Sequence[Sequence[LonLat]]) -> None:
+        def turned(ring, sign):
+            return tuple(ring if size(ring) * sign > 0 else ring[::-1])
+        total = abs(size(outer)) - sum(abs(size(h)) for h in holes)
+        if total <= 0:                                                # a ring that crosses itself, or has holes larger than itself
+            notes["areas left out, whose outline has no size"] += 1
+        else:
+            areas.append(Area(_osm(e), kind, _tags(e).get("name"), turned(outer, 1), tuple(turned(h, -1) for h in holes), total,
+                              _tags(e)))
+
+    for rel in sorted(data.relations.values(), key=lambda r: r["id"]):
+        kind = area_kind(_tags(rel))
+        if _tags(rel).get("type") != "multipolygon" or kind is None:
+            continue
+        rings = {}
+        for inner in (False, True):
+            lines = data.member_lines(rel, inner)
+            rings[inner], loose = join_rings(line for line in lines if line)
+            if None in lines:
+                faults.append((rel["id"], f"{lines.count(None)} ways are not in the extract"))
+            if loose:
+                faults.append((rel["id"], f"{loose} ways do not close a ring"))
+        # an outer way that has the tag of the relation too is the same area
+        in_relation |= {m["ref"] for m in rel.get("members", ()) if m["type"] == "way" and m.get("role") != "inner"
+                        and area_kind(_tags(data.ways.get(m["ref"], {}))) == kind}
+        holes: Dict[int, List[List[LonLat]]] = defaultdict(list)
+        for ring in rings[True]:
+            # a hole can touch the outer ring: most of its corners and of the middles of its sides count
+            points = [*ring, *(((a[0] + b[0]) / 2, (a[1] + b[1]) / 2) for a, b in zip(ring, [*ring[1:], ring[0]]))]
+            around = [i for i, outer in enumerate(rings[False]) if 2 * sum(inside(p, [outer]) for p in points) >= len(points)]
+            if around:
+                holes[min(around, key=lambda i: abs(size(rings[False][i])))].append(ring)
+            else:
+                faults.append((rel["id"], "a hole lies in no outer ring"))
+        for i, outer in enumerate(rings[False]):
+            add(rel, kind, outer, holes[i])
+    for way in sorted(data.ways.values(), key=lambda w: w["id"]):
+        kind = area_kind(_tags(way))
+        if kind is None or way["id"] in in_relation or _tags(way).get("area") == "no":
+            continue
+        line = data.line(way)
+        if line and len(line) > 3 and line[0] == line[-1]:
+            add(way, kind, line[:-1], ())
+    return areas, faults
+
+
+def _read_lines(data: _Elements) -> List[MapLine]:
+    """Railways without sidings, yards and crossovers; rivers, canals and streams. Ways that follow each other are one line;
+    parallel tracks are not put together."""
+    groups: Dict[Tuple[str, Optional[str], bool], List[List[LonLat]]] = defaultdict(list)
+    for way in sorted(data.ways.values(), key=lambda w: w["id"]):
+        tags = _tags(way)
+        if tags.get("railway") in RAILWAYS and "service" not in tags:
+            kind = tags["railway"]
+        else:
+            kind = WATERWAYS.get(tags.get("waterway", ""))
+        line = data.line(way) if kind else None
+        if line and len(line) > 1:
+            groups[kind, tags.get("name"), tags.get("tunnel", "no") != "no"].append(line)
+    out = []
+    for (kind, name, tunnel), lines in groups.items():
+        meet = Counter(p for line in lines for p in (line[0], line[-1]))
+        follows = {line[0]: k for k, line in enumerate(lines) if meet[line[0]] == 2}
+        previous = {follows[line[-1]] for k, line in enumerate(lines) if follows.get(line[-1], k) != k}
+        done = set()
+        for first in [k for k in range(len(lines)) if k not in previous] + list(range(len(lines))):   # then closed rings
+            if first in done:
+                continue
+            done.add(first)
+            points = list(lines[first])
+            while follows.get(points[-1], first) not in done:
+                k = follows[points[-1]]
+                done.add(k)
+                points += lines[k][1:]
+            out.append(MapLine(kind, name, tunnel, tuple(points)))
+    return out
+
+
+# ------------------------------------------------------------------ places and addresses
+def _read_places(data: _Elements) -> Tuple[List[PlacePoint], List[Boundary]]:
+    places, boundaries = [], []
+    for e in data:
+        tags = _tags(e)
+        kind, name = tags.get("place"), tags.get("name")
+        if not name:
+            continue
+        if kind in MAP_KINDS:
+            position = data.position(e)
+            if position:
+                population = re.sub(r"\D", "", tags.get("population", ""))
+                places.append(PlacePoint(_osm(e), kind, name, position, int(population or 0)))
+        level = tags.get("admin_level") if tags.get("boundary") == "administrative" else None
+        if e["type"] != "node" and (kind in KINDS or level in REGION_LEVELS):
+            lines = [data.line(e)] if e["type"] == "way" else data.member_lines(e)
+            rings, loose = join_rings(line for line in lines if line)
+            if rings and not loose and None not in lines:
+                boundaries.append(Boundary(kind if kind in KINDS else level, name, tuple(map(tuple, rings))))
+    nodes = {(p.name, p.kind) for p in places if p.osm[0] == "n"}
+    return [p for p in places if p.osm[0] == "n" or (p.name, p.kind) not in nodes], boundaries   # not a place and its area
+
+
+def _read_addresses(data: _Elements, plane: Plane, notes: Counter) -> Tuple[List[Address], List[CityAddress]]:
+    street_of = {(m["type"], m["ref"]): _tags(r)["name"] for r in data.relations.values()
+                 if _tags(r).get("type") in ("associatedStreet", "street") and "name" in _tags(r)
+                 for m in r.get("members", ()) if m.get("role") in ("house", "address")}
+    addresses: List[Address] = []
+    cities: List[CityAddress] = []
+    for e in data:
+        tags = _tags(e)
+        text, city = tags.get("addr:housenumber"), tags.get("addr:city", "").strip()
+        position = data.position(e) if text or city else None
+        if position is None:
+            continue
+        street = tags.get("addr:street") or street_of.get((e["type"], e["id"])) or tags.get("addr:place") or ""
+        if city:
+            cities.append(CityAddress(position, city, tags.get("addr:postcode", ""), street))
+        if text and not street:
+            notes["addresses without a street"] += 1
+        elif text:
+            found = numbered(_osm(e), street, text, position)
+            notes["addresses without a number in the text"] += not found
+            addresses += found
+    at_node = {a.osm: a for a in addresses if a.osm[0] == "n"}
+    for way in data.ways.values():
+        rule, line = _tags(way).get("addr:interpolation"), data.line(way)
+        if rule and line and way.get("nodes"):
+            first, last = (at_node.get(f"n{way['nodes'][k]}") for k in (0, -1))
+            if first and last:
+                addresses += interpolated(_osm(way), rule, first, last, line, plane)
+    return sorted(set(addresses)), cities
+
+
+# ------------------------------------------------------------------ all of it
+def read_extract(elements: Iterable[dict]) -> MapInput:
+    """The `elements` of an Overpass answer, in any order, as the input of the map."""
+    data = _Elements(elements)
+    notes: Counter = Counter()
+    roads = _read_roads(data)
+    graph: RoadGraph = roads.pop("graph")
+    plane = Plane(graph.roads[0].points[0][1])
+    places, boundaries = _read_places(data)
+    addresses, cities = _read_addresses(data, plane, notes)
+    mapped = [i for i, r in enumerate(graph.roads) if r.on_map]
+    filed = dict(zip(mapped, file_roads([graph.roads[i] for i in mapped], Gazetteer(places, boundaries, cities, plane))))
+    if any(filed.values()):
+        graph = RoadGraph(tuple(replace(r, filed=filed.get(i)) for i, r in enumerate(graph.roads)))
+    areas, faults = _read_areas(data, plane, notes)
+    notes["ways without all nodes"] = sum(data.line(w) is None for w in data.ways.values())
+    return MapInput(graph=graph, **roads, addresses=tuple(addresses), places=tuple(places), centres=centres(places),
+                    ground=Ground(tuple(areas), tuple(_read_lines(data)), tuple(faults)), notes=dict(+notes))

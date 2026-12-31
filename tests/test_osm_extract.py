@@ -1,0 +1,207 @@
+"""The reader of a rich OpenStreetMap extract, on made-up elements (no disc, no OSM data). One step of x or y is 10 m."""
+import json
+import math
+
+import pytest
+
+from carin.osm.extract import area_kind, read_extract
+from carin.osm.graph import Filed, Plane, build_graph, overpass_elements
+from tests.osm_fixture import elements
+
+LAT = 51.4
+STEP_X, STEP_Y = 1 / (11132 * math.cos(math.radians(LAT))), 1 / 11132
+
+
+def lonlat(x, y):
+    return x * STEP_X, LAT + y * STEP_Y
+
+
+def tagged(tags):
+    """`addr__street="A"` stands for the tag addr:street."""
+    return {k.replace("__", ":"): v for k, v in tags.items()}
+
+
+def node(i, x, y, **tags):
+    lon, lat = lonlat(x, y)
+    return {"type": "node", "id": i, "lon": lon, "lat": lat, "tags": tagged(tags)}
+
+
+def way(i, ids, **tags):
+    return {"type": "way", "id": i, "nodes": ids, "tags": tagged(tags)}
+
+
+def rel(i, members, **tags):
+    """Members as ("w10", "outer")."""
+    kind = {"n": "node", "w": "way", "r": "relation"}
+    return {"type": "relation", "id": i, "tags": tagged(tags),
+            "members": [{"type": kind[m[0]], "ref": int(m[1:]), "role": role} for m, role in members]}
+
+
+def square(first, x, y, side):
+    """Four nodes, counter-clockwise."""
+    return [node(first, x, y), node(first + 1, x + side, y), node(first + 2, x + side, y + side), node(first + 3, x, y + side)]
+
+
+# a cross: node 5 in the middle, 1 west, 2 east, 3 south, 4 north
+CROSS = [node(1, 0, 10), node(2, 20, 10), node(3, 10, 0), node(4, 10, 20), node(5, 10, 10),
+         way(10, [1, 5], highway="residential", name="West Road"), way(11, [5, 2], highway="residential", name="East Road"),
+         way(12, [3, 5, 4], highway="residential", name="Long Lane")]
+
+
+def piece(data, way_id, at=None):
+    """Index of the piece of a way, or of the one that ends at a node."""
+    return next(i for i, r in enumerate(data.graph.roads) if r.way == way_id and at in (None, r.start, r.end))
+
+
+# ------------------------------------------------------------------ roads
+def test_a_plain_road_extract_gives_the_graph_of_today():
+    data = read_extract(elements())
+    assert data.graph == build_graph(elements())
+    assert not (data.rules or data.closed or data.barriers or data.addresses or data.places or data.ground or data.notes)
+    assert read_extract(reversed(elements())) == data
+
+
+def test_the_order_does_not_matter_and_an_element_may_come_twice():
+    extras = CROSS + [node(6, 5, 11, addr__housenumber="7", addr__street="West Road", addr__city="Town"),
+                      node(7, 9, 9, place="town", name="Town")]
+    bare = {"type": "way", "id": 10, "tags": {"highway": "residential", "name": "West Road"}}
+    assert read_extract([bare] + extras[::-1]) == read_extract(extras)
+
+
+def test_a_road_with_a_missing_node_is_an_error_and_an_area_is_not():
+    with pytest.raises(ValueError, match="node 99"):
+        read_extract(CROSS + [way(20, [5, 99], highway="road")])
+    with pytest.raises(ValueError, match="no roads"):
+        read_extract(CROSS[:5])
+    data = read_extract(CROSS + [way(20, [1, 2, 99, 1], leisure="park")])
+    assert not data.ground and data.notes == {"ways without all nodes": 1}
+
+
+def test_roads_are_filed_only_when_there_are_places():
+    assert {r.filed for r in read_extract(CROSS).graph.roads} == {None}
+    data = read_extract(CROSS + [node(6, 0, 0, place="town", name="Town"), way(13, [2, 1], highway="service")])
+    assert {(r.on_map, r.filed) for r in data.graph.roads} == {(True, Filed("Town", "", "")), (False, None)}
+    assert data.centres == {"Town": (pytest.approx(lonlat(0, 0)),)}
+
+
+def test_overpass_file(tmp_path):
+    good, bad = tmp_path / "good.json", tmp_path / "bad.json"
+    good.write_text(json.dumps({"elements": CROSS}), encoding="utf-8")
+    bad.write_text("[]", encoding="utf-8")
+    assert overpass_elements(good) == CROSS
+    with pytest.raises(ValueError, match="not an Overpass"):
+        overpass_elements(bad)
+
+
+# ------------------------------------------------------------------ areas
+def test_a_multipolygon_with_a_hole_from_loose_ways():
+    data = read_extract(CROSS + square(20, 0, 0, 10) + square(30, 3, 3, 2) + [
+        way(20, [20, 21, 22]), way(21, [20, 23, 22]), way(22, [30, 31, 32, 33, 30], natural="water"),
+        rel(5, [("w20", "outer"), ("w21", "outer"), ("w22", "inner")], type="multipolygon", leisure="park", name="Park")])
+    park, pond = data.ground.areas
+    assert (park.osm, park.kind, park.name, len(park.outer), len(park.holes)) == ("r5", "park", "Park", 4, 1)
+    assert (pond.osm, pond.kind, pond.holes) == ("w22", "water", ()) and not data.ground.faults
+    assert park.size == pytest.approx(9600, rel=.001) and pond.size == pytest.approx(400, rel=.001)
+    turn = lambda ring: sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(ring, ring[1:] + ring[:1]))
+    corner = lambda ring: [(x - ring[0][0], y - ring[0][1]) for x, y in ring]
+    assert turn(corner(park.outer)) > 0 > turn(corner(park.holes[0])) and turn(corner(pond.outer)) > 0
+
+
+def test_two_outer_rings_are_two_areas_and_an_outer_way_with_the_same_tag_is_not_a_third():
+    data = read_extract(CROSS + square(20, 0, 0, 5) + square(30, 10, 0, 5) + square(40, 11, 1, 1) + [
+        way(20, [20, 21, 22, 23, 20], natural="wood"), way(21, [30, 31, 32, 33, 30]), way(22, [40, 41, 42, 43, 40]),
+        rel(5, [("w20", "outer"), ("w21", "outer"), ("w22", "inner")], type="multipolygon", natural="wood")])
+    assert [(a.osm, len(a.holes)) for a in data.ground.areas] == [("r5", 0), ("r5", 1)]
+
+
+def test_faults_of_a_multipolygon_are_told():
+    data = read_extract(CROSS + square(20, 0, 0, 5) + [way(20, [20, 21, 22]), rel(5, [("w20", "outer"), ("w99", "outer")],
+                                                                              type="multipolygon", natural="wood")])
+    assert not data.ground.areas
+    assert data.ground.faults == ((5, "1 ways are not in the extract"), (5, "1 ways do not close a ring"))
+
+
+def test_a_hole_with_a_concave_outline_is_kept():
+    outer = [(0, 0), (80, 0), (80, 60), (40, 5), (0, 60)]
+    hole = [(5, 50), (10, 5), (75, 50), (10, 3)]                              # the middle of its first corners is outside the outer ring
+    data = read_extract(CROSS + [node(20 + i, *p) for i, p in enumerate(outer)] + [node(30 + i, *p) for i, p in enumerate(hole)] + [
+        way(20, [20, 21, 22, 23, 24, 20]), way(21, [30, 31, 32, 33, 30]),
+        rel(5, [("w20", "outer"), ("w21", "inner")], type="multipolygon", leisure="park")])
+    assert [len(a.holes) for a in data.ground.areas] == [1] and not data.ground.faults
+
+
+def test_a_hole_that_touches_the_outer_ring_with_every_corner_is_kept():
+    data = read_extract(CROSS + square(20, 0, 0, 10) + [node(30, 5, 0), node(31, 10, 5), node(32, 5, 10), node(33, 0, 5)] + [
+        way(20, [20, 21, 22, 23, 20]), way(21, [30, 31, 32, 33, 30]),
+        rel(5, [("w20", "outer"), ("w21", "inner")], type="multipolygon", leisure="park")])
+    assert [len(a.holes) for a in data.ground.areas] == [1] and not data.ground.faults
+
+
+def test_an_outline_without_a_size_is_counted():
+    corners = [(0, 0), (10, 10), (10, 0), (0, 10)]                            # a figure of eight
+    data = read_extract(CROSS + [node(20 + i, *p) for i, p in enumerate(corners)] + [way(20, [20, 21, 22, 23, 20], leisure="park")])
+    assert not data.ground.areas and data.notes == {"areas left out, whose outline has no size": 1}
+
+
+def test_members_with_geometry_need_no_ways():
+    corners = [lonlat(x, y) for x, y in ((0, 0), (5, 0), (5, 5), (0, 5), (0, 0))]
+    wood = rel(5, [("w20", "outer")], type="multipolygon", natural="wood")
+    wood["members"][0]["geometry"] = [{"lon": x, "lat": y} for x, y in corners]
+    area, = read_extract(CROSS + [wood]).ground.areas
+    assert area.outer == tuple(corners[:-1]) and area.size == pytest.approx(2500, rel=.001)
+
+
+def test_area_kinds():
+    assert area_kind({"leisure": "park", "natural": "wood"}) == "park"
+    assert area_kind({"landuse": "construction"}) == "built" and area_kind({"landuse": "flowerbed"}) is None
+    assert area_kind({"natural": "water", "location": "underground"}) is None
+
+
+# ------------------------------------------------------------------ lines
+def test_railway_ways_that_follow_each_other_are_one_line():
+    data = read_extract(CROSS + [node(40, 0, 30), node(41, 50, 30), node(42, 100, 30), node(43, 0, 31), node(44, 100, 31),
+                                 way(40, [41, 42], railway="rail", name="Main Line"), way(41, [40, 41], railway="rail", name="Main Line"),
+                                 way(42, [44, 43], railway="rail", name="Main Line"),
+                                 way(43, [40, 44], railway="rail", service="siding"),
+                                 way(44, [40, 43], railway="rail", name="Main Line", tunnel="yes"),
+                                 way(45, [1, 40], waterway="canal", name="Cut")])
+    assert sorted((line.kind, line.tunnel, len(line.points)) for line in data.ground.lines) == [
+        ("rail", False, 2), ("rail", False, 3), ("rail", True, 2), ("river", False, 2)]
+
+
+def test_a_line_that_runs_in_a_ring_ends():
+    data = read_extract(CROSS + square(40, 0, 30, 9) + [way(40, [40, 41, 42], waterway="stream"), way(41, [42, 43, 40], waterway="stream")])
+    line, = data.ground.lines
+    assert len(line.points) == 5 and line.points[0] == line.points[-1]
+
+
+# ------------------------------------------------------------------ places and addresses
+def test_a_place_with_a_node_and_an_area_is_listed_once():
+    data = read_extract(CROSS + square(20, 0, 0, 5) + [
+        way(20, [20, 21, 22, 23, 20], place="suburb", name="Old Hill"), node(30, 1, 1, place="suburb", name="Old Hill", population="1,200"),
+        rel(5, [("w20", "outer")], type="boundary", place="village", name="Area Only"), node(31, 1, 1, place="island", name="Rock"),
+        node(32, 3, 3, place="quarter", name="Mill")])
+    assert [(p.osm, p.kind, p.name, p.population) for p in data.places] == [
+        ("n30", "suburb", "Old Hill", 1200), ("n32", "quarter", "Mill", 0), ("r5", "village", "Area Only", 0)]
+    assert data.places[2].position == pytest.approx(lonlat(2.5, 2.5))
+    assert set(data.centres) == {"Old Hill", "Area Only"}                     # nothing is listed under a quarter
+
+
+def test_addresses_of_nodes_buildings_street_relations_and_interpolation():
+    data = read_extract(CROSS + square(20, 4, 11, 2) + [
+        way(20, [20, 21, 22, 23, 20], building="yes", addr__housenumber="7A", addr__street="West Road"),
+        node(30, 0, 12, addr__housenumber="2", addr__street="West Road"), node(31, 9, 12, addr__housenumber="8", addr__street="West Road"),
+        way(30, [30, 31], addr__interpolation="even"),
+        node(32, 11, 3, addr__housenumber="5"), rel(6, [("n32", "house")], type="associatedStreet", name="Long Lane"),
+        node(33, 1, 1, addr__housenumber="9"), node(34, 1, 1, addr__housenumber="Oak House", addr__street="West Road")])
+    assert [(a.street, a.number, a.text, a.osm) for a in data.addresses] == [
+        ("Long Lane", 5, "5", "n32"), ("West Road", 2, "2", "n30"), ("West Road", 4, "4", "w30"), ("West Road", 6, "6", "w30"),
+        ("West Road", 7, "7A", "w20"), ("West Road", 8, "8", "n31")]
+    seven, four = (next(a for a in data.addresses if a.number == n) for n in (7, 4))
+    assert (seven.lon, seven.lat) == pytest.approx(lonlat(5, 12)) and (four.lon, four.lat) == pytest.approx(lonlat(3, 12))
+    assert data.notes == {"addresses without a street": 1, "addresses without a number in the text": 1}
+
+
+def test_plane():
+    plane = Plane(LAT)
+    assert plane.length([lonlat(0, 0), lonlat(3, 4), lonlat(3, 14)]) == pytest.approx(150)

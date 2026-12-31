@@ -1,0 +1,251 @@
+"""Barriers, private streets, connectors and turn restrictions, on made-up elements (no disc, no OSM data)."""
+import pytest
+
+from carin.osm.extract import read_extract
+from carin.osm.graph import build_graph
+from carin.osm.rules import (BLOCKED, DESTINATION, FREE, GATE, OPEN, PERMIT, PRIVATE, SHUT, car_access, for_cars, restriction_word,
+                             verdict)
+from tests.test_osm_extract import CROSS, node, piece, rel, way
+
+
+# ------------------------------------------------------------------ who may pass
+@pytest.mark.parametrize("tags, access", [
+    ({}, None), ({"foot": "yes"}, None), ({"access": "no"}, SHUT), ({"access": "no", "motor_vehicle": "private"}, PERMIT),
+    ({"motor_vehicle": "no", "motorcar": "destination"}, DESTINATION), ({"vehicle": "agricultural;forestry"}, SHUT),
+    ({"access": "agricultural; private"}, PERMIT), ({"access": "private;yes"}, FREE), ({"access": "permissive"}, FREE)])
+def test_the_most_special_tag_says_who_may_pass(tags, access):
+    assert car_access(tags) == access
+
+
+@pytest.mark.parametrize("kind, tags, expected", [
+    ("bollard", {}, BLOCKED), ("block", {}, BLOCKED), ("cycle_barrier", {}, BLOCKED), ("kissing_gate", {}, BLOCKED), ("chain", {}, BLOCKED),
+    ("bollard", {"maxwidth": "2.1"}, OPEN), ("bollard", {"bollard": "rising"}, GATE), ("bollard", {"motor_vehicle": "yes"}, OPEN),
+    ("bollard", {"access": "private"}, PRIVATE), ("bollard", {"maxwidth": "2.1", "motor_vehicle": "no"}, BLOCKED),
+    ("gate", {}, GATE), ("lift_gate", {}, GATE), ("swing_gate", {}, GATE), ("yes", {}, GATE), ("gate", {"foot": "yes"}, GATE),
+    ("gate", {"motor_vehicle": "no"}, BLOCKED), ("gate", {"access": "yes", "motorcar": "no"}, BLOCKED), ("gate", {"vehicle": "bus"}, BLOCKED),
+    ("gate", {"access": "private"}, PRIVATE), ("gate", {"access": "customers"}, PRIVATE), ("swing_gate", {"locked": "yes"}, PRIVATE),
+    ("gate", {"access": "yes", "locked": "yes"}, OPEN), ("gate", {"access": "private", "vehicle": "destination"}, GATE),
+    ("gate", {"access": "private", "motorcar": "yes"}, OPEN), ("gate", {"access": "permissive"}, OPEN),
+    ("height_restrictor", {}, OPEN), ("kerb", {}, OPEN), ("cattle_grid", {}, OPEN), ("entrance", {}, OPEN), ("no", {}, OPEN), ("unheard_of", {}, OPEN)])
+def test_verdict(kind, tags, expected):
+    assert verdict({"barrier": kind, **tags}) == expected
+
+
+def test_roads_of_the_full_map():
+    assert for_cars({"highway": "residential"}) and for_cars({"highway": "residential", "access": "private"})
+    assert for_cars({"highway": "service", "name": "Mews", "access": "private"}) and for_cars({"highway": "service"})
+    assert not for_cars({"highway": "service", "access": "private"}) and not for_cars({"highway": "residential", "motorcar": "no"})
+    assert not for_cars({"highway": "residential", "vehicle": "agricultural"}) and not for_cars({"highway": "track"})
+    assert not for_cars({"highway": "service", "service": "driveway", "name": "Mews"})
+
+
+# ------------------------------------------------------------------ barriers
+def ring_road(**barrier):
+    """1 - 6 (barrier) - 2 along the south, and a way round over the north."""
+    return [node(1, 0, 0), node(6, 10, 0, **barrier), node(2, 20, 0), node(3, 10, 20),
+            way(1, [1, 6, 2], highway="residential", name="Short Cut"), way(2, [1, 3, 2], highway="residential", name="Way Round")]
+
+
+@pytest.mark.parametrize("barrier, outcome", [
+    ({"barrier": "bollard"}, "blocked"), ({"barrier": "gate"}, "through road"), ({"barrier": "gate", "access": "private"}, "through road"),
+    ({"barrier": "gate", "access": "yes"}, "open"), ({"barrier": "kerb"}, "open")])
+def test_a_gate_on_a_road_that_goes_on_is_closed(barrier, outcome):
+    data = read_extract(ring_road(**barrier))
+    b, = data.barriers
+    closed = outcome != "open"
+    assert (b.node, b.kind, b.outcome, b.closed, b.ways) == (6, barrier["barrier"], outcome, closed, (1,))
+    assert set(data.closed) == ({6} if closed else set()) and data.closed.get(6, b.position) == b.position
+    assert [(r.start, r.end) for r in data.graph.roads if r.way == 1] == ([(1, 6), (6, 2)] if closed else [(1, 2)])
+    assert not any(r.restricted for r in data.graph.roads)                    # the street is a destination from both sides
+
+
+def test_a_node_with_another_tag_is_no_barrier():
+    data = read_extract(ring_road(highway="crossing"))
+    assert not data.barriers and data.graph == build_graph(ring_road())
+
+
+def street(**barrier):
+    return CROSS + [node(6, 30, 10, **barrier), node(7, 40, 10), node(8, 50, 10), way(13, [2, 6, 7], highway="residential", name="Gated Mews"),
+                    way(14, [7, 8], highway="residential", name="Inner Close")]
+
+
+def restricted(data):
+    return [(r.way, r.start, r.end) for r in data.graph.roads if r.restricted]
+
+
+@pytest.mark.parametrize("barrier", [{"barrier": "gate"}, {"barrier": "gate", "access": "private"}, {"barrier": "gate", "vehicle": "destination"}])
+def test_a_gate_that_is_the_only_way_in_stays_open_and_the_streets_behind_are_restricted(barrier):
+    data = read_extract(street(**barrier))
+    assert [b.outcome for b in data.barriers] == ["way in"] and not data.closed
+    assert restricted(data) == [(13, 6, 7), (14, 7, 8)]                       # up to the gate the street is open
+
+
+def test_a_bollard_closes_also_the_only_way_in():
+    data = read_extract(street(barrier="bollard"))
+    assert [b.outcome for b in data.barriers] == ["blocked"] and set(data.closed) == {6} and restricted(data) == []
+
+
+def test_all_gates_of_an_estate_stay_ways_in():
+    data = read_extract(street(barrier="gate") + [node(9, 50, 20, barrier="gate"), way(15, [8, 9, 4], highway="residential", name="North Way")])
+    assert [b.outcome for b in data.barriers] == ["way in", "way in"]
+    assert restricted(data) == [(13, 6, 7), (14, 7, 8), (15, 8, 9)]
+
+
+def test_an_area_with_a_main_road_behind_gates_is_not_restricted_and_keeps_one_way_in():
+    data = read_extract(street(barrier="gate", access="private") + [
+        node(9, 50, 20, barrier="gate"), way(15, [8, 9, 4], highway="residential", name="North Way"),
+        way(16, [7, 9], highway="tertiary", name="Main Road")])
+    assert restricted(data) == []
+    assert [(b.node, b.outcome) for b in data.barriers] == [(9, "way in"), (6, "through road")]     # the one that is not private
+
+
+def test_a_gate_at_the_end_of_a_road_or_off_the_map_does_nothing():
+    data = read_extract(CROSS + [node(6, 30, 10, barrier="gate"), node(7, 40, 10), node(8, 35, 5, barrier="bollard"), node(9, 30, 0),
+                                 way(13, [2, 6], highway="residential", name="Short Road"), way(14, [6, 7], highway="service"),
+                                 way(15, [7, 8, 9], highway="service")])
+    assert {b.node: b.outcome for b in data.barriers} == {6: "end of road", 8: "not on the map"} and not data.closed
+
+
+# ------------------------------------------------------------------ private streets
+def test_a_street_behind_a_private_street_is_restricted_too():
+    data = read_extract(CROSS + [node(6, 30, 10), node(7, 40, 10), way(13, [2, 6], highway="residential", name="Private Way", access="private"),
+                                 way(14, [6, 7], highway="residential", name="Public Close")])
+    assert restricted(data) == [(13, 2, 6), (14, 6, 7)]
+
+
+def test_a_private_street_between_two_roads_keeps_both_ends():
+    data = read_extract(CROSS + [way(13, [4, 2], highway="residential", name="Private Way", access="private")])
+    assert restricted(data) == [(13, 4, 2)] and not data.closed
+    assert not [r for r in build_graph(CROSS + [way(13, [4, 2], highway="residential", access="private")]).roads if r.way == 13]
+
+
+def test_a_street_that_the_map_does_not_join_is_not_restricted():
+    apart = [node(6, 60, 10), node(7, 70, 10), way(13, [6, 7], highway="residential", name="Island Close")]
+    assert restricted(read_extract(CROSS + apart)) == []
+
+
+# ------------------------------------------------------------------ connectors
+LANES = CROSS + [node(6, 30, 10), node(7, 40, 10), node(8, 10, 30), way(13, [2, 6], highway="service"),
+                 way(14, [6, 7], highway="residential", name="Island Close"), way(15, [4, 8], highway="service")]
+
+
+def test_a_service_road_that_joins_a_street_is_a_connector():
+    roads = read_extract(LANES).graph.roads
+    assert {r.way: (r.connector, r.on_map) for r in roads if r.highway == "service"} == {13: (True, True), 15: (False, False)}
+    assert not any(r.restricted for r in roads)
+
+
+def test_a_connector_with_a_gate_makes_the_street_restricted():
+    gate = [node(9, 25, 10, barrier="gate"), way(13, [2, 9, 6], highway="service")]
+    data = read_extract([e for e in LANES if (e["type"], e["id"]) != ("way", 13)] + gate)
+    assert [r.connector for r in data.graph.roads if r.way == 13] == [True, True] and restricted(data) == [(13, 9, 6), (14, 6, 7)]
+    gate[0] = node(9, 25, 10, barrier="bollard")
+    data = read_extract([e for e in LANES if (e["type"], e["id"]) != ("way", 13)] + gate)
+    assert not any(r.connector for r in data.graph.roads)
+
+
+def test_connectors_go_through_several_lanes_and_take_the_shortest_way():
+    data = read_extract(CROSS + [node(6, 25, 10), node(7, 40, 10), node(8, 50, 10), node(9, 30, 40), way(13, [2, 6], highway="service"),
+                                 way(14, [6, 7], highway="service"), way(15, [2, 9, 7], highway="service"),
+                                 way(16, [7, 8], highway="residential", name="Island Close")])
+    assert {r.way for r in data.graph.roads if r.connector} == {13, 14}
+
+
+def test_a_private_service_road_is_a_connector_only_where_nothing_else_joins_a_street():
+    street = [node(6, 30, 10), node(7, 40, 10), way(14, [6, 7], highway="residential", name="Public Close")]
+    private = way(13, [2, 6], highway="service", access="private")
+    data = read_extract(CROSS + street + [private])
+    assert [r.way for r in data.graph.roads if r.connector] == [13] and restricted(data) == [(13, 2, 6), (14, 6, 7)]
+    around = [node(8, 30, 40), way(15, [2, 8, 6], highway="service")]          # longer, but open to all
+    data = read_extract(CROSS + street + [private] + around)
+    assert {r.way for r in data.graph.roads if r.connector} == {15} and restricted(data) == []
+    assert data.graph == read_extract(CROSS + street + around).graph          # the private one splits no other road
+    assert not any(r.connector for r in read_extract(CROSS + street + [way(13, [2, 6], highway="service", service="driveway")]).graph.roads)
+
+
+def test_a_connector_is_not_longer_than_its_reach():
+    def joined(metres):
+        x = 20 + metres / 10
+        data = read_extract(CROSS + [node(6, x, 10), node(7, x + 10, 10), way(13, [2, 6], highway="service"),
+                                     way(14, [6, 7], highway="residential", name="Far Close")])
+        return any(r.connector for r in data.graph.roads)
+    assert joined(950) and not joined(1050)
+
+
+# ------------------------------------------------------------------ turn restrictions
+def restriction(word, source="w10", via="n5", target="w12", **tags):
+    return rel(1, [(source, "from"), (via, "via"), (target, "to")], type="restriction", restriction=word, **tags)
+
+
+def test_a_way_that_runs_through_the_junction_is_banned_on_the_side_the_word_means():
+    left, right = (read_extract(CROSS + [restriction(w)]) for w in ("no_left_turn", "no_right_turn"))
+    assert [(b.source, b.node, b.target) for b in left.rules] == [(piece(left, 10), 5, piece(left, 12, 4))]     # going east, north is left
+    assert [(b.target, b.word, b.relation) for b in right.rules] == [(piece(right, 12, 3), "no_right_turn", 1)]
+
+
+def test_only_bans_the_other_ways_out():
+    data = read_extract(CROSS + [restriction("only_straight_on", target="w11")])
+    assert [b.target for b in data.rules] == [piece(data, 12, 3), piece(data, 12, 4)]
+
+
+def test_only_does_not_ban_what_a_oneway_road_forbids():
+    into = [node(6, 20, 0), way(13, [6, 5], highway="residential", name="Inward Road", oneway="yes")]
+    data = read_extract(CROSS + into + [restriction("only_straight_on", target="w11")])
+    assert piece(data, 13) not in {b.target for b in data.rules} and len(data.rules) == 2
+
+
+def test_a_u_turn_on_the_same_road():
+    data = read_extract(CROSS + [restriction("no_u_turn", target="w10")])
+    assert [(b.source, b.target) for b in data.rules] == [(piece(data, 10),) * 2]
+
+
+def test_no_entry_from_two_roads():
+    data = read_extract(CROSS + [rel(1, [("w10", "from"), ("w11", "from"), ("n5", "via"), ("w13", "to")], type="restriction", restriction="no_entry"),
+                                 node(6, 20, 20), way(13, [5, 6], highway="residential", name="Side Road")])
+    assert [(b.source, b.target) for b in data.rules] == [(piece(data, 10), piece(data, 13)), (piece(data, 11), piece(data, 13))]
+
+
+def test_the_word_for_cars_counts():
+    word = lambda **tags: restriction_word({k.replace("__", ":"): v for k, v in tags.items()})
+    assert word(restriction="no_left_turn", restriction__motorcar="no_right_turn") == ("no_right_turn", "")
+    assert word(restriction__hgv="no_left_turn")[1] == "not for cars"
+    assert word(restriction__conditional="no_left_turn @ (Mo-Fr)")[1] == "conditional"
+    assert word(restriction="no_left_turn", **{"except": "bus; motorcar"})[1] == "cars are excepted"
+    assert word(restriction="no_left_turn", **{"except": "motor_vehicle"})[1] == "cars are excepted"
+    assert word(restriction="no_left_turn", hour_on="07:00")[1] == "at certain hours"
+    assert word(restriction="no_dancing")[0] is None
+
+
+@pytest.mark.parametrize("relation, reason", [
+    (restriction("no_left_turn", source="w99"), "starts from is not on the map"), (restriction("no_left_turn", target="w99"), "leads to is not on the map"),
+    (restriction("no_left_turn", source="w12", target="w10"), "runs through the junction"), (restriction("no_left_turn", via="n1"), "no road that can be driven"),
+    (restriction("no_left_turn", via="n3"), "no road that leads to the junction"),
+    (rel(1, [("w10", "from"), ("w12", "to")], type="restriction", restriction="no_left_turn"), "a member is missing")])
+def test_relations_that_ban_nothing_are_listed(relation, reason):
+    data = read_extract(CROSS + [relation])
+    assert not data.rules and len(data.rules_left_out) == 1 and reason in data.rules_left_out[0][1]
+
+
+SIDE = CROSS + [node(6, 20, 20), node(7, 30, 10), way(13, [2, 6], highway="residential", name="Side Road"),
+                way(14, [2, 7], highway="residential", name="Far Road")]
+
+
+def test_a_ban_over_a_way_names_the_roads_between():
+    data = read_extract(SIDE + [restriction("no_u_turn", via="w11", target="w13")])
+    assert data.rules == ((piece(data, 10), 5, piece(data, 13), (piece(data, 11),), "no_u_turn", 1),)
+    data = read_extract(SIDE + [restriction("only_straight_on", via="w11", target="w14")])
+    assert [(b.source, b.via, b.target) for b in data.rules] == [(piece(data, 10), (piece(data, 11),), piece(data, 13))]
+
+
+def test_a_ban_over_a_way_in_several_pieces():
+    split = [node(8, 15, 10), node(9, 15, 0), way(11, [5, 8, 2], highway="residential", name="East Road"),
+             way(15, [8, 9], highway="residential", name="Between")]
+    data = read_extract([e for e in SIDE if (e["type"], e["id"]) != ("way", 11)] + split + [restriction("no_left_turn", via="w11", target="w13")])
+    assert [b.via for b in data.rules] == [(piece(data, 11, 5), piece(data, 11, 2))]
+
+
+def test_a_restriction_may_split_a_way_where_no_road_meets():
+    data = read_extract([node(1, 0, 0), node(2, 10, 0), node(3, 20, 0), way(1, [1, 2, 3], highway="residential", name="Long Road"),
+                         rel(1, [("w1", "from"), ("n2", "via"), ("w1", "to")], type="restriction", restriction="no_u_turn")])
+    assert [(r.start, r.end) for r in data.graph.roads] == [(1, 2), (2, 3)]
+    assert data.rules == () and "runs through" in data.rules_left_out[0][1]

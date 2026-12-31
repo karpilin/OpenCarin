@@ -1,0 +1,529 @@
+"""What a car may not do, read from OpenStreetMap: barriers, private streets and turn restrictions on the road graph.
+
+Whom a road or a barrier lets pass is said by the most special tag that is there: motorcar, motor_vehicle, vehicle, access
+(`car_access`).
+
+Barriers (`verdict`, `judge_barriers`). A barrier is a node with a `barrier` tag on a road:
+
+    tags                                                          verdict
+    cars no, agricultural, forestry, emergency, bus ...           BLOCKED
+    cars private, permit, customers, residents, delivery ...      PRIVATE
+    cars destination                                              GATE
+    cars yes, permissive, designated ...                          OPEN
+    nothing about cars: locked=yes                                PRIVATE
+                        bollard with a maxwidth                   OPEN
+                        rising bollard                            GATE
+                        bollard, block, chain, stile, fence ...   BLOCKED
+                        gate, lift_gate, swing_gate, yes ...      GATE
+                        height_restrictor, kerb, cattle_grid ...  OPEN
+
+BLOCKED always closes the road at the node. PRIVATE and GATE close it where the road goes on at both sides, that is, where
+both sides can be reached without the barrier; otherwise the barrier is the way into the street behind it.
+
+Restricted roads (`mark_restricted`). A private street is a destination and no way through; so is a local road that is
+reached only over private streets or through gates. They get `Road.restricted`. The whole group is marked and not only the
+road with the tag: run in the emulator, the V32 software does not enter a street of an ordinary class that lies behind a
+restricted one.
+
+Connectors (`mark_connectors`). Service roads without a name are not on the disc. Where one is all that joins a street to
+the rest of the map it gets `Road.connector` and goes on it. A private one (`private_lane`) is taken only where no other does,
+and is a restricted road then. Connectors must be marked before restricted roads.
+
+Turn restrictions (`read_bans`). Every relation type=restriction becomes `Ban`s between pieces of the graph; `only_*` is a
+ban of every other way out. A relation that gives no ban is returned with the reason.
+
+On the disc (`place_rules`). Bans and closed barriers become entries of section 10 of the street tiles. A segment owns the
+entries for what must not follow it: the target segment and a flag, 0 / 1 for a ban where the owner is left at its start /
+end node, 2 / 3 for a passage that is closed there. A target that does not touch the owner is forbidden over the short roads
+in between, which have junction type 9 for that. This is how the GB CD 21462 stores them. Run in the emulator, the V32
+software plans its routes around both kinds, also when the target is in another tile.
+
+One-way roads are in the graph itself (`Road.oneway`). Restrictions for certain hours are not read.
+"""
+from __future__ import annotations
+
+import heapq
+import math
+import re
+from collections import Counter, defaultdict
+from dataclasses import replace
+from typing import AbstractSet, Collection, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+
+from carin.parser.cf1.tile00 import Seg
+
+from .graph import Joined, LonLat, Plane, Road, Tags, drivable, road_kind
+from .streets import AGAINST_FLOW, WITH_FLOW, Key, Point, StreetTile, TileGrid, snap
+
+# ------------------------------------------------------------------ who may pass
+SHUT, PERMIT, DESTINATION, FREE = "shut", "permit", "destination", "free"
+CAR_KEYS = ("motorcar", "motor_vehicle", "vehicle", "access")         # the most special one first
+SHUT_WORDS = frozenset(("no", "agricultural", "forestry", "emergency", "bus", "psv", "hgv", "bicycle", "foot"))
+PERMIT_WORDS = frozenset(("private", "permit", "customers", "delivery", "residents", "residential", "employees", "key",
+                          "military"))
+
+
+def car_access(tags: Tags) -> Optional[str]:
+    """What the tags say about cars: SHUT, PERMIT (some may), DESTINATION, FREE; None when they say nothing. Of several words
+    (`agricultural;private`) the one that lets most cars pass counts; a word that is not known is FREE."""
+    value = next((tags[k] for k in CAR_KEYS if k in tags), None)
+    if value is None:
+        return None
+    words = {SHUT if w in SHUT_WORDS else PERMIT if w in PERMIT_WORDS else DESTINATION if w == "destination" else FREE
+             for w in re.split(r"\s*;\s*", value.strip())}
+    return next(w for w in (FREE, DESTINATION, PERMIT, SHUT) if w in words)
+
+
+def restricted_way(tags: Tags) -> bool:
+    """A way that is a destination only."""
+    return car_access(tags) in (PERMIT, DESTINATION)
+
+
+def for_cars(tags: Tags) -> bool:
+    """The roads of the full map: those of `graph.drivable`, and private streets, except private service roads without a name."""
+    if not road_kind(tags) or car_access(tags) == SHUT:
+        return False
+    return drivable(tags) or (restricted_way(tags) and (tags["highway"] != "service" or bool(tags.get("name"))))
+
+
+def private_lane(tags: Tags) -> bool:
+    """A private service road without a name: on the map only as a connector."""
+    return road_kind(tags) and restricted_way(tags) and not for_cars(tags)
+
+
+# ------------------------------------------------------------------ barriers
+BLOCKED, PRIVATE, GATE, OPEN = "blocked", "private", "gate", "open"
+CAR_PROOF = frozenset((                                               # no car passes, when nothing is said about cars
+    "bollard", "block", "concrete_block", "jersey_barrier", "log", "debris", "boulder", "planter", "chain", "bar", "fence",
+    "wall", "hedge", "barrier_board", "wedge", "tank_trap", "bus_trap", "sump_buster", "cycle_barrier",
+    "motorcycle_barrier", "kissing_gate", "wicket_gate", "stile", "horse_stile", "turnstile", "full-height_turnstile",
+    "pedestrian only"))
+CAR_GATES = frozenset(("gate", "lift_gate", "swing_gate", "sliding_gate", "sliding_beam", "hampshire_gate", "wire_gate", "yes"))
+
+
+def verdict(tags: Tags) -> str:
+    """What a barrier node means for a car: BLOCKED, PRIVATE, GATE (for those who go to a place behind it, or a gate and no word
+    who may pass) or OPEN."""
+    kind = tags.get("barrier", "no")
+    if kind == "no":
+        return OPEN
+    cars = car_access(tags)
+    if cars is not None:
+        return {SHUT: BLOCKED, PERMIT: PRIVATE, DESTINATION: GATE, FREE: OPEN}[cars]
+    if tags.get("locked") == "yes":
+        return PRIVATE
+    if kind == "bollard" and tags.get("bollard") == "rising":
+        return GATE
+    if kind == "bollard" and ("maxwidth" in tags or "maxwidth:physical" in tags):
+        return OPEN                                                   # a width restriction lets cars pass
+    return BLOCKED if kind in CAR_PROOF else GATE if kind in CAR_GATES else OPEN
+
+
+# what was done with a barrier; the first two close the road
+CLOSED_BLOCKED, CLOSED_THROUGH = "blocked", "through road"
+WAY_IN, ROAD_END, PASSABLE, OFF_MAP = "way in", "end of road", "open", "not on the map"
+
+
+class Barrier(NamedTuple):
+    node: int                          # OSM node id; an end of every road that has it, unless the verdict is OPEN
+    position: LonLat
+    kind: str                          # value of `barrier`
+    verdict: str
+    outcome: str
+    ways: Tuple[int, ...]              # OSM way ids
+
+    @property
+    def closed(self) -> bool:
+        return self.outcome in (CLOSED_BLOCKED, CLOSED_THROUGH)
+
+
+End = Tuple[int, int]                  # a node, and -1, or the index of the road at a node that cannot be passed
+
+
+def _ends(roads: Sequence[Road], shut: AbstractSet[int]) -> List[Tuple[End, End]]:
+    """The two ends of every road; at a node of `shut` each road has an end of its own."""
+    return [((r.start, i if r.start in shut else -1), (r.end, i if r.end in shut else -1)) for i, r in enumerate(roads)]
+
+
+def _groups(ends: Sequence[Tuple[End, End]], members: Iterable[int]) -> Joined:
+    net = Joined()
+    for i in members:
+        net.join(*ends[i])
+    return net
+
+
+def judge_barriers(roads: Sequence[Road], barriers: Mapping[int, Tuple[LonLat, Tags, Collection[int]]]) -> List[Barrier]:
+    """What is done with every barrier. `roads` are split at the barriers that are not OPEN and have their marks
+    (`mark_connectors`, `mark_restricted`); `barriers` gives position, tags and way ids by node.
+
+    A GATE is taken for a way in before a PRIVATE one, then the lowest node id. So of several gates into an area that is not
+    restricted (one with a main road in it) one stays a way in and the others close.
+    """
+    verdicts = {n: verdict(tags) for n, (_, tags, _) in barriers.items()}
+    shut = {n for n, v in verdicts.items() if v != OPEN}
+    ends = _ends(roads, shut)
+    sides: Dict[int, List[int]] = defaultdict(list)
+    for i, r in enumerate(roads):
+        if r.on_map:
+            for n in {r.start, r.end} & shut:
+                sides[n].append(i)
+    net = _groups(ends, (i for i, r in enumerate(roads) if r.on_map and not r.restricted))
+    mapped = {r.way for r in roads if r.on_map}
+
+    def outcome(n: int) -> str:
+        v, here = verdicts[n], sides[n]
+        if not mapped.intersection(barriers[n][2]):
+            return OFF_MAP
+        if v == OPEN:
+            return PASSABLE
+        if len(here) < 2:
+            return ROAD_END
+        if v == BLOCKED:
+            return CLOSED_BLOCKED
+        if any(roads[i].restricted for i in here):
+            return WAY_IN
+        if len({net.top((n, i)) for i in here}) == 1:
+            return CLOSED_THROUGH
+        for i in here[1:]:
+            net.join((n, here[0]), (n, i))
+        return WAY_IN
+
+    order = sorted(barriers, key=lambda n: ((OPEN, BLOCKED, GATE, PRIVATE).index(verdicts[n]), n))
+    return [Barrier(n, barriers[n][0], barriers[n][1]["barrier"], verdicts[n], outcome(n), tuple(sorted(barriers[n][2])))
+            for n in order]
+
+
+# ------------------------------------------------------------------ connectors
+CONNECTOR_REACH = 1000.0               # metres
+
+
+def mark_connectors(roads: Sequence[Road], blocked: AbstractSet[int], plane: Plane, reach: float = CONNECTOR_REACH,
+                    avoid: Collection[int] = ()) -> List[Road]:
+    """The roads, with `connector` set on the unnamed service roads of the shortest way from every separate group of streets
+    towards the largest group. No way leads through a node of `blocked` or over an OSM way of `avoid`. One-way directions are
+    not looked at."""
+    ends = _ends(roads, blocked)
+    streets = [i for i, r in enumerate(roads) if r.on_map]
+    if not streets:
+        return list(roads)
+    net = _groups(ends, streets)
+    nodes = sorted({e for i in streets for e in ends[i]})
+    lanes: Dict[End, List[Tuple[End, int, float]]] = defaultdict(list)
+    for i, r in enumerate(roads):
+        if not r.on_map and r.way not in avoid:
+            a, b = ends[i]
+            metres = plane.length(r.points)
+            lanes[a].append((b, i, metres))
+            lanes[b].append((a, i, metres))
+
+    def way_out(group: End) -> Optional[Tuple[End, Tuple[int, ...]]]:
+        """The nearest street of another group, and the lanes that lead to it."""
+        home = net.top(group)
+        heap: List[Tuple[float, End, Tuple[int, ...]]] = [(0.0, n, ()) for n in nodes if net.top(n) == home]
+        on_street, seen = set(nodes), set()
+        while heap:
+            metres, n, path = heapq.heappop(heap)
+            if n in seen:
+                continue
+            seen.add(n)
+            if n in on_street and net.top(n) != home:
+                return n, path
+            for m, i, more in lanes[n]:
+                if metres + more <= reach:
+                    heapq.heappush(heap, (metres + more, m, path + (i,)))
+        return None
+
+    size = Counter(net.top(ends[i][0]) for i in streets)
+    main, *others = sorted(size, key=lambda t: (-size[t], t))
+    marked: Set[int] = set()
+    for group in others:
+        while net.top(group) != net.top(main):
+            found = way_out(group)
+            if found is None:
+                break
+            net.join(group, found[0])
+            marked.update(found[1])
+    return [replace(r, connector=True) if i in marked else r for i, r in enumerate(roads)]
+
+
+# ------------------------------------------------------------------ restricted roads
+LOCAL = frozenset(("unclassified", "residential", "living_street", "road", "service"))
+
+
+def mark_restricted(roads: Sequence[Road], tags_of_way: Mapping[int, Tags], verdicts: Mapping[int, str]) -> List[Road]:
+    """The roads of the map, with `restricted` set on private streets and on what is reached only over them or through gates.
+    `verdicts` has the barrier nodes that are not OPEN. An area behind a gate that has a main road in it is left alone."""
+    mapped = [i for i, r in enumerate(roads) if r.on_map]
+    marked = {i for i in mapped if restricted_way(tags_of_way[roads[i].way])}
+    free = [i for i in mapped if i not in marked]
+    if free:
+        ends = _ends(roads, set(verdicts))
+        net = _groups(ends, free)
+        part = {i: net.top(ends[i][0]) for i in free}
+        size = Counter(part.values())
+        main = min(size, key=lambda t: (-size[t], t))
+        ends = _ends(roads, {n for n, v in verdicts.items() if v == BLOCKED})
+        whole = _groups(ends, mapped)
+        centre = whole.top(ends[next(i for i in free if part[i] == main)][0])
+        with_main_road = {part[i] for i in free if roads[i].highway not in LOCAL}
+        marked |= {i for i in free if part[i] != main and part[i] not in with_main_road and whole.top(ends[i][0]) == centre}
+    return [replace(r, restricted=True) if i in marked else r for i, r in enumerate(roads)]
+
+
+# ------------------------------------------------------------------ turn restrictions
+class Ban(NamedTuple):
+    """A forbidden way from one piece of road into another. `source`, `target` and `via` are indexes into the roads."""
+    source: int
+    node: int                          # OSM node id where `source` is left
+    target: int
+    via: Tuple[int, ...] = ()          # the pieces driven in between; only the whole chain is forbidden
+    word: str = ""                     # no_left_turn ...
+    relation: int = 0
+
+
+RESTRICTION_KEYS = ("restriction:motorcar", "restriction:motor_vehicle", "restriction")
+WORDS = re.compile(r"(no|only)_((left|right|u)_turn|straight_on)|no_entry|no_exit")
+ANGLES = {"left_turn": 90, "right_turn": -90, "straight_on": 0, "u_turn": 180}
+HOURS = ("day_on", "day_off", "hour_on", "hour_off")
+MOST_BETWEEN = 6                       # pieces of a way between the two roads of a ban
+
+
+def restriction_word(tags: Tags) -> Tuple[Optional[str], str]:
+    """(the restriction for a private car, or None and the reason)."""
+    value = next((tags[k] for k in RESTRICTION_KEYS if k in tags), None)
+    if value is None:
+        return None, "conditional" if any(k.endswith(":conditional") for k in tags) else "not for cars"
+    if {"motorcar", "motor_vehicle"} & set(re.split(r"\s*;\s*", tags.get("except", ""))):
+        return None, "cars are excepted"
+    if any(k in tags for k in HOURS):
+        return None, "at certain hours"
+    if not WORDS.fullmatch(value):
+        return None, f"unknown word {value!r}"
+    return value, ""
+
+
+class _Bans:
+    """Finds the pieces a relation means. Only roads of the map take part."""
+
+    def __init__(self, roads: Sequence[Road], plane: Plane):
+        self.roads, self.plane = roads, plane
+        self.at: Dict[int, List[int]] = defaultdict(list)
+        self.of_way: Dict[int, List[int]] = defaultdict(list)
+        for i, r in enumerate(roads):
+            if r.on_map:
+                self.of_way[r.way].append(i)
+                for n in {r.start, r.end}:
+                    self.at[n].append(i)
+
+    def heading(self, i: int, node: int) -> float:
+        """Direction in degrees in which road i leaves the node."""
+        points = self.roads[i].points if self.roads[i].start == node else self.roads[i].points[::-1]
+        (x0, y0), (x1, y1) = map(self.plane, points[:2])
+        return math.degrees(math.atan2(y1 - y0, x1 - x0))
+
+    def meant(self, found: List[int], source: int, node: int, word: str) -> List[int]:
+        """Of the pieces of one way that runs through the junction, the one in the direction of the word."""
+        want = ANGLES.get(word.split("_", 1)[1])
+        if len(found) < 2 or want is None:
+            return found
+        ahead = self.heading(source, node) + 180
+        return [min(found, key=lambda i: abs((self.heading(i, node) - ahead - want + 180) % 360 - 180))]
+
+    def targets(self, ways: Sequence[int], source: int, node: int, word: str, not_these: Collection[int] = ()) -> List[int]:
+        """The roads that must not be taken at the node, by someone who came over `source`."""
+        def out(i: int) -> bool:
+            return self.roads[i].leaves(node) and i not in not_these
+
+        named = [i for w in ways for i in self.meant(
+            [i for i in self.of_way.get(w, ()) if i in self.at[node] and out(i) and (i != source or word == "no_u_turn")],
+            source, node, word)]
+        if not word.startswith("only_") or not named:                 # when the one allowed way is not there, nothing is forbidden
+            return named
+        return [i for i in self.at[node] if out(i) and i not in named and i != source]
+
+    def over_node(self, came: Sequence[int], node: int, to: Sequence[int], word: str, relation: int) -> Tuple[List[Ban], str]:
+        bans, reason = [], "it starts on no road that leads to the junction"
+        for way in came:
+            source = [i for i in self.of_way.get(way, ()) if i in self.at[node] and self.roads[i].arrives(node)]
+            if len(source) == 1:
+                bans += [Ban(source[0], node, i, (), word, relation) for i in self.targets(to, source[0], node, word)]
+                reason = "it leads to no road that can be driven from the junction"
+            elif source:
+                reason = "the way it starts from runs through the junction"
+        return bans, reason
+
+    def over_ways(self, came: Sequence[int], via: Sequence[int], to: Sequence[int], word: str, relation: int) -> Tuple[List[Ban], str]:
+        """Over the fewest pieces of the via ways that lead there."""
+        inside = {i for w in via for i in self.of_way.get(w, ())}
+        paths = [(s, n, n, ()) for w in came for s in self.of_way.get(w, ()) for n in (self.roads[s].start, self.roads[s].end)
+                 if self.roads[s].arrives(n)]
+        for _ in range(MOST_BETWEEN + 1):
+            bans, further = [], []
+            for source, first, here, chain in paths:
+                if chain:
+                    bans += [Ban(source, first, i, chain, word, relation)
+                             for i in self.targets(to, chain[-1], here, word, inside | {source} if word != "no_u_turn" else inside)]
+                for i in self.at[here]:
+                    if i in inside and i not in chain and i != source and self.roads[i].leaves(here):
+                        r = self.roads[i]
+                        further.append((source, first, r.end if r.start == here else r.start, chain + (i,)))
+            if bans:
+                return bans, ""
+            paths = further
+        return [], "the chain of its ways cannot be driven on the map"
+
+
+def read_bans(relations: Iterable[dict], roads: Sequence[Road], plane: Plane) -> Tuple[List[Ban], List[Tuple[int, str]]]:
+    """The bans of the restriction relations, and (relation id, reason) for each that gave none."""
+    finder = _Bans(roads, plane)
+    bans: List[Ban] = []
+    left_out: List[Tuple[int, str]] = []
+    for rel in sorted(relations, key=lambda r: r["id"]):
+        word, reason = restriction_word(rel.get("tags", {}))
+        role: Dict[Tuple[str, str], List[int]] = defaultdict(list)
+        for m in rel.get("members", ()):
+            role[m["role"], m["type"]].append(m["ref"])
+        came, to, nodes, ways = role["from", "way"], role["to", "way"], role["via", "node"], role["via", "way"]
+        found: List[Ban] = []
+        if word is None:
+            pass
+        elif not came or not to or len(nodes) + bool(ways) != 1:
+            reason = "a member is missing"
+        elif not any(finder.of_way.get(w) for w in came):
+            reason = "the road it starts from is not on the map"
+        elif not any(finder.of_way.get(w) for w in to):
+            reason = "the road it leads to is not on the map"
+        elif nodes:
+            found, reason = finder.over_node(came, nodes[0], to, word, rel["id"])
+        else:
+            found, reason = finder.over_ways(came, ways, to, word, rel["id"])
+        bans += found
+        if not found:
+            left_out.append((rel["id"], reason))
+    return bans, left_out
+
+
+# ------------------------------------------------------------------ on the disc
+START, END, PHYSICAL = 0, 1, 2         # section 10 flag: the end at which the owner is left; + 2 for a closed passage
+INSIDE_JUNCTION = 0x29                 # junction byte +0x11 of a road between the owner of a ban and its target
+MOST_ENTRIES = 8                       # per end of a segment, the length of the list in which the V32 software collects them
+LONGEST_BETWEEN = 150                  # metres from the owner to a target that it does not touch
+
+
+class Placed(NamedTuple):
+    bans: int                          # entries of section 10 for turns
+    closed: int                        # and for closed passages
+    left_out: Tuple[Tuple[str, str], ...]      # ("r123" or "n123", reason), one for each entry that is not there
+
+
+class _Stop(NamedTuple):
+    """An end of a segment."""
+    key: Key
+    segment: Seg
+    end: int                           # START or END
+    road: Road
+
+    def _runs(self, bit: int) -> bool:
+        return self.segment.raw[0x0B] & (WITH_FLOW | AGAINST_FLOW) in (0, bit)
+
+    @property
+    def leaves(self) -> bool:
+        """The segment can be driven away from this end."""
+        return self._runs(WITH_FLOW if self.end == START else AGAINST_FLOW)
+
+    @property
+    def arrives(self) -> bool:
+        return self._runs(AGAINST_FLOW if self.end == START else WITH_FLOW)
+
+
+class _Net:
+    """The segments of all tiles, by the points where they end."""
+
+    def __init__(self, tiles: Mapping[Key, StreetTile], grid: TileGrid):
+        self.grid = grid
+        w, h = grid.steps
+        self.at: Dict[Point, List[_Stop]] = defaultdict(list)
+        self.other: Dict[Tuple[int, int], Tuple[Point, _Stop]] = {}        # (id of the segment, end) -> its other end
+        for key, street in tiles.items():
+            for s, road in zip(street.tile.segs, street.roads):
+                stops = [((key[0] * w + n.u, key[1] * h + n.v), _Stop(key, s, end, road)) for end, n in ((START, s.a), (END, s.b))]
+                for (point, stop), there in zip(stops, stops[::-1]):
+                    self.at[point].append(stop)
+                    self.other[id(s), stop.end] = there
+
+    def point(self, road: Road, node: int) -> Point:
+        return snap(road.points[0] if road.start == node else road.points[-1], self.grid)
+
+    def meet(self, road: Road, node: int) -> List[_Stop]:
+        """The ends of the road's segments at one of its nodes: one, when the road is on the disc and no loop."""
+        return [s for s in self.at.get(self.point(road, node), ()) if s.road.key == road.key]
+
+    def along(self, road: Road, node: int) -> Optional[List[Seg]]:
+        """The segments of a road from one of its nodes to the other one; None when they are not all on the disc."""
+        here, goal = self.point(road, node), self.point(road, road.end if road.start == node else road.start)
+        out: List[Seg] = []
+        while here != goal:
+            stop = next((s for s in self.at.get(here, ()) if s.road.key == road.key and not any(s.segment is o for o in out)), None)
+            if stop is None:
+                return None
+            out.append(stop.segment)
+            here, _ = self.other[id(stop.segment), stop.end]
+        return out
+
+
+def _add_entry(owner: _Stop, target: _Stop, kind: int) -> str:
+    """Why the entry cannot be written, or nothing. An entry that is there already for the same way is enough."""
+    entries = [t for t in owner.segment.turns if t[2] & 1 == owner.end]
+    if any(t[1] is target.segment for t in entries):
+        return ""
+    if len(entries) >= MOST_ENTRIES:
+        return f"more than {MOST_ENTRIES} entries at one end of a road"
+    owner.segment.turns.append([target.key, target.segment, owner.end | kind])
+    return ""
+
+
+def _place_ban(net: _Net, roads: Sequence[Road], ban: Ban) -> str:
+    """Why the ban cannot be written, or nothing."""
+    owners = [s for s in net.meet(roads[ban.source], ban.node) if s.arrives]
+    node, between = ban.node, []
+    for i in ban.via:
+        segments = net.along(roads[i], node)
+        if segments is None:
+            return "a road in between is not in the tiles"
+        between += segments
+        node = roads[i].end if roads[i].start == node else roads[i].start
+    targets = [s for s in net.meet(roads[ban.target], node) if s.leaves]
+    if len(owners) != 1 or len(targets) != 1:
+        return "a road is not in the tiles, or is a loop"
+    if any(s.raw[0x11] & 15 not in (0, INSIDE_JUNCTION & 15) for s in between):
+        return "it leads over a roundabout"
+    if len(between) > MOST_BETWEEN or sum(s.u16(0x0C) for s in between) > LONGEST_BETWEEN:
+        return "the two roads are too far apart"
+    reason = _add_entry(owners[0], targets[0], 0)
+    if not reason:
+        for s in between:
+            s.raw[0x11] = INSIDE_JUNCTION
+    return reason
+
+
+def place_rules(tiles: Mapping[Key, StreetTile], grid: TileGrid, roads: Sequence[Road], bans: Iterable[Ban],
+                closed: Mapping[int, LonLat]) -> Placed:
+    """Write bans between `roads`, the ones the tiles were made from, and the closed nodes into the tiles. Their sizes change, so
+    this comes before sectors are given out; `streets.link_street_tiles` completes the entries.
+
+    At a closed node there is an entry each way between any two roads that end there."""
+    net = _Net(tiles, grid)
+    left_out: List[Tuple[str, str]] = []
+
+    def entries() -> int:
+        return sum(len(s.turns) for street in tiles.values() for s in street.tile.segs)
+
+    for node, position in sorted(closed.items()):
+        here = [s for s in net.at.get(snap(position, grid), ()) if node in (s.road.start, s.road.end)]
+        reasons = [_add_entry(s, t, PHYSICAL) for s in here for t in here if t.segment is not s.segment]
+        left_out += [(f"n{node}", reason) for reason in reasons if reason]
+    walls = entries()
+    for ban in bans:
+        reason = _place_ban(net, roads, ban)
+        if reason:
+            left_out.append((f"r{ban.relation}", reason))
+    return Placed(entries() - walls, walls, tuple(left_out))
