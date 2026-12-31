@@ -1,0 +1,405 @@
+# Which OpenStreetMap objects become points of interest, and in which category of the navigation software.
+#
+# To change it, copy this file, edit the copy and build with
+#
+#     python tools/build_osm_disc.py ... --poi-table my_categories.toml
+#
+# The copy replaces this table, it is not added to it. A spelling mistake in a key is an error, not a silent omission.
+# The extract only has what the query asked for: put a new tag or value into the block "points of interest" of
+# tools/build_osm_disc.overpassql too, and fetch the extract again. Without that the category stays empty or has gaps, and nothing says so.
+#
+# The software has the categories, their names, their groups in the menus and their symbols; the disc only lists the codes.
+# So nothing but the codes of the CDs of 2013/14 can be used: 11 to 16, 20 to 26, 29 to 33, 35 to 59 and 61.
+#
+# A [[category]] has
+#   code           number of the category on the disc
+#   name           what the software calls it (English menus), for the reports of the builder; it is not written to the disc
+#   on             false leaves the category out
+#   tags           rules; an object that fits one of them is in the category. An object can be in several categories
+#   default_name   what an object without a name is called; the name of its street is put behind it
+#   branded        true: the brand is stored too (on the CDs these categories have brands)
+#   only_brand     only objects of this brand, by the tag `brand` or, where that is missing, by a word of the name
+#   one_per_ground true: an object without a name inside another one of the category is the same thing, mapped twice
+#   national       true, or rules like those of `tags`: these objects are in "Country information" too
+#
+# and a rule
+#   key, values    the tag and its values; without `values`, or with "*", any value but "no"
+#   named          false takes objects without a name or brand too; the category needs a default_name then (true if not given)
+#   with           tables of further tags; at least one of them has to fit
+#   unless         further tags of which none may fit
+#   min_area       only areas from this size on, in square metres
+#
+# An object tagged disused, abandoned, demolished or closed = yes, or shop=vacant, is in no category.
+
+dialling_code = "44"       # put before phone numbers that are written without a country
+
+# Category 48 is the centre of a town: the ring that the software draws on the map without being asked, and "CITY CENTRE" in the
+# menus. A place gets one when enough shops, restaurants and the like are near the middle of it. Run in the emulator, a ring
+# hides the symbols of other points under it, so there are fewer of them than places.
+[town_centres]
+code = 48
+name = "CITY CENTRE"
+on = true
+places = ["city", "town", "suburb", "village"]     # values of `place`, the most important first
+counted = [22, 23, 30, 44, 46, 47, 57]             # categories that make a centre
+least = 5                                          # so many of them
+within = 400                                       # within so many metres
+apart = 1200                                       # metres between two rings; the more important place keeps its own
+
+# ---------------------------------------------------------------- the car
+[[category]]
+code = 11
+name = "BMW SERVICE"       # other makes are never shown by the software
+on = true
+only_brand = "BMW"
+tags = [{ key = "shop", values = ["car"] }]
+
+[[category]]
+code = 12
+name = "PETROL STATIONS"
+on = true
+default_name = "petrol station"
+branded = true
+one_per_ground = true
+tags = [{ key = "amenity", values = ["fuel"], named = false }]
+
+[[category]]
+code = 13
+name = "CAR RENTAL"
+on = true
+branded = true
+tags = [
+    { key = "amenity", values = ["car_rental"] },
+    { key = "shop", values = ["car_rental"] },
+]
+
+[[category]]
+code = 14
+name = "PARKING"           # those that anybody may use, as far as the tags say so
+on = true
+default_name = "car park"
+branded = true
+one_per_ground = true
+tags = [
+    { key = "amenity", values = ["parking"], named = false, with = { name = ["*"], fee = ["yes"], access = ["yes", "public", "permissive"] }, unless = { park_ride = ["*"], parking = ["street_side", "lane", "on_kerb", "half_on_kerb", "shoulder"], access = ["private", "no", "customers", "permit", "residents", "employees", "staff", "delivery"] } },
+]
+
+[[category]]
+code = 15
+name = "CAR PARK + PUBLIC TRANSPORT"
+on = true
+default_name = "park and ride"
+tags = [
+    { key = "amenity", values = ["parking"], named = false, with = { park_ride = ["*"] }, unless = { access = ["private", "no", "customers", "permit", "residents", "employees", "staff", "delivery"] } },
+]
+
+[[category]]
+code = 16
+name = "REST AREAS"
+on = true
+tags = [{ key = "highway", values = ["services", "rest_area"] }]
+
+[[category]]
+code = 59
+name = "BMW MOTORCYCLE SERVICE"
+on = true
+only_brand = "BMW"
+tags = [{ key = "shop", values = ["motorcycle"] }]
+
+# Speed cameras. Off: the CDs have none, and the software has no such category. Run in the emulator, it calls code 28 "MILITARY
+# BASE", shows a tank on the map once that list was opened, and says nothing on the way past; all it does is list them and lead to
+# them (FW-0112). Besides, OpenStreetMap knows only some of the cameras, and some countries forbid drivers such data.
+[[category]]
+code = 28
+name = "MILITARY BASE"
+on = false
+default_name = "speed camera"
+tags = [{ key = "highway", values = ["speed_camera"], named = false }]
+
+# ---------------------------------------------------------------- travel
+[[category]]
+code = 51
+name = "RAILWAY STATION"
+on = true
+tags = [{ key = "railway", values = ["station", "halt"] }]
+
+[[category]]
+code = 52
+name = "AIRPORTS"
+on = true
+national = true
+tags = [{ key = "aeroway", values = ["aerodrome", "terminal"] }]
+
+[[category]]
+code = 53
+name = "FERRIES"
+on = true
+national = true
+tags = [{ key = "amenity", values = ["ferry_terminal"] }]
+
+[[category]]
+code = 54
+name = "BUS STATIONS"
+on = true
+tags = [{ key = "amenity", values = ["bus_station"] }]
+
+[[category]]
+code = 55
+name = "MARINAS"
+on = true
+tags = [{ key = "leisure", values = ["marina"] }]
+
+[[category]]
+code = 58
+name = "BORDER CROSSINGS"
+on = true
+national = true
+tags = [{ key = "barrier", values = ["border_control"] }]
+
+# ---------------------------------------------------------------- eating, sleeping, going out
+[[category]]
+code = 21
+name = "HOTELS"
+on = true
+branded = true
+tags = [{ key = "tourism", values = ["hotel", "motel", "guest_house", "hostel", "bed_and_breakfast", "apartment"] }]
+
+[[category]]
+code = 22
+name = "RESTAURANTS"
+on = true
+branded = true
+tags = [{ key = "amenity", values = ["restaurant", "fast_food", "cafe", "food_court", "ice_cream"] }]
+
+[[category]]
+code = 33
+name = "THEATRES"
+on = true
+tags = [
+    { key = "amenity", values = ["theatre", "arts_centre", "concert_hall"] },
+    { key = "building", values = ["theatre"] },
+]
+
+[[category]]
+code = 49
+name = "CINEMAS"
+on = true
+branded = true
+tags = [{ key = "amenity", values = ["cinema"] }]
+
+[[category]]
+code = 57
+name = "ENTERTAINMENT"     # pubs and clubs
+on = true
+tags = [{ key = "amenity", values = ["pub", "bar", "nightclub", "casino", "biergarten"] }]
+
+# ---------------------------------------------------------------- sights and leisure
+[[category]]
+code = 20
+name = "PLACES OF INTEREST"
+on = true
+national = [{ key = "wikidata" }, { key = "wikipedia" }]
+tags = [{ key = "tourism", values = ["attraction", "zoo", "aquarium"] }]
+
+[[category]]
+code = 31
+name = "TOURIST INFORMATION"
+on = true
+tags = [{ key = "tourism", values = ["information"], with = { information = ["office", "visitor_centre"] } }]
+
+[[category]]
+code = 32
+name = "MUSEUMS AND ART GALLERIES"
+on = true
+national = [{ key = "wikidata" }, { key = "wikipedia" }]
+tags = [{ key = "tourism", values = ["museum", "gallery"] }]
+
+[[category]]
+code = 35
+name = "SPORTS CENTRES"
+on = true
+national = [{ key = "leisure", values = ["stadium"], with = { wikidata = ["*"], wikipedia = ["*"] } }]
+tags = [
+    { key = "leisure", values = ["sports_centre", "fitness_centre", "stadium", "sports_hall", "ice_rink", "bowling_alley", "horse_riding"] },
+    { key = "club", values = ["sport", "bowling"] },
+]
+
+[[category]]
+code = 37
+name = "HISTORICAL MONUMENTS"
+on = true
+national = [
+    { key = "historic", values = ["castle", "manor", "fort", "ruins", "monument", "archaeological_site", "city_gate"], with = { wikidata = ["*"], wikipedia = ["*"] } },
+]
+tags = [
+    { key = "historic", values = ["castle", "monument", "manor", "fort", "ruins", "city_gate", "archaeological_site", "building"] },
+    { key = "historic", values = ["memorial"], with = { wikidata = ["*"], wikipedia = ["*"] } },
+    { key = "landuse", values = ["cemetery"] },
+]
+
+[[category]]
+code = 38
+name = "AMUSEMENT PARKS"
+on = true
+national = true
+tags = [
+    { key = "tourism", values = ["theme_park"] },
+    { key = "leisure", values = ["water_park"] },
+]
+
+[[category]]
+code = 39
+name = "PARKS AND GARDENS"
+on = true
+national = [{ key = "boundary", values = ["national_park"] }]
+tags = [
+    { key = "leisure", values = ["park", "nature_reserve", "common"] },
+    { key = "landuse", values = ["recreation_ground", "village_green"] },
+    { key = "boundary", values = ["national_park"] },
+    # large greens and woods with a name: many commons are tagged so
+    { key = "natural", values = ["wood", "heath"], min_area = 50000, unless = { access = ["private", "no", "customers", "permit", "residents", "employees", "staff", "delivery"] } },
+    { key = "landuse", values = ["forest", "grass"], min_area = 50000, unless = { access = ["private", "no", "customers", "permit", "residents", "employees", "staff", "delivery"] } },
+]
+
+[[category]]
+code = 50
+name = "GOLF COURSES"
+on = true
+tags = [{ key = "leisure", values = ["golf_course"] }]
+
+# ---------------------------------------------------------------- shops and money
+[[category]]
+code = 23
+name = "BANKS"
+on = true
+branded = true
+tags = [{ key = "amenity", values = ["bank", "bureau_de_change"] }]
+
+[[category]]
+code = 30
+name = "CASH DISPENSER"
+on = true
+default_name = "cash machine"
+branded = true
+tags = [
+    { key = "amenity", values = ["atm"], named = false },
+    { key = "atm", values = ["yes"] },
+]
+
+[[category]]
+code = 46
+name = "CHEMIST"
+on = true
+branded = true
+tags = [
+    { key = "amenity", values = ["pharmacy"] },
+    { key = "healthcare", values = ["pharmacy"] },
+    { key = "shop", values = ["chemist"] },
+]
+
+[[category]]
+code = 47
+name = "SHOPPING CENTRES"
+on = true
+branded = true
+tags = [{ key = "shop", values = ["supermarket", "convenience", "department_store", "mall", "general", "wholesale", "variety_store", "frozen_food"] }]
+
+[[category]]
+code = 61
+name = "BUSINESS ADDRESSES"
+on = true
+tags = [
+    { key = "landuse", values = ["industrial", "commercial"] },
+    { key = "office", values = ["company"] },
+    { key = "man_made", values = ["works"] },
+]
+
+# ---------------------------------------------------------------- help and public buildings
+[[category]]
+code = 41
+name = "HOSPITAL"
+on = true
+tags = [
+    { key = "amenity", values = ["hospital"] },
+    { key = "healthcare", values = ["hospital"] },
+]
+
+[[category]]
+code = 45
+name = "MEDICAL ASSISTANCE"
+on = true
+tags = [
+    { key = "amenity", values = ["doctors", "dentist", "clinic", "veterinary"] },
+    { key = "social_facility", values = ["nursing_home", "assisted_living", "group_home"] },
+    { key = "healthcare", values = ["doctor", "dentist", "clinic", "centre", "physiotherapist", "alternative", "psychotherapist", "rehabilitation", "podiatrist", "midwife", "hospice"] },
+]
+
+[[category]]
+code = 42
+name = "POLICE STATIONS"
+on = true
+default_name = "police station"
+one_per_ground = true
+tags = [{ key = "amenity", values = ["police"], named = false }]
+
+[[category]]
+code = 44
+name = "POST OFFICES"
+on = true
+default_name = "post office"
+one_per_ground = true
+tags = [{ key = "amenity", values = ["post_office"], named = false }]
+
+[[category]]
+code = 24
+name = "COMMUNITY CENTRE"
+on = true
+tags = [{ key = "amenity", values = ["community_centre", "social_centre"] }]
+
+[[category]]
+code = 25
+name = "LIBRARY"
+on = true
+tags = [{ key = "amenity", values = ["library"] }]
+
+[[category]]
+code = 26
+name = "LAW COURTS"
+on = true
+tags = [{ key = "amenity", values = ["courthouse"] }]
+
+[[category]]
+code = 29
+name = "CONSULATES AND EMBASSIES"
+on = true
+tags = [
+    { key = "office", values = ["diplomatic"] },
+    { key = "amenity", values = ["embassy"] },
+]
+
+[[category]]
+code = 36
+name = "CHURCH"            # of any religion
+on = true
+tags = [{ key = "amenity", values = ["place_of_worship"] }]
+
+[[category]]
+code = 40
+name = "CIVIC AND CONVENTION CENTRES"
+on = true
+tags = [{ key = "amenity", values = ["conference_centre", "exhibition_centre", "events_venue"] }]
+
+[[category]]
+code = 43
+name = "TOWN HALLS"
+on = true
+tags = [
+    { key = "amenity", values = ["townhall"] },
+    { key = "office", values = ["government"] },
+]
+
+[[category]]
+code = 56
+name = "COLLEGES AND UNIVERSITIES"     # schools and nurseries too, as on the CDs
+on = true
+tags = [{ key = "amenity", values = ["school", "kindergarten", "college", "university", "childcare"] }]

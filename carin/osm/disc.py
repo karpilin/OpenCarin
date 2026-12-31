@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import math
+import struct
 import zlib
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from carin.parser.iso import to_carin
 from carin.serializer.database import AREA_LAYERS, SECTOR, Box, Database, DonorConstants, bibliography_with_id
 from carin.serializer.iso9660 import build_iso
 from carin.serializer.numbers import NUMBERS, envelope, number_block, number_block_size, numbered_header
+from carin.serializer.poi import POI_LAYER, Poi, PoiLists, Stretch, fitting_pois, poi_tiles, tie_pois
 from carin.serializer.scale_layer import build_scale_layer, line_count
 from carin.serializer.search import MAX_LINKS, Link, SearchChain, Street, Town, fitting
 
@@ -45,6 +47,8 @@ class MapDatabase:
     placed: Placed                                     # what became of the bans and closed barriers
     coarse: Coarse                                     # the road level 0x03
     links_left_out: Dict[Tuple[Town, Street], int]     # links that a record of the lists had no room for
+    pois: List[Poi]                                    # the points of interest on the disc, tied to their segments
+    pois_left_out: List[Tuple[Poi, str]]               # the others, with the reason
 
     def _only(self, by_town: dict):
         if len(by_town) != 1:
@@ -68,7 +72,7 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
                    rules: Sequence[Ban] = (),
                    closed: Optional[Mapping[int, LonLat]] = None, addresses: Sequence[Address] = (),
                    longest_numbered: float = LONGEST_NUMBERED, area_layers: Optional[AreaLayers] = None,
-                   coarse_level: Optional[bool] = None) -> MapDatabase:
+                   coarse_level: Optional[bool] = None, pois: Sequence[Poi] = ()) -> MapDatabase:
     """The database of a map of `graph`, or of its street tiles that touch `box` (west, south, east, north in degrees).
 
     `grid` overrides the choice of the tile grid; when a street tile gets too large all of them are made smaller. Every named street can be entered as a destination in the town and the
@@ -86,6 +90,9 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
 
     `coarse_level` says whether the disc gets the road level 0x03 (`coarse.py`), by default when it has `area_layers`. Run in the
     emulator, street tiles alone were enough on a map of 9 x 9 km; on larger ones trips of 20 km and more through dense streets got no manoeuvre (FW-0106).
+
+    `pois` are points of interest at pieces of road of the graph (`carin.osm.pois`). Those at a road that is not on this map are
+    left out. Without any the disc has neither their blocks nor their layer, and the list of categories is the donor's.
     """
     country = constants.countries.get(place.country_id)
     if country is None:
@@ -127,8 +134,12 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
         middles[home.name] = [centre or ((west + east) / 2, (south + north) / 2)]
     found = {town: _centre(town, tiles, grid, middles.get(town.name, ())) for town in lists}
 
-    db = Database(constants)
-    search = SearchChain(db, {town: {street: len(runs) for street, runs in streets.items()} for town, streets in lists.items()})
+    tied, without_place = _tied(pois, tiles, grid, lists)
+    tied, surplus = fitting_pois(tied, disc_text(place.country), (grid.x0, grid.y0, grid.side))
+    points = PoiLists(tied, disc_text(place.country)) if tied else None
+
+    db = Database(constants, categories=points.categories if points else None)
+    search = SearchChain(db, {town: {street: len(runs) for street, runs in streets.items()} for town, streets in lists.items()}, pois=points)
     ids = {key: db.reserve(0x00, tile.size()) for key, tile in tiles.items()}
     number_ids = {key: db.reserve(NUMBERS, number_block_size(len(tile.numbers))) for key, tile in tiles.items()
                   if any(n.scheme != NO_NUMBERS for n in tile.numbers)}
@@ -151,7 +162,7 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
         return Link((x0 + x1) // 2, (y0 + y1) // 2, ids[key], offset, count, envelope(tiles[key].numbers[first:first + count]))
 
     links = {town: {street: list(map(link, runs)) for street, runs in streets.items()} for town, streets in lists.items()}
-    search.fill(db, disc_text(place.country), country, {town: (ids[key], offset) for town, (key, offset) in found.items()}, links)
+    search.fill(db, disc_text(place.country), country, {town: (ids[key], offset) for town, (key, offset) in found.items()}, links, tile_ids=ids)
     root = (grid.x0, grid.y0, grid.side)
     boxes = {ids[key]: grid.box(key) for key in tiles}
     db.add_layer(STREET_LAYER, root, boxes)
@@ -165,7 +176,9 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
         ids_there = db.append_layer(index, root, ready)
         if index == AREA_LAYERS[ROAD_LINES]:
             lines = {block_id: line_count(data) for block_id, (_, data) in zip(ids_there, ready)}
-    return MapDatabase(db.build(), grid, tiles, ids, lines, links, found, number_ids, placed, coarse, left_out)
+    if points:
+        db.append_layer(POI_LAYER, root, poi_tiles(points, root))
+    return MapDatabase(db.build(), grid, tiles, ids, lines, links, found, number_ids, placed, coarse, left_out, tied, without_place + surplus)
 
 
 def build_map(data: MapInput, constants: DonorConstants, place: Place, *, box: Optional[Tuple[float, float, float, float]] = None,
@@ -180,7 +193,7 @@ def build_map(data: MapInput, constants: DonorConstants, place: Place, *, box: O
         layers = ground_layers(data.ground, data.places, data.graph, (grid.x0, grid.y0, grid.side), place.country_id)
     return build_database(data.graph, constants, place, box=box, grid=grid, centre=centre, centres=data.centres, rules=data.rules,
                           closed=data.closed, addresses=data.addresses, longest_numbered=longest_numbered, area_layers=layers,
-                          coarse_level=coarse_level)
+                          coarse_level=coarse_level, pois=data.pois.pois)
 
 
 # ------------------------------------------------------------------ towns
@@ -222,6 +235,34 @@ def _centre(town: Town, tiles: Dict[Key, StreetTile], grid: TileGrid, middles: S
             places = [tuple(sorted(values)[len(values) // 2] for values in zip(*starts))]
     x, y = places[0]
     return centre_street(tiles, grid, x, y, inside)
+
+
+# ------------------------------------------------------------------ points of interest
+def _stretches(tiles: Mapping[Key, StreetTile], grid: TileGrid) -> Iterator[Stretch]:
+    """All segments, for `tie_pois`."""
+    for key, street in tiles.items():
+        x0, y0 = grid.box(key)[:2]
+        for offset, s, label, road in zip(street.tile.offsets()[0].values(), street.tile.segs, street.labels, street.roads):
+            steps = [s.a.xy, *(struct.unpack_from(">HH", p) for p in s.shape), s.b.xy]
+            yield Stretch(road.key, key, offset, [(x0 + STEP * u, y0 + STEP * v) for u, v in steps], label.name, label.district, label.town,
+                          label.region)
+
+
+def _tied(pois: Sequence[Poi], tiles: Mapping[Key, StreetTile], grid: TileGrid, lists: Mapping[Town, object]
+          ) -> Tuple[List[Poi], List[Tuple[Poi, str]]]:
+    """The points of interest at the segments of this map, and those that have no place on it. A road without a name may lie in a town that
+    no street of the map is filed under; the software would look for that town in vain."""
+    if not pois:
+        return [], []
+    metres = tuple(v / STEP for v in step_metres(grid))
+    tied, left_out = tie_pois(pois, _stretches(tiles, grid), (grid.x0, grid.y0, grid.side), metres)
+    kept = []
+    for poi in tied:
+        if Town(poi.town, poi.region) in lists and (not poi.district or Town(poi.district, poi.town) in lists):
+            kept.append(poi)
+        else:
+            left_out.append((poi, "its town has no street with a name"))
+    return kept, left_out
 
 
 def _main_road_layer(graph: RoadGraph, place: Place, root: Tuple[int, int, int], area: Box) -> Dict[int, List[Tuple[Box, bytes]]]:

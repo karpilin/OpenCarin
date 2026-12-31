@@ -8,6 +8,7 @@ from carin.osm.disc import ATTRIBUTION, build_database, build_image, build_map, 
 from carin.osm.extract import MapInput
 from carin.osm.graph import Filed, RoadGraph, build_graph
 from carin.osm.numbers import Address
+from carin.osm.pois import PoisFound
 from carin.osm.rules import Ban
 from carin.osm.streets import Label
 from carin.parser.cf1.tile00 import TileError
@@ -21,6 +22,7 @@ from carin.serializer.numbers import NO_NUMBER
 from carin.serializer.search import NO_NUMBERS, Street, Town
 from carin.serializer.scale_layer import BUILT_UP, RAILWAY, Area, Line, build_scale_layer
 from tests.osm_fixture import GRID, NODES, PLACE, TABLE, elements, lonlat
+from tests.poi_fixture import CATEGORIES, poi_on, with_poi_blocks
 
 MAP_TYPES = (0x00, 0x03, 0x16, 0x06, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x07, 0x12, 0x13, 0x04, 0x14, 0x15, 0x1C, 0x1D, 0x1E)
 MAP_AT, TABLE_AT = 0x21C, 0xA6
@@ -307,7 +309,7 @@ def test_town_lists():
 
 
 @pytest.fixture(scope="module")
-def full(constants):
+def full_data():
     """The made-up network: Main Street and what lies east of it in another town, Apple Lane in a district; two houses in Zebra Road,
     a ban from there into Apple Lane, and a bollard where Main Street meets the unnamed road."""
     g = build_graph(elements())
@@ -315,9 +317,13 @@ def full(constants):
     roads = tuple(replace(r, filed=filed.get(r.way, Filed("Testham", "", "Nowhere"))) for r in g.roads)
     zebra, apple = (next(i for i, r in enumerate(roads) if r.way == way) for way in (10, 13))
     houses = tuple(Address("Zebra Road", n, *lonlat(xy)) for n, xy in ((3, (1030, 115)), (8, (1030, 95))))
-    data = MapInput(RoadGraph(roads), rules=(Ban(zebra, 2, apple),), closed={4: lonlat(NODES[4])}, addresses=houses,
+    return MapInput(RoadGraph(roads), rules=(Ban(zebra, 2, apple),), closed={4: lonlat(NODES[4])}, addresses=houses,
                     centres={"Testham": [lonlat(NODES[7])], "Orchard": [lonlat(NODES[5])]})
-    return build_map(data, constants, PLACE, grid=GRID)
+
+
+@pytest.fixture(scope="module")
+def full(full_data, constants):
+    return build_map(full_data, constants, PLACE, grid=GRID)
 
 
 def test_towns_with_their_streets_and_centres(full):
@@ -404,6 +410,52 @@ def test_rules_on_the_disc(full):
 def test_a_map_of_roads_only_is_the_same_from_both_builders(built, constants):
     data = MapInput(build_graph(elements()))
     assert build_map(data, constants, PLACE, grid=GRID).data == built.data
+
+
+def test_points_of_interest_on_the_disc(full_data, full, constants, tmp_path):
+    constants = with_poi_blocks(constants)
+    pois = (poi_on(full_data, 13, 12, "bp", 1903, 400, brand="bp"), poi_on(full_data, 10, 57, "the bell", 1000, 108, house="8"),
+            poi_on(full_data, 15, 57, "lone inn", 2322, 1000), poi_on(full_data, 12, 48, "testham", 1000, 500))
+    roads = tuple(replace(r, filed=Filed("Westham", "", "Shire")) if r.way == 15 else r for r in full_data.graph.roads)
+    data = replace(full_data, graph=RoadGraph(roads))
+    m = build_map(replace(data, pois=PoisFound(pois)), constants, PLACE, grid=GRID)
+    assert [(p.name, p.street, p.district, p.town, p.region, p.number) for p in m.pois] == [
+        ("bp", "apple lane", "orchard", "testham", "nowhere", 1), ("the bell", "zebra road", "", "testham", "nowhere", 2),
+        ("testham", "main street", "", "eastham", "shire", 4)]
+    assert [(p.name, reason) for p, reason in m.pois_left_out] == [("lone inn", "its town has no street with a name")]
+    for p in m.pois:                                                         # the segment is one of the street of the point
+        tile = m.tiles[p.tile]
+        assert tile.labels[list(tile.tile.offsets()[0].values()).index(p.segment)].name == p.street
+    points = [block_type for block_type in blocks(m.data).values() if block_type in (0x06, 0x10, 0x11)]
+    assert points == [0x11, 0x10, 0x06]
+
+    path = tmp_path / "map.iso"
+    path.write_bytes(build_image(m.data, constants, "Testham", 54321))
+    image = IsoImage(str(path))
+    index = SpatialIndex(CarinVolume(image))
+    symbols = index.vol.block(index.tile_at_xy(1, m.pois[0].x, m.pois[0].y) >> 8).payload
+    image.close()
+    assert symbols.count(struct.pack(">H", 12) + struct.pack(">H", 0x20 + 3 * 28)) == 1                # its category, and its brand behind the records
+    assert struct.unpack_from(">HHHHHHH", m.data, 2 * SECTOR + 8)[1] == 3                              # categories 12, 48 and 57 are offered
+
+    without = build_map(data, constants, PLACE, grid=GRID)
+    assert without.pois == without.pois_left_out == [] and not {0x06, 0x10, 0x11} & set(blocks(without.data).values())
+    assert struct.unpack_from(">HH", without.data, 2 * SECTOR + 8)[1] == len(CATEGORIES)               # those of the donor
+
+
+def test_a_point_of_interest_in_a_district_without_a_named_street_is_left_out(full_data, constants):
+    roads = tuple(replace(r, filed=Filed("Testham", "Hamlet", "Nowhere")) if r.way == 15 else r for r in full_data.graph.roads)
+    pois = PoisFound((poi_on(full_data, 15, 57, "lone inn", 2322, 1000), poi_on(full_data, 10, 57, "the bell", 1000, 108)))
+    m = build_map(replace(full_data, graph=RoadGraph(roads), pois=pois), with_poi_blocks(constants), PLACE, grid=GRID)
+    assert [p.name for p in m.pois] == ["the bell"] and [(p.name, reason) for p, reason in m.pois_left_out] == [("lone inn", "its town has no street with a name")]
+
+
+def test_points_of_interest_outside_the_box_are_left_out(constants):
+    data = MapInput(build_graph(elements()))
+    pois = tuple(poi_on(data, 10, 57, name, *place) for name, place in (("the bell", (1000, 108)), ("the swan", (2200, 123))))
+    west, south = lonlat((0, 0))
+    m = build_map(replace(data, pois=PoisFound(pois)), with_poi_blocks(constants), PLACE, grid=GRID, box=(west, south, *lonlat((1000, 1000))))
+    assert [p.name for p in m.pois] == ["the bell"] and [(p.name, reason) for p, reason in m.pois_left_out] == [("the swan", "its road is cut off before it")]
 
 
 def test_ground_becomes_the_area_layers(constants):

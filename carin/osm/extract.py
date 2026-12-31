@@ -6,6 +6,7 @@
     data.rules                 forbidden turns, by index into graph.roads
     data.closed                the closed barriers: node -> position
     data.addresses, data.places, data.centres, data.ground
+    data.pois                  points of interest, when a table of categories is given: read_extract(elements, read_poi_table())
 
 Input are the `elements` of an answer with `out body` (or a richer form), in any order: nodes with their tags, ways with
 `nodes`, relations with `members`. The member ways of a relation have to be there with all their nodes; members with a
@@ -22,12 +23,13 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
-from typing import Collection, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import Collection, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
-from .graph import LonLat, Plane, RoadGraph, Tags, split_ways
+from .graph import CLASSES, LonLat, Plane, Road, RoadGraph, Tags, split_ways
 from .numbers import Address, interpolated, numbered
 from .places import (KINDS, MAP_KINDS, REGION_LEVELS, Boundary, CityAddress, Gazetteer, PlacePoint, centres, file_roads, inside,
                      join_rings, signed_area)
+from .pois import PoiObject, PoisFound, PoiTable, find_pois, poi_categories
 from .rules import (BLOCKED, OPEN, Ban, Barrier, for_cars, judge_barriers, mark_connectors, mark_restricted, private_lane, read_bans,
                     verdict)
 
@@ -99,6 +101,7 @@ class MapInput:
     places: Tuple[PlacePoint, ...] = ()                      # for names on the map
     centres: Mapping[str, Tuple[LonLat, ...]] = field(default_factory=dict)    # middles of the places of a name in Road.filed
     ground: Ground = Ground()
+    pois: PoisFound = PoisFound()
     notes: Mapping[str, int] = field(default_factory=dict)   # counts of what was not understood
 
 
@@ -159,9 +162,27 @@ def _osm(e: dict) -> str:
 
 
 # ------------------------------------------------------------------ roads
-def _read_roads(data: _Elements) -> dict:
-    """The road part of MapInput, not filed yet."""
-    ways = [w for w in data.ways.values() if for_cars(_tags(w))]
+ROADS_OF_RELATIONS = ("restriction", "street", "associatedStreet")    # `type` of relations whose member ways are wanted as roads
+
+
+def _strays(data: _Elements, table: PoiTable) -> Set[int]:
+    """The ways that lie away from all other roads and are members of a point of interest or of something historic. A park or a historic
+    route comes with all its member ways, and some of those can be roads far beyond the area asked for: once 1,550 ways of the old
+    Watling Street. Members of other relations, such as road routes and boundaries, are roads like any other."""
+    members = {m["ref"] for r in data.relations.values() if not _tags(r).get("type", "").startswith(ROADS_OF_RELATIONS)
+               and ("historic" in _tags(r) or poi_categories(_tags(r), table)) for m in r.get("members", ()) if m["type"] == "way"}
+    lines = {i: line for i, w in data.ways.items() if for_cars(_tags(w)) for line in [data.line(w)] if line}
+    members &= set(lines)
+    others = [p for i, line in lines.items() if i not in members for p in line]
+    if not members or not others:
+        return set()
+    (west, south), (east, north) = (tuple(map(f, zip(*others))) for f in (min, max))
+    return {i for i in members if not any(west <= x <= east and south <= y <= north for x, y in lines[i])}
+
+
+def _read_roads(data: _Elements, strays: Collection[int]) -> dict:
+    """The road part of MapInput, not filed yet, without the ways of `strays`."""
+    ways = [w for w in data.ways.values() if for_cars(_tags(w)) and w["id"] not in strays]
     if not ways:
         raise ValueError("there are no roads in the extract")
     lanes = {i: w for i, w in data.ways.items() if private_lane(_tags(w)) and data.line(w)}
@@ -345,12 +366,32 @@ def _read_addresses(data: _Elements, plane: Plane, notes: Counter) -> Tuple[List
     return sorted(set(addresses)), cities
 
 
+# ------------------------------------------------------------------ points of interest
+def _read_pois(data: _Elements, roads: Sequence[Road], places: Sequence[PlacePoint], table: PoiTable, plane: Plane,
+               strays: Collection[int]) -> PoisFound:
+    objects = []
+    for e in data:
+        position = data.position(e) if poi_categories(_tags(e), table) else None
+        if position is None:
+            continue
+        ways = [e] if e["type"] == "way" else [data.ways.get(m["ref"], m) for m in e.get("members", ())
+                                               if m["type"] == "way" and m.get("role") != "inner"]
+        lines = [(line, way.get("nodes", ())) for way in ways for line in [data.line(way)] if line]
+        objects.append(PoiObject(_osm(e), _tags(e), position, tuple(lines)))
+    ways = {i: w["nodes"] for i, w in data.ways.items() if w.get("nodes") and i not in strays
+            and _tags(w).get("highway") in CLASSES and _tags(w).get("area") != "yes"}
+    doors = {i for i, e in data.by_type["node"].items() if _tags(e).get("entrance") == "main"}
+    return find_pois(objects, roads, ways, data.at, doors, places, table, plane)
+
+
 # ------------------------------------------------------------------ all of it
-def read_extract(elements: Iterable[dict]) -> MapInput:
-    """The `elements` of an Overpass answer, in any order, as the input of the map."""
+def read_extract(elements: Iterable[dict], poi_table: Optional[PoiTable] = None) -> MapInput:
+    """The `elements` of an Overpass answer, in any order, as the input of the map. It has points of interest only when `poi_table`
+    says which; then roads far away that only came with one of these are left out, and counted in `notes`."""
     data = _Elements(elements)
     notes: Counter = Counter()
-    roads = _read_roads(data)
+    strays = _strays(data, poi_table) if poi_table else set()
+    roads = _read_roads(data, strays)
     graph: RoadGraph = roads.pop("graph")
     plane = Plane(graph.roads[0].points[0][1])
     places, boundaries = _read_places(data)
@@ -360,6 +401,9 @@ def read_extract(elements: Iterable[dict]) -> MapInput:
     if any(filed.values()):
         graph = RoadGraph(tuple(replace(r, filed=filed.get(i)) for i, r in enumerate(graph.roads)))
     areas, faults = _read_areas(data, plane, notes)
+    pois = _read_pois(data, graph.roads, places, poi_table, plane, strays) if poi_table else PoisFound()
     notes["ways without all nodes"] = sum(data.line(w) is None for w in data.ways.values())
+    notes["roads far from all others left out, that only came as parts of a point of interest or a historic route"] = len(strays)
     return MapInput(graph=graph, **roads, addresses=tuple(addresses), places=tuple(places), centres=centres(places),
-                    ground=Ground(tuple(areas), tuple(_read_lines(data)), tuple(faults)), notes=dict(+notes))
+                    ground=Ground(tuple(areas), tuple(_read_lines(data)), tuple(faults)), pois=pois,
+                    notes=dict(+notes))

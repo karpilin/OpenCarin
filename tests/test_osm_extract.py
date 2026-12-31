@@ -1,11 +1,13 @@
 """The reader of a rich OpenStreetMap extract, on made-up elements (no disc, no OSM data). One step of x or y is 10 m."""
 import json
 import math
+from dataclasses import replace
 
 import pytest
 
 from carin.osm.extract import area_kind, read_extract
 from carin.osm.graph import Filed, Plane, build_graph, overpass_elements
+from carin.osm.pois import read_poi_table
 from tests.osm_fixture import elements
 
 LAT = 51.4
@@ -205,3 +207,38 @@ def test_addresses_of_nodes_buildings_street_relations_and_interpolation():
 def test_plane():
     plane = Plane(LAT)
     assert plane.length([lonlat(0, 0), lonlat(3, 4), lonlat(3, 14)]) == pytest.approx(150)
+
+
+# ------------------------------------------------------------------ points of interest
+def test_points_of_interest_come_with_a_table_and_change_nothing_else():
+    pytest.importorskip("tomllib")
+    elements_ = CROSS + square(20, 11, 11, 8) + [node(30, 5, 11, amenity="fuel", brand="Oil Co"), way(20, [20, 21, 22, 23, 20], leisure="park", name="Park")]
+    plain, data = read_extract(elements_), read_extract(elements_, read_poi_table())
+    assert not (plain.pois.pois or plain.pois.left_out)
+    assert [(p.name, p.category, p.source) for p in data.pois.pois] == [("oil co", 12, "n30"), ("park", 39, "w20")]
+    assert replace(data, pois=plain.pois) == plain
+    assert read_extract(elements_[::-1], read_poi_table()) == data
+    bare = read_extract(CROSS, read_poi_table())
+    assert bare == read_extract(CROSS)
+
+
+@pytest.mark.parametrize("kind", ["route", "multipolygon", "site"])
+def test_member_ways_of_a_relation_far_away_are_no_roads(kind):
+    """A historic route brought 1,550 roads from other parts of the country into an extract."""
+    far = [node(40, 900, 900), node(41, 950, 900), way(40, [40, 41], highway="primary", name="Old Street"),
+           way(41, [2, 3], highway="primary", name="Old Street")]
+    pytest.importorskip("tomllib")
+    relation = rel(5, [("w40", ""), ("w41", ""), ("w10", "")], type=kind, historic="yes", name="Old Street")
+    data = read_extract(CROSS + far + [relation], read_poi_table())
+    assert {r.way for r in data.graph.roads} == {10, 11, 12, 41}              # those in the area stay, member or not
+    assert [n for note, n in data.notes.items() if note.startswith("roads far from all others left out")] == [1]
+    assert 40 in {r.way for r in read_extract(CROSS + far + [relation]).graph.roads}     # without points of interest every road stays
+
+
+@pytest.mark.parametrize("tags", [{"type": "boundary", "boundary": "administrative", "admin_level": "10"}, {"type": "route", "route": "road", "ref": "A1"},
+                                  {"type": "restriction", "restriction": "no_left_turn"}])
+def test_a_road_that_leaves_the_area_in_several_ways_stays(tags):
+    pytest.importorskip("tomllib")
+    onward = [node(40, 90, 11), node(41, 200, 11), way(40, [2, 40], highway="primary", name="London Road"), way(41, [40, 41], highway="primary", name="London Road")]
+    data = read_extract(CROSS + onward + [rel(5, [("w40", "from"), ("w41", "to")], **tags)], read_poi_table())
+    assert {40, 41} <= {r.way for r in data.graph.roads} and not any("left out" in note for note in data.notes)
