@@ -1,20 +1,33 @@
 #!/usr/bin/env python3
-"""Structure check of a small map disc made by tools/build_osm_disc.py. Exit code 0 only when every rule holds.
+"""Structure check of a map disc made by tools/build_osm_disc.py. Exit code 0 only when every rule holds.
 
-    python tools/verify/check_osm_disc.py IMAGE [--osm OSM.json | --graph GRAPH.json] [--partial] [--donor DONOR.img] [--max N]
+    python tools/verify/check_osm_disc.py IMAGE [--osm OSM.json [--roads-only] | --graph GRAPH.json] [--partial]
+                                                [--donor DONOR.img] [--max N]
 
 The image is read with carin.parser and the small parsers below; no code of the builder (carin/osm, carin/serializer) is used,
-also not for the OpenStreetMap filter and the spelling of names, which are written down here a second time on purpose.
+also not for the OpenStreetMap filter, the meaning of its tags and the spelling of names, which are written down here a second
+time on purpose.
 
 Always checked:
   ISO 9660   volume id, volume set id, both-endian fields, directory, path tables, length; CD-ID; OpenStreetMap attribution
-  database   superblock, block chain, 0x07, grids 0x08 / 0x09, BLOCK_MAP; every BLOCK_ID named anywhere is a block of the
-             image with that type and length; every tile is reached through the grid and lies where the grid says
-  tiles      0x00: Tile00.check() (node order, level groups, cycles), twins of the edge nodes, bearings, alignment, sorted
-             names with a closing record, a place for every segment, one run per street and class, size. 0x16: lines and vertices
-  search     when there are blocks 0x0C to 0x0F: from the country letters down to every link of every street; a link lands on
-             segments of its own street, and each list links every segment of every street filed under its place
-With --osm (Overpass JSON) or --graph (nodes / segments JSON): names, lengths and geometry against the input, see `Roads`.
+  database   superblock, block chain, 0x07 with its parameters, grids 0x08 / 0x09, BLOCK_MAP; every BLOCK_ID named anywhere is a
+             block of the image with that type and length; every tile is reached through the grid and lies where the grid says
+  tiles      0x00: Tile00.check() (node order, level groups, cycles), twins of the edge nodes, bearings, alignment, size; names,
+             road numbers, towns and districts with the name index and the closing records; one run per street and class
+  numbers    0x04 and the header fields that lead to it: one record per segment, ends and schemes, the mark on the segment
+  rules      section 10: a ban starts where its road can be left and leads to a road that can be entered, directly or over roads
+             of junction type 9; closed passages have an entry each way; no ordinary street lies behind class 6
+  coarse     the road level 0x03: every street segment of the classes 0 to 2 is in one coarse segment, which has the length, bearings,
+             attributes and bans of its street segments; node flags, parents, cells, twins; the level hangs together. The distances to
+             coarse levels in the street tiles say "none" for every level that is not there
+  ground     the six scale layers: categories, shares of the vertices, rings, sizes, order, names and road numbers, 16 KB
+  search     when there are blocks 0x0C to 0x0F: from the country letters down to every link of every street. A town lists the
+             streets of its segments, and only them; links land on segments of their street and have the range of their numbers
+With --osm (Overpass JSON):
+  roads      names, lengths and geometry (see `Roads`); one-way directions, road numbers, private streets, service roads that join
+             a street to the rest, turn restrictions, barriers, house numbers, names of places and areas (see `Extract`)
+  --roads-only: the image was built from the roads alone (`build_graph`), so only names, lengths and geometry are compared.
+With --graph (nodes / segments JSON): names, lengths and geometry.
   --partial: the image holds only a part of the input, so roads outside its tiles are no fault.
 With --donor: blocks whose stored bytes from +8 on equal a donor block (zeros at the end aside; blocks of zeros are not
   counted). Start-up blocks may be equal, any other type is a fault. A donor block that was unpacked or edited is not found.
@@ -25,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import heapq
 import json
 import re
 import struct
@@ -32,24 +46,55 @@ import sys
 import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from math import cos, hypot, radians
+from itertools import permutations
+from math import atan2, cos, degrees, hypot, radians
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple
+from statistics import median
+from typing import Collection, Dict, Hashable, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from carin.parser.cf1.tile00 import Tile00, TileError  # noqa: E402
+from carin.parser.cf1.tile00 import Seg, Tile00, TileError  # noqa: E402
 from carin.parser.iso import CarinVolume, IsoImage, K, open_image, to_carin, to_wgs84  # noqa: E402
 from carin.parser.spatial import parse_cell, parse_grid_block, parse_layer_directory  # noqa: E402
 
 UNIT, DB_REL, SUBREL = 2048, 34, 8            # of the 2013/14 BMW CDs, which the discs follow
 STEP = 64                                     # CARIN units per grid step of a street tile
 START_UP = (0x12, 0x13, 0x07, 0x0B, 0x0A)
-STREETS, SCALE = 0x00, 0x16
+STREETS, NUMBERS, COARSE = 0x00, 0x04, 0x03
+STREET_INDEX, COARSE_INDEX = 0, 4             # records of the layer directory
 LETTERS, COUNTRIES, PLACE_TRIE, PLACES, STREET_TRIE, STREET_LIST = 0x0B, 0x0A, 0x0D, 0x0C, 0x0F, 0x0E
-SECTIONS = {0x00: 15, 0x07: 3, 0x08: 1, 0x09: 2, 0x0A: 4, 0x0B: 1, 0x0C: 6, 0x0D: 1, 0x0E: 6, 0x0F: 1, 0x16: 6}  # descriptors at +8
-BOX_AT = {STREETS: 0x44, SCALE: 0x20}         # 4 x i32
+
+
+class Scale(NamedTuple):
+    index: int                                # record of the layer directory
+    shift: int                                # a vertex step is 1 << shift CARIN units
+
+
+ROAD_LINES = 0x16                             # the scale layer that a map of roads only has
+SCALES = {0x14: Scale(5, 9), 0x15: Scale(6, 7), 0x16: Scale(7, 6), 0x1C: Scale(9, 8), 0x1D: Scale(10, 10), 0x1E: Scale(11, 11)}
+STREET_BOX, SCALE_BOX = 0x44, 0x20            # 4 x i32
+SECTIONS = {0x00: 15, 0x03: 15, 0x04: 1, 0x07: 3, 0x08: 1, 0x09: 2, 0x0A: 4, 0x0B: 1, 0x0C: 6, 0x0D: 1, 0x0E: 6, 0x0F: 1,
+            **dict.fromkeys(SCALES, 6)}       # descriptors at +8
 BROKEN = (struct.error, ValueError, IndexError, KeyError, TileError)      # what reading a damaged block can raise
+
+RESTRICTED = 6                                # road class of a destination that is no way through
+ROAD_CLASSES = (0, 1, 2, 3, 4, 5, 0x36)       # byte +0x10: class, and subtype 3 with class 6
+MAIN_CLASS = 3                                # classes up to this one are no local streets
+BETWEEN, ROUNDABOUT = 9, 6                    # junction type of a road between the two of a ban, and of a roundabout
+MOST_BANS, MOST_BETWEEN, LONGEST_BETWEEN = 8, 6, 150     # entries at one end of a road; roads and metres between the two of a ban
+COARSE_CLASS = 2                              # classes up to this one are on the coarse level
+AWAY, NO_LEVEL = (0x60, 0x64, 0x68), 0x0020C49B          # street tile header: metres to the levels 0x01, 0x02, 0x03; no such level
+JOINED, MOST_CELLS = 0.9, 256                 # share of the coarse level in one part; cells of a coarse tile, the most on the donor
+WITH_NUMBERS, WITHOUT_NUMBERS = 0x01010000, 0x00010000   # street tile +0x70
+NO_NUMBER = 0x7FFF
+NAME, SECOND_NAME, FIRST_NUMBER, NEXT_NUMBER = 0x08, 0x0A, 0x10, 0x11    # flags of the name index, section 14
+ROAD_NUMBER = re.compile(r"[abm][0-9]{1,4}( m)?")
+AREAS, LINES = (0x03, 0x05, 0x06, 0x08, 0x01), (0x66, 0x65, 0x67, 0x68, 0x69, 0x6A)      # categories of the scale layers in order
+BUILT_UP, MAIN_ROADS = 0x05, (0x68, 0x69, 0x6A)
+MOST_BYTES = 0x4000                           # of a scale layer or search block: the donor has no larger one
+RING_STEPS = 6.0                              # by how many vertex steps the outline of an area can differ from the true one
+PACKED_SIZE = 1 << 30                         # m2: larger areas are stored as this plus the root of the rest
 
 MAX_STEPS = 1.5                               # half a step of rounding, one more next to a tile edge (only cuts lie on edges)
 MAX_OFF = MAX_STEPS * 2 ** 0.5                # the same in x and in y, as a distance from a slanting road
@@ -60,6 +105,8 @@ SHORT = 5.0                                   # metres: a shorter bit of a road 
 
 Box = Tuple[int, int, int, int]
 Point = Tuple[float, float]
+Grid = Tuple[int, int]                        # a point in CARIN units that is on the grid of the street tiles
+Key = Tuple[int, int]                         # a segment: BLOCK_ID of the tile, index in section 4
 
 
 @dataclass(frozen=True)
@@ -91,21 +138,38 @@ class Report:
         return "\n".join(out + [f"SUMMARY {'FAIL' if self.faults else 'PASS'} {len(self.faults)} faults"])
 
 
+class Groups:
+    """Which things hang together."""
+
+    def __init__(self) -> None:
+        self.above: Dict[Hashable, Hashable] = {}
+
+    def of(self, a: Hashable) -> Hashable:
+        while self.above.setdefault(a, a) != a:
+            self.above[a] = a = self.above[self.above[a]]
+        return a
+
+    def join(self, a: Hashable, b: Hashable) -> None:
+        self.above[self.of(a)] = self.of(b)
+
+
 # ------------------------------------------------------------------ names and lengths
 STRAIGHT = {"\u2018": "'", "\u2019": "'", "\u201b": "'", "\u2032": "'", "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u2010": "-",
-            "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2015": "-", "\u2212": "-"}
+            "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2015": "-", "\u2212": "-",
+            "\u0142": "l", "\u0111": "d", "\u0127": "h", "\u0167": "t", "\u0131": "i"}
 
 
 def spelling(name: str) -> str:
-    """An OpenStreetMap name as the disc has it: lower case Latin-1, plain quotes and dashes, other letters without accents
-    or as '?'."""
+    """An OpenStreetMap name as the disc has it: lower case Latin-1, single blanks, plain quotes and dashes, other letters without
+    accents or as '?'. Empty when no letter of it can be stored."""
     def letter(ch: str) -> str:
         ch = STRAIGHT.get(ch, ch)
         if ch < "\u0100":
             return ch
         plain = "".join(c for c in unicodedata.normalize("NFKD", ch) if not unicodedata.combining(c))
         return "".join(c if c < "\u0100" else "?" for c in plain)
-    return "".join(map(letter, name.lower())).lower()
+    text = " ".join("".join(map(letter, name.lower())).lower().split())
+    return text if any(c.isalnum() for c in text) or not any(c.isalnum() for c in name) else ""
 
 
 def fold(name: str) -> str:
@@ -147,49 +211,41 @@ def steps_to_line(p: Point, a: Point, b: Point) -> float:
     return hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy) / STEP
 
 
-# ------------------------------------------------------------------ the input
-class Way(NamedTuple):
-    name: Optional[str]
-    points: Tuple[Tuple[int, int], ...]       # CARIN units
-
-
-CLASSES = {c + link for c in ("motorway", "trunk", "primary", "secondary", "tertiary") for link in ("", "_link")} | {
-    "unclassified", "residential", "living_street", "road", "service"}
-
-
-def for_cars(tags: dict) -> bool:
-    """The roads that belong on the disc: the filter of carin/osm/graph.py, and no service roads without a name."""
-    kind, service = tags.get("highway"), tags.get("service")
-    vehicles = next((tags[k] for k in ("motorcar", "motor_vehicle", "vehicle") if tags.get(k)), None)
-    if kind not in CLASSES or tags.get("area") == "yes" or vehicles in ("no", "private"):
-        return False
-    if kind == "service" and (service in ("driveway", "parking_aisle", "drive-through", "emergency_access") or not tags.get("name")):
-        return False
-    return tags.get("access") not in ("no", "private") or vehicles in ("yes", "designated", "permissive", "destination")
-
-
-def read_osm(path: Path) -> List[Way]:
-    """The ways of an Overpass answer."""
-    elements = json.loads(path.read_text(encoding="utf-8"))["elements"]
-    at = {e["id"]: to_carin(e["lon"], e["lat"]) for e in elements if e["type"] == "node"}
-    return [Way(spelling(e["tags"].get("name", "")) or None, tuple(at[n] for n in e["nodes"]))
-            for e in elements if e["type"] == "way" and for_cars(e.get("tags", {}))]
-
-
-def read_graph(path: Path) -> List[Way]:
-    """`{"nodes": [{id, lon, lat}], "segments": [{from, to, shape: [[lon, lat]], highway, name}]}`, filtered already."""
-    graph = json.loads(path.read_text(encoding="utf-8"))
-    at = {n["id"]: (n["lon"], n["lat"]) for n in graph["nodes"]}
-    return [Way(spelling(s.get("name") or "") or None, tuple(to_carin(*p) for p in (at[s["from"]], *s["shape"], at[s["to"]])))
-            for s in graph["segments"] if s["highway"] != "service" or s.get("name")]
-
-
 # ------------------------------------------------------------------ the image
-class Segment(NamedTuple):
-    name: Optional[str]
+class Label(NamedTuple):
+    """What a record of section 2 says about its segments."""
+    name: Optional[str]                       # None: no name, or only a number
     place: Optional[str]
-    points: Tuple[Tuple[int, int], ...]       # CARIN units
+    region: str
+    district: str
+    numbers: Tuple[str, ...]
+
+
+class Segment(NamedTuple):
+    label: Label
+    points: Tuple[Grid, ...]
     metres: int                               # as stored
+    road_class: int
+    direction: int                            # 0 both ways, 1 only from start to end, 2 only from end to start, 3 closed
+    junction: int                             # type
+
+    @property
+    def name(self) -> Optional[str]:
+        return self.label.name
+
+    @property
+    def place(self) -> Optional[str]:
+        return self.label.place
+
+    def leaves(self, end: int) -> bool:
+        """It can be driven away from its start (0) or its end (1)."""
+        return self.direction in (0, 1 + end)
+
+    def arrives(self, end: int) -> bool:
+        return self.direction in (0, 2 - end)
+
+    def called(self) -> str:
+        return repr(self.name or "/".join(self.label.numbers) or "unnamed road")
 
 
 class StreetTile:
@@ -201,23 +257,46 @@ class StreetTile:
         self.box = (f.x0, f.y0, f.x0 + f.width, f.y0 + f.height)
         segs, _, edge = tile.offsets()
         self.segment_at = {segs[id(s)]: i for i, s in enumerate(tile.segs)}
+        self.index_of = {id(s): i for i, s in enumerate(tile.segs)}
         self.edge_offset = {id(n): edge[id(n)] for n in tile.nodes6}
         self.edge_at = {edge[id(n)]: n for n in tile.nodes6}
+        self.labels = [self._label(i) for i in range(len(tile.passive[2]))]
         self.segments = [self._segment(s) for s in tile.segs]
+        self.numbers = [(NO_NUMBER,) * 4 + (0,)] * len(tile.segs)     # filled in from the 0x04 block
 
-    def at(self, node) -> Tuple[int, int]:
+    def at(self, node) -> Grid:
         return self.box[0] + node.u * STEP, self.box[1] + node.v * STEP
 
-    def _text(self, field) -> Optional[str]:
-        return self.tile.text(field[1]) if isinstance(field, tuple) else None
+    def _text(self, value) -> Optional[str]:
+        return self.tile.text(value[1]) if isinstance(value, tuple) else None
 
-    def _segment(self, s) -> Segment:
-        streets, places = self.tile.passive[2], self.tile.passive[1]
-        record = streets[s.name] if s.name < len(streets) else None
-        place = places[record[2][2]] if record and record[2] and record[2][2] < len(places) else None
+    def entries(self, i: int) -> List[Tuple[str, int]]:
+        """(text, flags) of the names that record i of section 2 has in the name index: up to those of the next record."""
+        streets, index = self.tile.passive[2], self.tile.passive[14]
+        first = streets[i][3]
+        after = streets[i + 1][3] if i + 1 < len(streets) else ("S", 14, len(index))
+        return [(self._text(text) or "", flags) for text, _, flags in index[first[2]:after[2]]] if first and after else []
+
+    def _label(self, i: int) -> Label:
+        record, places, entries = self.tile.passive[2][i], self.tile.passive[1], self.entries(i)
+        place = places[record[2][2]] if record[2] and record[2][2] < len(places) else [0, 0]
+        return Label(next((text for text, flags in entries if flags in (NAME, SECOND_NAME)), None), self._text(place[0]),
+                     self._text(place[1]) or "", self._text(record[1]) or "",
+                     tuple(text for text, flags in entries if flags in (FIRST_NUMBER, NEXT_NUMBER)))
+
+    def _segment(self, s: Seg) -> Segment:
+        label = self.labels[s.name] if s.name < len(self.labels) else Label(None, None, "", "", ())
         shape = (struct.unpack_from(">HH", e) for e in s.shape)
         points = (self.at(s.a), *((self.box[0] + u * STEP, self.box[1] + v * STEP) for u, v in shape), self.at(s.b))
-        return Segment(self._text(record[0]) if record else None, self._text(place[0]) if place else None, points, s.u16(0x0C))
+        return Segment(label, points, s.u16(0x0C), s.raw[0x10] & 15, s.raw[0x0B] >> 4 & 3, s.raw[0x11] & 15)
+
+
+class MapLabel(NamedTuple):
+    """A text of a scale layer."""
+    kind: str                                 # road, area, place
+    text: str
+    at: Optional[Grid]                        # label point of an area
+    block: int
 
 
 class Disc:
@@ -230,6 +309,9 @@ class Disc:
         self.stored: Dict[int, bytes] = {}
         self.named: Set[int] = set()          # BLOCK_IDs a pointer leads to
         self.tiles: Dict[int, StreetTile] = {}
+        self.coarse: Dict[int, StreetTile] = {}          # the tiles of the coarse level 0x03
+        self.labels: List[MapLabel] = []      # what the scale layers write on the map
+        self.centres: Dict[Tuple[str, str], Key] = {}    # town or district with its second name -> segment
         self.cd_id: Optional[int] = None
 
     def run(self) -> None:
@@ -243,8 +325,8 @@ class Disc:
             self._step("iso", self._iso, raw)
             self._step("iso", self._files, image)
             if self._step("database", self._load, image):
-                for check in (self._superblock, self._directory, self._block_map, self._tiles, self._twins, self._scale_layers,
-                              self._alignment, self._search, self._reached):
+                for check in (self._superblock, self._directory, self._block_map, self._tiles, self._twins, self._numbers, self._rules,
+                              self._coarse_level, self._through_traffic, self._scale_layers, self._alignment, self._search, self._reached):
                     self._step(check.__name__.strip("_").replace("_", " "), check)
         finally:
             image.close()
@@ -391,17 +473,33 @@ class Disc:
     def _directory(self) -> None:
         """0x07 -> 0x08 -> 0x09 -> tiles."""
         self.layers: Dict[int, int] = {}                      # 0x08 BLOCK_ID -> type of its tiles
+        bad = lambda text: self.r.fault("layers", text)
         d = self.data[self.of_type(0x07)[0]]
         if struct.unpack_from(">I", d, 0x168)[0]:
-            self.r.fault("layers", f"0x07 +0x168 names {struct.unpack_from('>I', d, 0x168)[0]:#x}, a block these discs do not have")
+            bad(f"0x07 +0x168 names {struct.unpack_from('>I', d, 0x168)[0]:#x}, a block these discs do not have")
         at, count = struct.unpack_from(">HH", d, 0x0C)
         for i in range(count):
             self.ref(f"0x07 TMC table {i}", struct.unpack_from(">I", d, at + 20 * i)[0], 0x18)
-        for layer in parse_layer_directory(d):
+        directory = parse_layer_directory(d)
+        for layer in directory:
             if layer.grid and self.ref(f"0x07 layer {layer.index}", layer.grid, 0x08):
                 self._layer(layer.index, layer.grid, layer.root)
-        if STREETS not in self.layers.values():
-            self.r.fault("layers", "0x07 has no layer of street tiles")
+        present = set(self.layers.values())
+        if STREETS not in present:
+            bad("0x07 has no layer of street tiles")
+        # the software takes every scale from its own layer when the records of the layers have parameters, and draws the main roads
+        # of 0x16 at all scales when those of the other scale layers have none
+        with_values = {t for t, scale in SCALES.items() if any(directory[scale.index].params)}
+        if present & set(SCALES) - {ROAD_LINES}:
+            for t in sorted(set(SCALES) - present):
+                bad(f"there is ground, but no layer {t:#04x}, so its scales are empty")
+            for t in sorted(set(SCALES) - with_values):
+                bad(f"the record of layer {t:#04x} has no parameters: the software draws no areas then")
+        elif ROAD_LINES in present:
+            if ROAD_LINES not in with_values:
+                bad(f"the record of layer {ROAD_LINES:#04x} has no parameters")
+            for t in sorted(with_values - {ROAD_LINES}):
+                bad(f"the record of layer {t:#04x} has parameters, but the disc has no such layer: its scales are empty")
 
     def _layer(self, index: int, grid: int, root: Box) -> None:
         bad = lambda text: self.r.fault("layers", f"layer {index}: {text}")
@@ -418,6 +516,8 @@ class Disc:
             if q * node.item_side != side or len(node.pointers) != q * q:
                 bad(f"cell {cell:#x}: {len(node.pointers)} items of {node.item_side} units in a cell of {side}")
                 continue
+            if index not in (STREET_INDEX, COARSE_INDEX) and 0 in node.pointers:
+                bad(f"cell {cell:#x}: {node.pointers.count(0)} items have no tile, so the ground has gaps")
             x0, y0 = root[0] + k // n * side, root[1] + k % n * side
             items = defaultdict(list)
             for j, pointer in enumerate(node.pointers):
@@ -427,14 +527,16 @@ class Disc:
                 elif pointer:
                     items[i].append((x0 + j // q * node.item_side, y0 + j % q * node.item_side))
             for i, tile in enumerate(node.tiles):
-                if self.ref(f"0x09 {cell:#x} tile {i}", tile, STREETS, SCALE):
+                if self.ref(f"0x09 {cell:#x} tile {i}", tile, STREETS, COARSE, *SCALES):
                     found.setdefault(tile, []).extend((x, y, node.item_side) for x, y in items[i])
         kinds = {self.types[t] for t in found}
         if len(kinds) != 1:
             return bad(f"tiles of types {sorted(kinds)}")
-        self.layers[grid] = kinds.pop()
+        self.layers[grid] = kind = kinds.pop()
+        if index != (SCALES[kind].index if kind in SCALES else COARSE_INDEX if kind == COARSE else STREET_INDEX):
+            bad(f"it leads to tiles of type {kind:#04x}")
         for tile, items in found.items():
-            box = struct.unpack_from(">4i", self.data[tile], BOX_AT[self.types[tile]])
+            box = struct.unpack_from(">4i", self.data[tile], SCALE_BOX if kind in SCALES else STREET_BOX)
             area = sum(s * s for _, _, s in items)
             if area != (box[2] - box[0]) * (box[3] - box[1]) or any(
                     not (box[0] <= x and x + s <= box[2] and box[1] <= y and y + s <= box[3]) for x, y, s in items):
@@ -475,11 +577,12 @@ class Disc:
 
     # -------------------------------------------------------------- street tiles
     def _tiles(self) -> None:
-        for block_id in self.of_type(STREETS):
-            try:
-                self.tiles[block_id] = StreetTile(Tile00.parse(self.data[block_id], self.table, UNIT))
-            except BROKEN as e:
-                self.r.fault("tile", f"tile {block_id:#x} cannot be read: {type(e).__name__}: {e}")
+        for tiles, block_type in ((self.tiles, STREETS), (self.coarse, COARSE)):
+            for block_id in self.of_type(block_type):
+                try:
+                    tiles[block_id] = StreetTile(Tile00.parse(self.data[block_id], self.table, UNIT))
+                except BROKEN as e:
+                    self.r.fault("tile", f"tile {block_id:#x} cannot be read: {type(e).__name__}: {e}")
         for block_id, t in self.tiles.items():
             self._tile(block_id, t)
         segments = [s for t in self.tiles.values() for s in t.segments]
@@ -492,7 +595,8 @@ class Disc:
         bad = lambda kind, text: self.r.fault(kind, f"tile {block_id:#x}: {text}")
         tile, w, h = t.tile, (t.box[2] - t.box[0]) // STEP, (t.box[3] - t.box[1]) // STEP
         for text in tile.check():
-            bad("tile rules", text)
+            if not text.startswith("S10 entry"):             # `_rules` looks at them, over the edges of the tiles too
+                bad("tile rules", text)
         if tile.used() > 0x10000:
             bad("tile size", f"{tile.used()} bytes; offsets in a tile are u16")
         for at, block_type in ((0x54, 0x04), (0x58, 0x03)):
@@ -500,19 +604,7 @@ class Disc:
             if other:
                 self.ref(f"tile {block_id:#x} +{at:#x}", other, block_type)
 
-        names = [t._text(r[0]) for r in tile.passive[2] if r[0]]
-        if any(not a.encode("latin-1") < b.encode("latin-1") for a, b in zip(names, names[1:])):
-            wrong = next((a, b) for a, b in zip(names, names[1:]) if not a.encode("latin-1") < b.encode("latin-1"))
-            bad("names", f"section 2 is not sorted: {wrong[0]!r} stands before {wrong[1]!r}")
-        for record in tile.passive[2]:
-            label = record[3] and record[3][2] < len(tile.passive[14]) and tile.passive[14][record[3][2]][0]
-            if record[0] and (not label or t._text(label) != t._text(record[0])):
-                bad("names", f"the record of {t._text(record[0])!r} does not lead to its label in section 14")
-        *_, before, closing = [[0] * 5] * 2 + tile.passive[2]
-        if any(closing[:2]) or not closing[3] or not before[3] or closing[3][2] != before[3][2] + bool(before[0]) or any(
-                s.name == len(tile.passive[2]) - 1 for s in tile.segs):
-            bad("names", "section 2 does not end with a closing record: no text, no segment, and the end of the names in section 14")
-
+        self._names(bad, t)
         runs, last = Counter(), None
         for i, (s, raw) in enumerate(zip(t.segments, tile.segs)):
             if not s.place:
@@ -521,34 +613,231 @@ class Disc:
                 bad("segment length", f"segment {i} ({s.name or 'unnamed'}) says {s.metres} m, its points make {metres(s.points):.0f} m")
             if any(not (0 <= u <= w and 0 <= v <= h) for u, v in [raw.a.xy, raw.b.xy] + [struct.unpack_from(">HH", e) for e in raw.shape]):
                 bad("geometry", f"segment {i} ({s.name or 'unnamed'}) leaves the tile")
-            key = (raw.raw[0x10] & 15, s.name) if s.name else None
+            if raw.raw[0x10] not in ROAD_CLASSES:
+                bad("class", f"segment {i} ({s.name or 'unnamed'}) has the class byte {raw.raw[0x10]:#04x}")
+            key = (raw.raw[0x10] & 15, raw.name) if s.name else None
             runs[key] += key != last
             last = key
         for key, count in runs.items():
             if key and count > 1:
-                bad("runs", f"street {key[1]!r} of class {key[0]} is in {count} runs of section 4, not one")
+                bad("runs", f"street {t.labels[key[1]].name!r} of class {key[0]} is in {count} runs of section 4, not one")
         for node in tile.nodes5 + tile.nodes6:
             for bearing, n in Counter(m[0] for m in tile.members(node)).items():
                 if n > 1:
                     bad("bearings", f"{n} segments leave the node at {node.xy} with the same bearing byte {bearing}")
 
+    def _names(self, bad, t: StreetTile) -> None:
+        """Sections 0, 1, 2 and the name index 14: the country, the towns, the names of the streets, the districts. A record owns
+        the names from its own pointer to that of the next one, so sections 1 and 2 end with a closing record."""
+        tile, text = t.tile, t._text
+        countries, towns, streets, index = (tile.passive[s] for s in (0, 1, 2, 14))
+        at = lambda value: value[2] if isinstance(value, tuple) else -1
+        first_street, first_district = len(towns) - 1, len(index) - sum(bool(r[1]) for r in streets)
+        *_, closing = [[0] * 5] + streets
+        if any(closing[:2]) or at(closing[3]) != first_district or any(s.name == len(streets) - 1 for s in tile.segs):
+            bad("names", "section 2 does not end with a closing record: no text, no segment, and the end of the names in section 14")
+        for i, wanted in enumerate([text(countries[1][0]) if len(countries) > 1 else None] + [text(r[0]) for r in towns[1:-1]]):
+            if i >= len(index) or not wanted or (text(index[i][0]), index[i][2]) != (wanted, 0):
+                bad("names", f"entry {i} of section 14 is not the name of {'the country' if not i else f'town {i}'}, {wanted!r}")
+        for i, r in enumerate(towns[1:], 1):
+            if at(r[3]) != i:
+                bad("names", f"record {i} of section 1 names entry {at(r[3])} of section 14, not {i}")
+            if at(r[4]) != first_district:
+                bad("names", f"record {i} of section 1 gives its town a region in section 14: without a street the unit would lead to "
+                             "the first road of the town, not to its centre")
+        if len(towns) < 3 or any(towns[-1][:2]):
+            bad("names", "section 1 does not end with a closing record behind a town")
+
+        name, district = first_street, first_district
+        index_at = struct.unpack_from(">H", tile.prolog, 8 + 4 * 14)[0]
+        for i, r in enumerate(streets[1:], 1):
+            called = repr(text(r[0])) if r[0] else f"without a name, number {i}"
+            entries = t.entries(i) if r is not closing else []
+            if at(r[3]) != name:
+                bad("names", f"the record {called} names entry {at(r[3])} of section 14, but those before it end at {name}")
+                name = at(r[3])
+            wanted = index_at + 4 * district
+            if r[4] != wanted and (first_district < len(index) or r[4] != 4):      # 4 in a tile without districts
+                bad("names", f"the record {called} names {r[4]} for its district, not {wanted}")
+            if r[1] and (district >= len(index) or text(index[district][0]) != text(r[1])):
+                bad("names", f"the record {called} has the district {text(r[1])!r}, which is not its entry in section 14")
+            kinds = "".join({NAME: "n", SECOND_NAME: "s", FIRST_NUMBER: "N", NEXT_NUMBER: "m"}.get(flags, "?") for _, flags in entries)
+            if r[0] and (not entries or entries[0][0] != text(r[0])):
+                bad("names", f"the record of {text(r[0])!r} does not lead to its label in section 14")
+            elif entries and (not r[0] or not re.fullmatch("nm{0,2}|Nm?s?", kinds)):
+                bad("names", f"the record {called} has names with the flags {', '.join(f'{f:#04x}' for _, f in entries)}")
+            for number in t.labels[i].numbers:
+                if not ROAD_NUMBER.fullmatch(number):
+                    bad("names", f"the record {called} has {number!r} as a road number")
+            name += len(entries)
+            district += bool(r[1])
+        labels = t.labels[1:-1]
+        named = [x.name.encode("latin-1") for x in labels if x.name]
+        wrong = next(((a, b) for a, b in zip(named, named[1:]) if a > b), None)
+        if wrong:
+            bad("names", f"section 2 is not sorted: {wrong[0].decode('latin-1')!r} stands before {wrong[1].decode('latin-1')!r}")
+        for label, n in Counter((x, kind) for i, x in enumerate(labels, 1) for kind in [tuple(f for _, f in t.entries(i))]).items():
+            if n > 1:
+                bad("names", f"section 2 has {n} records for {label[0].name!r} in {label[0].place!r}")
+
+    # -------------------------------------------------------------- house numbers
+    def _numbers(self) -> None:
+        """Block 0x04 of each street tile: left and right at the start, left and right at the end, scheme."""
+        numbered = 0
+        for tile_id, t in self.tiles.items():
+            bad = lambda text: self.r.fault("house numbers", f"tile {tile_id:#x}: {text}")
+            block_id, word = (struct.unpack_from(">I", self.data[tile_id], at)[0] for at in (0x54, 0x70))
+            marked = [bool(s.raw[0x1D] & 1) for s in t.tile.segs]
+            if word != (WITH_NUMBERS if block_id else WITHOUT_NUMBERS):
+                bad(f"header +0x70 is {word:#010x}, but +0x54 names {f'block {block_id:#x}' if block_id else 'no block'}")
+            if self.types.get(block_id) != NUMBERS:
+                if any(marked):
+                    bad(f"{sum(marked)} segments are marked as numbered, but there is no block of numbers")
+                continue
+            d = self.data[block_id]
+            own, block_type, _, first, count, back = struct.unpack_from(">IHHHHI", d)
+            if (own, block_type, first, back) != (block_id, NUMBERS, 16, tile_id):
+                bad(f"block {block_id:#x} has the header {d[:16].hex(' ', 4)}, which does not lead back to the tile")
+            if count != len(marked):
+                bad(f"block {block_id:#x} has {count} records for {len(marked)} segments")
+                continue
+            rows = [struct.unpack_from(">5H", d, 16 + 10 * i) for i in range(count)]
+            for i, (row, mark) in enumerate(zip(rows, marked)):
+                sides, scheme = ((row[0], row[2]), (row[1], row[3])), row[4]
+                used = [side for side in sides if side != (NO_NUMBER, NO_NUMBER)]
+                if scheme > 2 or bool(used) != bool(scheme) or not all(0 < n < NO_NUMBER for side in used for n in side) or \
+                        scheme == 2 and any((a - b) % 2 for a, b in used):
+                    bad(f"segment {i} has the numbers {row}")
+                if mark != bool(scheme):
+                    bad(f"segment {i} is {'' if mark else 'not '}marked as numbered, its record has scheme {scheme}")
+            t.numbers = rows
+            numbered += sum(marked)
+            if not any(marked):
+                bad(f"block {block_id:#x} has no number")
+        longest = max((s.metres for t in self.tiles.values() for s, row in zip(t.segments, t.numbers) if row[4]), default=0)
+        self.r.fact(f"house numbers: {len(self.of_type(NUMBERS))} blocks 0x04, {numbered} segments, the longest {longest} m")
+
+    # -------------------------------------------------------------- bans and closed passages
+    def segment(self, key: Key) -> Segment:
+        return self.tiles[key[0]].segments[key[1]]
+
+    def _called(self, key: Key) -> str:
+        return f"segment {key[1]} of tile {key[0]:#x} ({self.segment(key).called()})"
+
+    def _rules(self) -> None:
+        """Section 10. An entry belongs to the road that is left: its target, and flag 0 / 1 for a banned turn at the start / end
+        of the owner, 2 / 3 for a passage that is closed there."""
+        self.ends: Dict[Grid, List[Tuple[Key, int]]] = defaultdict(list)
+        for tile_id, t in self.tiles.items():
+            for i, s in enumerate(t.segments):
+                self.ends[s.points[0]].append(((tile_id, i), 0))
+                self.ends[s.points[-1]].append(((tile_id, i), 1))
+        self.bans: Set[Tuple[Key, int, Key]] = set()          # (owner, end where it is left, target)
+        self.closed: Set[Tuple[Key, int, Key]] = set()
+        bad = lambda text: self.r.fault("rules", text)
+        used: Set[Key] = set()
+        for tile_id, t in self.tiles.items():
+            for i, raw in enumerate(t.tile.segs):
+                owner = tile_id, i
+                for tid, to, flag in raw.turns:
+                    there = self.tiles.get(tid)
+                    j = t.index_of.get(id(to)) if isinstance(to, Seg) else there.segment_at.get(to) if there else None
+                    if j is None or flag > 3:
+                        bad(f"{self._called(owner)}: an entry with flag {flag} leads to "
+                            f"{'its tile' if isinstance(to, Seg) else f'offset {to} of tile {tid:#x}'}, which is no segment or no known flag")
+                        continue
+                    entry = owner, flag & 1, (tid, j)
+                    if entry in self.bans | self.closed:
+                        bad(f"{self._called(owner)}: two entries at end {flag & 1} lead to {self._called(entry[2])}")
+                    (self.closed if flag & 2 else self.bans).add(entry)
+                for end, n in Counter(flag & 1 for _, _, flag in raw.turns).items():
+                    if n > MOST_BANS:
+                        bad(f"{self._called(owner)} has {n} entries at end {end}, the software collects {MOST_BANS}")
+        for owner, end, target in sorted(self.bans):
+            here = self.segment(owner).points[-end]
+            if not self.segment(owner).arrives(end):
+                bad(f"{self._called(owner)}: a ban at end {end}, where no car arrives (one-way)")
+            ways = list(self._ways_to(here, target, owner))
+            if not ways:
+                bad(f"{self._called(owner)}: a ban at end {end} on {self._called(target)}, which cannot be entered from there, "
+                    f"also not over at most {MOST_BETWEEN} roads and {LONGEST_BETWEEN} m of junction type {BETWEEN}")
+            used.update(key for way in ways for key in way)
+        for owner, end, target in sorted(self.closed):
+            here = self.segment(owner).points[-end]
+            back = [e for key, e in self.ends[here] if key == target]
+            if owner == target or not back:
+                bad(f"{self._called(owner)}: a closed passage at end {end} to {self._called(target)}, which does not start there")
+            elif (target, back[0], owner) not in self.closed:
+                bad(f"{self._called(owner)}: the passage at end {end} to {self._called(target)} is closed in one direction only")
+        for tile_id, t in self.tiles.items():
+            for i, s in enumerate(t.segments):
+                if s.junction == BETWEEN and (tile_id, i) not in used:
+                    bad(f"{self._called((tile_id, i))} has junction type {BETWEEN}, but no ban leads over it")
+        self.r.fact(f"rules: {len(self.bans)} banned turns, {sum(1 for way in used)} roads between the two of a ban, "
+                    f"{len(self.closed)} entries for closed passages")
+
+    def _ways_to(self, here: Grid, target: Key, owner: Key) -> Iterator[Tuple[Key, ...]]:
+        """The roads of junction type 9 that lead from a node to one where the target can be entered."""
+        todo: List[Tuple[Grid, Tuple[Key, ...], int]] = [(here, (), 0)]
+        while todo:
+            point, way, length = todo.pop()
+            for key, end in self.ends[point]:
+                s = self.segment(key)
+                if key == target and s.leaves(end):
+                    yield way
+                elif s.junction == BETWEEN and key not in way and key != owner and s.leaves(end) and len(way) < MOST_BETWEEN and \
+                        length + s.metres <= LONGEST_BETWEEN:
+                    todo.append((s.points[end - 1], way + (key,), length + s.metres))
+
+    def _through_traffic(self) -> None:
+        """Run in the emulator, the software does not enter a street of an ordinary class that can be reached only over class 6."""
+        shut = {self.segment(owner).points[-end] for owner, end, _ in self.closed}
+        streets = {(tile_id, i): s for tile_id, t in self.tiles.items() for i, s in enumerate(t.segments)}
+        ends = {key: [(p, key if p in shut else None) for p in (s.points[0], s.points[-1])] for key, s in streets.items()}
+        free = [key for key, s in streets.items() if s.road_class != RESTRICTED]
+        self.r.fact(f"class 6: {len(streets) - len(free)} segments of private or gated streets")
+        if len(free) in (0, len(streets)):
+            return
+        whole, ordinary = Groups(), Groups()
+        for key, (a, b) in ends.items():
+            whole.join(a, b)
+            if streets[key].road_class != RESTRICTED:
+                ordinary.join(a, b)
+        group = {key: ordinary.of(ends[key][0]) for key in free}
+        main = Counter(group.values()).most_common(1)[0][0]
+        fine = {main} | {g for key, g in group.items() if streets[key].road_class <= MAIN_CLASS}
+        centre = whole.of(main)
+        behind = defaultdict(set)
+        for key, g in group.items():
+            if g not in fine and whole.of(ends[key][0]) == centre:
+                behind[g].add(key)
+        for keys in behind.values():
+            names = sorted({streets[key].called() for key in keys})
+            self.r.fault("class", f"{len(keys)} segments of an ordinary class can be reached only over class 6: {', '.join(names[:5])}")
+
     def _twins(self) -> None:
         """Edge nodes: the BLOCK_ID, the offset and the place of the twin, both ways; turn targets and neighbour lists."""
-        for block_id, t in self.tiles.items():
+        self._twins_of(self.tiles, STREETS)
+        self._twins_of(self.coarse, COARSE)
+
+    def _twins_of(self, tiles: Dict[int, StreetTile], kind: int) -> None:
+        for block_id, t in tiles.items():
             neighbours = [struct.unpack_from(">I", r)[0] for r in t.tile.raw_sections[9]]
-            for other in neighbours + [struct.unpack_from(">I", r)[0] for r in t.tile.raw_sections[8]]:
-                self.ref(f"tile {block_id:#x} section 9", other, STREETS)
+            for other in neighbours:
+                self.ref(f"tile {block_id:#x} section 9", other, kind)
+            for other in {struct.unpack_from(">I", r)[0] for r in t.tile.raw_sections[8]} - {0}:
+                self.ref(f"tile {block_id:#x} section 8", other, STREETS)
             for other in {x[0] for s in t.tile.segs for x in s.turns + s.tolls}:
-                self.ref(f"tile {block_id:#x} section 10 or 13", other, STREETS)
+                self.ref(f"tile {block_id:#x} section 10 or 13", other, kind)
             for node in t.tile.nodes6:
                 other, offset = node.ext[:2]
                 where = f"tile {block_id:#x}, edge node at {node.xy}"
-                if not self.ref(where, other, STREETS) or other not in self.tiles:
+                if not self.ref(where, other, kind) or other not in tiles:
                     continue
                 bad = lambda text: self.r.fault("twins", f"{where}: {text}")
                 if other not in neighbours:
                     bad(f"its neighbour {other:#x} is not in section 9")
-                there, (x, y) = self.tiles[other], t.at(node)
+                there, (x, y) = tiles[other], t.at(node)
                 twin = there.edge_at.get(offset)
                 if twin is None:
                     bad(f"offset {offset} in tile {other:#x} is no edge node")
@@ -562,29 +851,313 @@ class Disc:
                 x, y = t.at(node)
                 beyond = [(x - (x == t.box[0]), y)] if x in (t.box[0], t.box[2]) else []
                 beyond += [(x, y - (y == t.box[1]))] if y in (t.box[1], t.box[3]) else []
-                for other in (i for p in beyond for i, o in self.tiles.items()
+                for other in (i for p in beyond for i, o in tiles.items()
                               if i != block_id and o.box[0] <= p[0] < o.box[2] and o.box[1] <= p[1] < o.box[3]):
                     self.r.fault("twins", f"tile {block_id:#x}: the node at {node.xy} lies on the edge to tile {other:#x} without a twin")
 
-    # -------------------------------------------------------------- main roads
+    # -------------------------------------------------------------- the coarse road level
+    def _coarse_level(self) -> None:
+        bad = lambda text: self.r.fault("coarse level", text)
+        there = {i: set() for i in self.coarse}               # coarse tile -> street tiles that name it as the one above
+        for tile_id, t in self.tiles.items():
+            above = struct.unpack_from(">I", self.data[tile_id], 0x58)[0]
+            if above in there:
+                there[above].add(tile_id)
+            for level, at in enumerate(AWAY, 1):
+                word = struct.unpack_from(">I", self.data[tile_id], at)[0]
+                if level != COARSE or not self.coarse:
+                    if word != NO_LEVEL:
+                        bad(f"tile {tile_id:#x} is {word} m from the level {level:#04x}, which is not there: the software refuses long routes")
+                elif abs(word - self._away(t)) > 5 + 0.02 * word:
+                    bad(f"tile {tile_id:#x} is {word} m from the level {level:#04x}, by its nodes {self._away(t):.0f} m")
+        if not self.coarse:
+            return self.r.fact("coarse level: none")
+        for block_id, t in self.coarse.items():
+            self._coarse_tile(block_id, t, there[block_id])
+        self._coarse_nodes(bad)
+        self._coarse_segments(bad)
+
+    def _away(self, t: StreetTile) -> float:
+        """Metres to the nearest coarse node from the corner that has the longest way to one."""
+        nodes = [c.at(n) for c in self.coarse.values() for n in c.tile.nodes5 + c.tile.nodes6]
+        x0, y0, x1, y1 = t.box
+        return max(min(metres((corner, n)) for n in nodes) for corner in ((x0, y0), (x0, y1), (x1, y0), (x1, y1)))
+
+    def _coarse_tile(self, block_id: int, t: StreetTile, below: Set[int]) -> None:
+        bad = lambda text: self.r.fault("coarse level", f"tile {block_id:#x}: {text}")
+        for text in t.tile.check():
+            bad(text)
+        if t.tile.used() > MOST_BYTES:
+            bad(f"{t.tile.used()} bytes, the largest on the donor are below {MOST_BYTES}")
+        words = struct.unpack_from(">8I", self.data[block_id], 0x54)
+        if words[:2] + words[3:] != (0, 0) + (NO_LEVEL,) * 3 + (0, WITHOUT_NUMBERS):
+            bad(f"its header has {' '.join(f'{w:#x}' for w in words)} at +0x54")
+        cells = [struct.unpack_from(">I", r)[0] for r in t.tile.raw_sections[8]]
+        if set(cells) - {0} != below:
+            bad(f"section 8 names {len(set(cells) - {0})} street tiles, {len(below)} name this tile as the one above")
+        side = words[2]
+        if side != min((min(b[2] - b[0], b[3] - b[1]) for b in (self.tiles[i].box for i in below)), default=0):
+            return bad(f"its cells have {side} units, not the shortest side of a tile below")
+        x0, y0, x1, y1 = t.box
+        columns, rows = (x1 - x0) // side, (y1 - y0) // side
+        if len(cells) != columns * rows or len(cells) > MOST_CELLS:
+            return bad(f"{len(cells)} cells, not {columns} x {rows}")
+        for k, cell in enumerate(cells):
+            x, y = x0 + k // rows * side + side // 2, y0 + k % rows * side + side // 2
+            under = next((i for i, s in self.tiles.items() if s.box[0] <= x < s.box[2] and s.box[1] <= y < s.box[3]), 0)
+            if cell != under:
+                bad(f"cell {k} names {cell:#x}, the tile under it is {under:#x}")
+
+    def _coarse_nodes(self, bad) -> None:
+        """Every coarse node is a street node with the same flags, and only those are marked there."""
+        self.coarse_points: Set[Grid] = set()
+        flags = {}
+        for t in self.coarse.values():
+            for n in t.tile.nodes5 + t.tile.nodes6:
+                self.coarse_points.add(t.at(n))
+                flags[t.at(n)] = n.flags
+        found: Dict[Grid, Set[int]] = defaultdict(set)
+        for t in self.tiles.values():
+            for n in t.tile.nodes5 + t.tile.nodes6:
+                found[t.at(n)].add(n.flags)
+                if n.flags >> 14 != (2 if t.at(n) in flags else 3):
+                    bad(f"the street node at {place_of(t.at(n))} has the flags {n.flags:#06x}, "
+                        f"it is {'' if t.at(n) in flags else 'not '}on the coarse level")
+        for p, value in flags.items():
+            if value not in found.get(p, ()):
+                bad(f"the node at {place_of(p)} has the flags {value:#06x}, the street nodes there {sorted(map(hex, found.get(p, ())))}")
+
+    def _coarse_segments(self, bad) -> None:
+        """Follow the street segments of every coarse one, then compare the bans."""
+        main = {(i, k) for i, t in self.tiles.items() for k, s in enumerate(t.segments) if s.road_class <= COARSE_CLASS}
+        raw = lambda key: self.tiles[key[0]].tile.segs[key[1]].raw
+        outer: Dict[Tuple[Key, int], Tuple[Key, int]] = {}      # street segment and its end -> coarse segment and its end
+        taken: Counter = Counter()
+        groups, length, streets_of = Groups(), 0, Counter()        # number of streets by the start of their coarse segment
+        for tile_id, t in self.coarse.items():
+            for i, (s, r) in enumerate(zip(t.segments, t.tile.segs)):
+                key, r = (tile_id, i), r.raw
+                called = f"segment {i} of tile {tile_id:#x} at {place_of(s.points[0])}"
+                length += s.metres
+                starts = [(k, e) for k, e in self.ends.get(s.points[0], ()) if k in main and raw(k)[0x0E + e] == r[0x0E]
+                          and raw(k)[0x10] == r[0x10]]
+                if not starts:
+                    bad(f"{called}: no street of its class leaves there with its bearing")
+                    continue
+                way, vertices = [starts[0]], set()
+                while True:
+                    k, entered = way[-1]
+                    street = self.segment(k)
+                    vertices.update(street.points)
+                    here = street.points[entered - 1]
+                    if here in self.coarse_points or len(way) > len(main):
+                        break
+                    on = [(o, e) for o, e in self.ends[here] if o in main and o != k]
+                    if len(on) != 1:
+                        break
+                    way += on
+                taken.update(k for k, _ in way)
+                last, entered = way[-1]
+                if here != s.points[-1] or raw(last)[0x0F - entered] != r[0x0F]:
+                    bad(f"{called}: its streets end at {place_of(here)}, or with another bearing")
+                    continue
+                if sum(self.segment(k).metres for k, _ in way) != s.metres:
+                    bad(f"{called}: {s.metres} m, its streets have {sum(self.segment(k).metres for k, _ in way)} m")
+                for k, e in way:
+                    street, q = self.segment(k), raw(k)
+                    turned = {0: 0, 1: 2, 2: 1, 3: 3}[street.direction] if e else street.direction
+                    if (q[0x10], q[0x0B] & 0xCF, turned, q[0x0A] & 0x80, q[0x18]) != \
+                            (r[0x10], r[0x0B] & 0xCF, s.direction, r[0x0A] & 0x80, r[0x18]):
+                        bad(f"{called}: class, form, direction, built-up bit or slip role is not that of {self._called(k)}")
+                if r[0x0A] not in {raw(k)[0x0A] for k, _ in way}:
+                    bad(f"{called}: speed {r[0x0A]:#04x} is that of none of its streets")
+                if not set(s.points) <= vertices:
+                    bad(f"{called}: {len(set(s.points) - vertices)} of its points are not on its streets")
+                outer[way[0]] = key, 0
+                outer[last, 1 - entered] = key, 1
+                groups.join(s.points[0], s.points[-1])
+                streets_of[s.points[0]] += len(way)
+        for k in sorted(main):
+            if taken[k] != 1:
+                bad(f"{self._called(k)} is in {taken[k]} coarse segments, not in one")
+        want, have = set(), set()
+        for kind, entries in ((0, self.bans), (2, self.closed)):
+            for owner, end, target in entries:
+                entered = self._entered(owner, end, target, main) if {owner, target} <= main else None
+                if entered is None:
+                    continue
+                if (owner, end) in outer and (target, entered) in outer:
+                    want.add((outer[owner, end], outer[target, entered][0], kind))
+                else:
+                    bad(f"{self._called(owner)}: the coarse level runs through its {'closed passage' if kind else 'ban'} at end {end}")
+        for tile_id, t in self.coarse.items():
+            for i, segment in enumerate(t.tile.segs):
+                for other, to, flag in segment.turns:
+                    there = self.coarse.get(other)
+                    j = t.index_of.get(id(to)) if isinstance(to, Seg) else there.segment_at.get(to) if there else None
+                    have.add((((tile_id, i), flag & 1), None if j is None else (other, j), flag & 2))
+        for text, entries in (("is missing", want - have), ("is not on the streets", have - want)):
+            for (owner, end), target, kind in sorted(entries, key=repr):
+                bad(f"the {'closed passage' if kind else 'ban'} from end {end} of coarse segment {owner[1]} of tile {owner[0]:#x} "
+                    f"to {target} {text}")
+        parts: Counter = Counter()
+        for point, n in streets_of.items():
+            parts[groups.of(point)] += n
+        share = max(parts.values(), default=0) / max(1, sum(parts.values()))
+        if share < JOINED:
+            bad(f"only {100 * share:.0f} % of its streets hang together: the software refuses long routes over loose pieces")
+        self.r.fact(f"coarse level: {len(self.coarse)} tiles 0x03, {sum(len(t.segments) for t in self.coarse.values())} segments of {len(main)} street "
+                    f"segments, {len(self.coarse_points)} nodes, {length / 1000:.1f} km, {len(have)} bans and closed passages, "
+                    f"{100 * share:.0f} % in one part, largest {max(t.tile.used() for t in self.coarse.values())} bytes")
+
+    def _entered(self, owner: Key, end: int, target: Key, main: Set[Key]) -> Optional[int]:
+        """The end at which the target of an entry is entered, when it is reached over streets of the coarse level only."""
+        here, there = self.segment(owner).points[-end], self.segment(target).points
+        for way in ([()] if here in (there[0], there[-1]) else self._ways_to(here, target, owner)):
+            if set(way) <= main:
+                for k in way:
+                    a, b = self.segment(k).points[0], self.segment(k).points[-1]
+                    here = b if here == a else a
+                return int(here != there[0])
+        return None
+
+    # -------------------------------------------------------------- the ground: the scale layers
     def _scale_layers(self) -> None:
-        count = 0
-        for block_id in self.of_type(SCALE):
-            d = self.data[block_id]
-            bad = lambda text: self.r.fault("scale layer", f"block {block_id:#x}: {text}")
-            (lines, n), (points, n_points) = struct.unpack_from(">HH", d, 16), struct.unpack_from(">HH", d, 20)
-            box = struct.unpack_from(">4i", d, BOX_AT[SCALE])
-            limits = (box[2] - box[0]) // STEP, (box[3] - box[1]) // STEP
-            starts = [struct.unpack_from(">H", d, lines + 16 * i + 2)[0] for i in range(n + 1)]
-            if n and (starts[0] != points or starts[-1] != points + 4 * n_points or
-                      any(b - a < 8 or (b - a) % 4 for a, b in zip(starts, starts[1:]))):
-                bad(f"the {n} lines do not share out the {n_points} vertices")
-            outside = sum(not (u <= limits[0] and v <= limits[1])
-                          for u, v in struct.iter_unpack(">HH", d[points:points + 4 * n_points]))
-            if outside:
-                bad(f"{outside} vertices lie outside the box")
-            count += n
-        self.r.fact(f"main roads: {len(self.of_type(SCALE))} blocks 0x16, {count} lines")
+        countries = {t.tile.passive[0][1][1] for t in self.tiles.values() if len(t.tile.passive[0]) > 1}
+        self.unsigned = self.unsorted = self.large = 0
+        for block_type in sorted(SCALES):
+            found = [self._scale_block(block_id, SCALES[block_type].shift, countries) for block_id in self.of_type(block_type)]
+            if found:
+                areas, lines, vertices = map(sum, zip(*found))
+                self.r.fact(f"ground: {len(found)} blocks {block_type:#04x}, {areas} areas, {lines} lines, {vertices} vertices")
+        for count, text in ((self.unsigned, "road numbers do not have language 0 and flag 0x10: the software draws no road signs"),
+                            (self.unsorted, "areas and lines do not stand in the order of their size"),
+                            (self.large, f"blocks have more than {MOST_BYTES} bytes, the most in a block of the donor")):
+            if count and set(self.types.values()) & set(SCALES) - {ROAD_LINES}:
+                self.r.fault("scale layer", f"{count} {text}")
+            elif count:                                       # discs of roads alone were first made so; the software takes and draws them
+                self.r.fact(f"note: {count} {text}")
+        kinds = Counter(x.kind for x in self.labels)
+        self.r.fact(f"on the map: {kinds['road']} road numbers, {kinds['area']} names of areas, {kinds['place']} names of places")
+
+    def _scale_block(self, block_id: int, shift: int, countries: Set[int]) -> Tuple[int, int, int]:
+        """The numbers of areas, lines and vertices."""
+        d = self.data[block_id]
+        bad = lambda text: self.r.fault("scale layer", f"block {block_id:#x}: {text}")
+        (s0, n0), (s1, n1), (s2, n2), (s3, n3), _, (s5, n5) = (struct.unpack_from(">HH", d, 8 + 4 * i) for i in range(6))
+        box, form = struct.unpack_from(">4i", d, SCALE_BOX), struct.unpack_from(">HH", d, SCALE_BOX + 16)
+        if form != (1, shift):
+            bad(f"vertices of form {form[0]} and shift {form[1]}, not 1 and {shift}")
+        limits = [(high - low) >> shift for low, high in zip(box, box[2:])]
+        if s0 != SCALE_BOX + 20 or max(limits) > 0xFFFF:
+            bad(f"section 0 starts at {s0}, or the box {box} is too large")
+        at_area = s1 or s0 + 4 * (n0 + 1)                     # a block with nothing in it has the closing record there
+        records = [struct.unpack_from(">HHIiiHH", d, at_area + 20 * i) for i in range(n1 + (bool(n1) or not n2))]
+        lines = [struct.unpack_from(">HHIHHHH", d, s2 + 16 * i) for i in range(n2 + bool(n2))]
+
+        # section 0: every record belongs to one category
+        groups = [struct.unpack_from(">BBH", d, s0 + 4 * i) for i in range(n0 + 1)]
+        firsts = {0: [at_area + 20 * i for i in range(n1 + 1)], 1: [s2 + 16 * i for i in range(n2 + 1)]}
+        order = [(flag, (LINES if flag else AREAS).index(code)) if flag < 2 and code in (LINES if flag else AREAS) else (9, 9)
+                 for code, flag, _ in groups[:-1]]
+        if order != sorted(set(order)) or (9, 9) in order:
+            bad(f"the categories {', '.join(f'{code:#04x}' for code, *_ in groups[:-1])} are unknown or not in their order")
+            return n1, n2, n3
+        code_of: Dict[int, int] = {}
+        for flag, section in firsts.items():
+            own = [(code, at) for code, f, at in groups[:-1] if f == flag]
+            starts = [at for _, at in own] + [section[-1]]
+            if (own and starts[0] != section[0]) or starts != sorted(starts) or set(starts) - set(section) or (len(section) > 1 and not own):
+                bad(f"the categories do not share out the {len(section) - 1} {'lines' if flag else 'areas'}")
+                return n1, n2, n3
+            code_of.update((at, code) for (code, low), high in zip(own, starts[1:]) for at in section if low <= at < high)
+        last = firsts[1][-1] if n2 else firsts[0][-1]
+        if groups[-1] != (0, 0, last):
+            bad(f"the last record of section 0 names {groups[-1][2]:#x}, not the closing record of the last section used at {last:#x}: "
+                "the software runs into exceptions")
+
+        # sections 1 and 2 share out the vertices and the names
+        both = [(at, r[0], r[1], r[-1]) for at, r in zip(firsts[0], records[:n1])]
+        both += [(at, r[0], r[1], r[5]) for at, r in zip(firsts[1], lines[:n2])]
+        end = (0, 0, lines[-1][1], lines[-1][5]) if n2 else (0, 0, records[-1][1], records[-1][-1])
+        starts, names = [r[2] for r in both + [end]], [r[3] for r in both + [end]]
+        if starts[0] != s3 or starts[-1] != s3 + 4 * n3 or any(b - a < 4 or (b - a) % 4 for a, b in zip(starts, starts[1:])):
+            bad(f"the {n1} areas and {n2} lines do not share out the {n3} vertices")
+            return n1, n2, n3
+        if n1 and n2 and (records[-1][1], records[-1][-1]) != (starts[n1], names[n1]):
+            bad("the closing record of the areas does not name the first vertex and name of the lines")
+        if n5 and (names[0], names[-1]) != (s5, s5 + 4 * n5) or any(b < a or (b - a) % 4 for a, b in zip(names, names[1:])):
+            bad(f"the {n1} areas and {n2} lines do not share out the {n5} names")
+            return n1, n2, n3
+        vertices = list(struct.iter_unpack(">HH", d[s3:s3 + 4 * n3]))
+        outside = sum(not (u <= limits[0] and v <= limits[1]) for u, v in vertices)
+        if outside:
+            bad(f"{outside} vertices lie outside the box")
+
+        points_of = lambda i: [(box[0] + (u << shift), box[1] + (v << shift))
+                               for u, v in vertices[(starts[i] - s3) // 4:(starts[i + 1] - s3) // 4]]
+        used, before = max(starts[-1], names[-1] if n5 else 0), {}
+        for i, (at, text_at, _, name_at) in enumerate(both):
+            code, points = code_of[at], points_of(i)
+            text = self._string(block_id, text_at)
+            what = f"{'line' if i >= n1 else 'area'} {i - n1 if i >= n1 else i} of category {code:#04x}" + (f" ({text!r})" if text else "")
+            entries = [(self._string(block_id, t), language, flags) for t, language, flags in
+                       struct.iter_unpack(">HBB", d[name_at:names[i + 1]])]
+            used = max([used] + [t + len(self._string(block_id, t)) + 1 for t, *_ in struct.iter_unpack(">HBB", d[name_at:names[i + 1]])])
+            if (entries[0][0] if entries else "") != text:
+                bad(f"{what} has the name entry {entries[0][0] if entries else 'none'!r}")
+            if i >= n1:
+                self._line(bad, what, code, text, points, lines[i - n1], entries, countries)
+            else:
+                self._area(bad, what, code, points, records[i], entries, 1 << shift)
+                if text:
+                    self.labels.append(MapLabel("area" if len(points) > 1 else "place", text, records[i][3:5], block_id))
+            if text and code in MAIN_ROADS:
+                self.labels.append(MapLabel("road", text, None, block_id))
+            size = lines[i - n1][2] if i >= n1 else records[i][2]
+            self.unsorted += size < before.get(code, 0)
+            before[code] = size
+        if used > MOST_BYTES:
+            self.large += 1
+        return n1, n2, n3
+
+    def _line(self, bad, what: str, code: int, text: str, points: List[Grid], record: tuple, entries: List[tuple], countries: Set[int]) -> None:
+        length, country = metres(points), record[6]
+        if len(points) < 2:
+            bad(f"{what} has a single vertex")
+        if abs(record[2] - length) > 2 + 0.01 * length:
+            bad(f"{what} says {record[2]} m, its vertices make {length:.0f} m")
+        road = code in MAIN_ROADS
+        if country not in (countries if road else {0}):
+            bad(f"{what} has country {country:#x}")
+        if road and text and not ROAD_NUMBER.fullmatch(text):
+            bad(f"{what} is no road number")
+        self.unsigned += road and bool(entries) and entries[0][1:] != (0, 0x10)
+        if not road and entries and entries[0][2]:
+            bad(f"{what} has a name with flag {entries[0][2]:#04x}")
+
+    def _area(self, bad, what: str, code: int, points: List[Grid], record: tuple, entries: List[tuple], step: int) -> None:
+        size, at = record[2], record[3:5]
+        if entries and (not entries[0][1] or entries[0][2]):
+            bad(f"{what} has a name with language {entries[0][1]} and flag {entries[0][2]:#04x}")
+        if len(points) == 1:                                  # the name of a place
+            if code != BUILT_UP or not entries:
+                bad(f"{what} has one vertex: only a built-up area with a name can")
+            elif max(abs(p - q) for p, q in zip(points[0], at)) > step:
+                bad(f"{what} has its label away from its vertex")
+            return
+        if len(set(points)) < 3 or points[0] == points[-1]:
+            return bad(f"{what} is no ring of three points or more, or repeats its first point")
+        (x0, y0), k = points[0], cos(radians(points[0][1] / K)) * (111_320.0 / K) ** 2
+        area = sum((a[0] - x0) * (b[1] - y0) - (b[0] - x0) * (a[1] - y0) for a, b in zip(points, points[1:] + points[:1])) / 2 * k
+        if area >= 0:
+            bad(f"{what} is {'counter-clockwise' if area else 'without area'}")
+        whole = size if size < PACKED_SIZE else PACKED_SIZE + (size - PACKED_SIZE + 1) ** 2
+        slack = RING_STEPS * step / K * 111_320.0 * metres(points + points[:1])        # outlines are made simpler, and rounded
+        if abs(area) > 1.01 * whole + slack:
+            bad(f"{what} says {size} m2, its part here has {abs(area):.0f}")
+        elif size < 1:
+            bad(f"{what} has no size")
 
     # -------------------------------------------------------------- search
     def _string(self, block_id: int, at: int) -> str:
@@ -628,11 +1201,17 @@ class Disc:
         if not found:
             return self.r.fact("search: none of the blocks 0x0C to 0x0F, so no destination entry")
         sb = self.data[next(iter(self.types))]
-        streets = defaultdict(set)                            # (place, street) -> {(tile, segment index)}
-        for block_id, t in self.tiles.items():
+        # a town (name, region), or a district with its town as the second name -> street -> district -> segments
+        streets: Dict[Tuple[str, str], Dict[str, Dict[str, Set[Key]]]] = defaultdict(lambda: defaultdict(lambda: defaultdict(set)))
+        inside: Dict[Tuple[str, str], Set[Key]] = defaultdict(set)
+        for tile_id, t in self.tiles.items():
             for i, s in enumerate(t.segments):
-                if s.name:
-                    streets[fold(s.place or ""), fold(s.name)].add((block_id, i))
+                town, key = (s.place or "", s.label.region), (tile_id, i)
+                part = (s.label.district, town[0])
+                for place in (town, part)[:1 + bool(part[0])]:
+                    inside[place].add(key)
+                    if s.name:
+                        streets[place][s.name]["" if place == part else part[0]].add(key)
 
         reached: Set[Tuple[int, int]] = set()
         countries = list(self._records("superblock +0xc", LETTERS, struct.unpack_from(">IHH", sb, 0x0C)))
@@ -643,77 +1222,151 @@ class Disc:
             record = struct.unpack_from(">H", self.data[block_id], at + 6)[0]
             if self._inside(f"country {name!r}", block_id, 1, 56, record, 1):
                 roots.setdefault(struct.unpack_from(">IHH", self.data[block_id], record), name)
-        lists = 0
+        listed: List[Tuple[str, str]] = []
         for root, country in roots.items():
-            for block_id, at, place in list(self._records(f"country {country!r}", PLACE_TRIE, root)):
-                reached.add((block_id, at))
-                record = struct.unpack_from(">H", self.data[block_id], at + 6)[0]
-                if self._inside(f"place {place!r}", block_id, 1, 24, record, 1):
-                    lists += 1
-                    self._place(place, struct.unpack_from(">IHHHHIHH", self.data[block_id], record), streets, reached)
+            entries = self._entries_of(f"country {country!r}", PLACE_TRIE, root, reached)
+            self._in_order(f"country {country!r}", entries)
+            for (name, second), block_id, record in entries:
+                if self._inside(f"place {name!r}", block_id, 1, 24, record, 1):
+                    listed.append((name, second))
+                    self._place((name, second), struct.unpack_from(">IHHHHIHH", self.data[block_id], record), streets.get((name, second), {}),
+                                inside[name, second], reached)
+        for place in sorted(set(streets) - set(listed)):
+            self.r.fault("search records", f"{place[0]!r}, {place[1]!r} is in no list of towns, it has {len(streets[place])} streets")
         for block_type in (PLACES, STREET_LIST):
-            for block_id in self.of_type(block_type):
+            blocks = self.of_type(block_type)
+            for block_id, after, before in zip(blocks, blocks[1:] + [0], [0] + blocks):
                 start, n = struct.unpack_from(">HH", self.data[block_id], 8)
                 lost = sum((block_id, start + 8 * i) not in reached for i in range(n))
                 if lost:
                     self.r.fault("unreachable", f"{lost} of {n} names in block {block_id:#x} of type {block_type:#04x} are in no letter trie")
-                after, before = struct.unpack_from(">II", self.data[block_id], 0x28)
-                for other in {after, before} - {0}:
-                    self.ref(f"{block_type:#04x} block {block_id:#x} chain", other, block_type)
-        self.r.fact(f"search: countries {', '.join(c[2] for c in countries)}; {lists} place lists over {len(streets)} streets")
+                chain = struct.unpack_from(">II", self.data[block_id], 0x28)
+                if chain != (after, before):
+                    self.r.fault("search pointers", f"{block_type:#04x} block {block_id:#x} has the neighbours {chain[0]:#x} and {chain[1]:#x} "
+                                                    f"in its chain, not {after:#x} and {before:#x}")
+                if len(self.data[block_id]) > MOST_BYTES:
+                    self.r.fault("search pointers", f"{block_type:#04x} block {block_id:#x} has more than {MOST_BYTES} bytes")
+        self.r.fact(f"search: countries {', '.join(c[2] for c in countries)}; {len(listed)} towns and districts, "
+                    f"{len({s.name for t in self.tiles.values() for s in t.segments} - {None})} street names")
 
-    def _place(self, place: str, record: Sequence[int], streets: Dict[tuple, Set[tuple]], reached: Set[tuple]) -> None:
-        """One 0x0C record: the city centre, and its list of streets with all links."""
-        everything = place.strip() == "*"                     # the list of the whole country: "street, place"
-        *root, poi, pois, centre, offset, _ = record
-        if centre and self.ref(f"place {place!r}, centre", centre, STREETS) and offset and centre in self.tiles and \
-                offset not in self.tiles[centre].segment_at:
-            self.r.fault("search links", f"place {place!r}: its centre {offset} in tile {centre:#x} is no segment")
-        linked, listed, seen, previous = defaultdict(set), set(), set(), ""
-        for block_id, at, name in self._records(f"place {place!r}", STREET_TRIE, tuple(root)):
+    def _entries_of(self, where: str, trie: int, root: Tuple[int, int, int], reached: Set[Tuple[int, int]]
+                    ) -> List[Tuple[Tuple[str, str], int, int]]:
+        """((name, second name), block, offset of the record) of every entry of a list, in order."""
+        out, seen = [], set()
+        for block_id, at, name in self._records(where, trie, root):
             if (block_id, at) in seen:
                 continue                                      # one group can hang on two letters, an accented and a plain one
             seen.add((block_id, at))
-            if fold(name) < previous:
-                self.r.fault("search names", f"list of {place!r}: {name!r} stands behind {previous!r}")
-            previous = fold(name)
-            street, _, town = name.rpartition(", ") if everything else (name, "", place)
-            key = fold(town), fold(street)
-            listed.add(fold(name))
-            pointer = struct.unpack_from(">H", self.data[block_id], at + 6)[0]
-            where = f"street {name!r} in the list of {place!r}"
-            if not self._inside(where, block_id, 1, 6, pointer, 1):
-                continue
-            first, count = struct.unpack_from(">HB", self.data[block_id], pointer)
-            if not self._inside(where, block_id, 2, 24, first, count):
-                continue
-            for k in range(count):
-                x, y, *_, tile_id, offset, n = struct.unpack_from(">iiHHHHIHH", self.data[block_id], first + 24 * k)
-                if not self.ref(where, tile_id, STREETS) or tile_id not in self.tiles:
-                    continue
-                t = self.tiles[tile_id]
-                i = t.segment_at.get(offset)
-                if i is None or not n or i + n > len(t.segments):
-                    self.r.fault("search links", f"{where}: {n} segments at {offset} of tile {tile_id:#x} do not exist")
-                    continue
-                strange = next((s.name for s in t.segments[i:i + n] if fold(s.name or "") != key[1]), "")
-                if strange != "":
-                    self.r.fault("search links", f"{where}: link {k} leads to {strange or 'an unnamed road'!r} in tile {tile_id:#x}")
-                    continue
-                if (x, y) != ((t.box[0] + t.box[2]) // 2, (t.box[1] + t.box[3]) // 2):
-                    self.r.fault("search links", f"{where}: link {k} has a position that is not the centre of tile {tile_id:#x}")
-                linked[key] |= {(tile_id, j) for j in range(i, i + n)}
-        for (town, street), segments in sorted(streets.items()):
-            if not everything and town != fold(place):
-                continue
-            label = f"{street}, {town}" if everything else street
-            missing = segments - linked[town, street]
-            if label not in listed:
-                self.r.fault("search records", f"list of {place!r}: street {label!r} has no record")
-            elif missing:
-                self.r.fault("unlinked pieces", f"list of {place!r}: {len(missing)} of {len(segments)} segments of {label!r} have no link")
+            _, _, second, record = struct.unpack_from(">4H", self.data[block_id], at)
+            out.append(((name, self._string(block_id, second)), block_id, record))
         reached |= seen
-        self.r.fact(f"search: list of {place!r}: {len(seen)} street records")
+        return out
+
+    def _in_order(self, where: str, entries: Sequence[Tuple[Tuple[str, str], int, int]]) -> None:
+        names = [e[0] for e in entries]
+        for a, b in zip(names, names[1:]):
+            if list(map(fold, a)) > list(map(fold, b)):
+                self.r.fault("search names", f"list of {where}: {', '.join(filter(None, b))!r} stands behind {', '.join(filter(None, a))!r}")
+        for name, n in Counter(names).items():
+            if n > 1:
+                self.r.fault("search names", f"list of {where}: {', '.join(filter(None, name))!r} is there {n} times")
+
+    def _place(self, town: Tuple[str, str], record: Sequence[int], streets: Dict[str, Dict[str, Set[Key]]], inside: Set[Key],
+               reached: Set[Tuple[int, int]]) -> None:
+        """One 0x0C record: the centre of a town or district, and its list of streets with all links. A name that is in several parts of
+        a town has an entry without a second name that leads to all of them, and one for each part."""
+        place = ", ".join(filter(None, town))
+        *root, _, _, centre, offset, _ = record
+        if self.ref(f"place {place!r}, centre", centre, STREETS) and centre in self.tiles:
+            i = self.tiles[centre].segment_at.get(offset)
+            if i is None:
+                self.r.fault("search links", f"place {place!r}: its centre {offset} in tile {centre:#x} is no segment")
+            elif (centre, i) not in inside:
+                self.r.fault("search links", f"place {place!r}: its centre is {self._called((centre, i))} in {self.segment((centre, i)).place!r}")
+            else:
+                self.centres[town] = centre, i
+        wanted: Dict[Tuple[str, str], Set[Key]] = {}
+        for name, parts in streets.items():
+            for part, keys in parts.items():
+                wanted[name, part or (town[0] if len(parts) > 1 else "")] = keys
+            if len(parts) > 1:
+                wanted[name, ""] = set().union(*parts.values())
+        entries = self._entries_of(f"place {place!r}", STREET_TRIE, tuple(root), reached) if root[2] or streets else []
+        self._in_order(repr(place), entries)
+        for name, block_id, pointer in entries:
+            where = f"street {', '.join(filter(None, name))!r} in the list of {place!r}"
+            if name not in wanted:
+                self.r.fault("search records", f"{where} is no street or part of it")
+            linked = self._links(where, block_id, pointer, name, wanted.get(name))
+            missing = wanted.get(name, set()) - linked
+            if missing and self._full(name[0], wanted):
+                self.r.fact(f"search: list of {place!r}: {len(missing)} of {len(wanted[name])} segments of "
+                            f"{', '.join(filter(None, name))!r} have no link, its record is full")
+            elif missing:
+                self.r.fault("unlinked pieces", f"list of {place!r}: {len(missing)} of {len(wanted[name])} segments of "
+                                                f"{', '.join(filter(None, name))!r} have no link")
+        for name in sorted(set(wanted) - {e[0] for e in entries}):
+            if name[1] or len(streets[name[0]]) == 1 or not self._full(name[0], wanted):
+                self.r.fault("search records", f"list of {place!r}: street {', '.join(filter(None, name))!r} has no record")
+        self.r.fact(f"search: list of {place!r}: {len(entries)} street records")
+
+    def _full(self, name: str, wanted: Dict[Tuple[str, str], Set[Key]]) -> bool:
+        """The links of a name do not all fit: a record holds 255 of them, and all entries of one name are in one block."""
+        same = {entry: len(self._runs(keys)) for entry, keys in wanted.items() if fold(entry[0]) == fold(name)}
+        texts = sum(len(text) + 1 for text in {text for entry in same for text in entry if text})
+        return max(same.values()) > 0xFF or 0x30 + texts + sum(14 + 24 * n for n in same.values()) > MOST_BYTES - 4
+
+    def _runs(self, keys: Set[Key]) -> List[Key]:
+        """The first segments of the runs that one link can name: neighbours in section 4 with one label."""
+        name = lambda key: self.tiles[key[0]].tile.segs[key[1]].name
+        return [k for k in keys if (k[0], k[1] - 1) not in keys or name((k[0], k[1] - 1)) != name(k)]
+
+    def _links(self, where: str, block_id: int, pointer: int, name: Tuple[str, str], allowed: Optional[Set[Key]]) -> Set[Key]:
+        """The segments to which the links of a street record lead."""
+        linked: Set[Key] = set()
+        if not self._inside(where, block_id, 1, 6, pointer, 1):
+            return linked
+        first, count, numbered = struct.unpack_from(">HBB", self.data[block_id], pointer)
+        if not self._inside(where, block_id, 2, 24, first, count):
+            return linked
+        ranges = []
+        for k in range(count):
+            x, y, *numbers, tile_id, offset, n = struct.unpack_from(">iiHHHHIHH", self.data[block_id], first + 24 * k)
+            ranges.append(any(v != NO_NUMBER for v in numbers))
+            if not self.ref(where, tile_id, STREETS) or tile_id not in self.tiles:
+                continue
+            t = self.tiles[tile_id]
+            i = t.segment_at.get(offset)
+            if i is None or not n or i + n > len(t.segments):
+                self.r.fault("search links", f"{where}: {n} segments at {offset} of tile {tile_id:#x} do not exist")
+                continue
+            run = {(tile_id, j) for j in range(i, i + n)}
+            strange = sorted(key for key in run if allowed is not None and key not in allowed or self.segment(key).name != name[0])
+            if strange:
+                s = self.segment(strange[0])
+                self.r.fault("search links", f"{where}: link {k} leads to {s.called()} in {s.label.district or s.place!r}, tile {tile_id:#x}")
+                continue
+            if run & linked:
+                self.r.fault("search links", f"{where}: link {k} leads to segments of another link")
+            if (x, y) != ((t.box[0] + t.box[2]) // 2, (t.box[1] + t.box[3]) // 2):
+                self.r.fault("search links", f"{where}: link {k} has a position that is not the centre of tile {tile_id:#x}")
+            if tuple(numbers) != range_of(t.numbers[i:i + n]):
+                self.r.fault("search numbers", f"{where}: link {k} has the range {tuple(numbers)}, its segments {range_of(t.numbers[i:i + n])}")
+            linked |= run
+        if bool(numbered) != any(ranges):
+            self.r.fault("search numbers", f"{where}: its record says {'' if numbered else 'no '}numbers, its links do not")
+        return linked
+
+
+def range_of(rows: Iterable[Sequence[int]]) -> Tuple[int, int, int, int]:
+    """Lowest and highest even, lowest and highest odd number of a run of segments. A side of scheme 1 has all numbers between."""
+    even, odd = set(), set()
+    for a, b, c, d, scheme in rows:
+        for low, high in map(sorted, ((a, c), (b, d))):
+            if low != NO_NUMBER:
+                for n in (range(low, high + 1) if scheme == 1 else (low, high)):
+                    (odd if n % 2 else even).add(n)
+    return tuple(f(s) if s else NO_NUMBER for s in (even, odd) for f in (min, max))
 
 
 def cd_id_of(bibliography: bytes) -> Optional[int]:
@@ -721,7 +1374,822 @@ def cd_id_of(bibliography: bytes) -> Optional[int]:
     return int(match[1]) if match else None
 
 
+# ------------------------------------------------------------------ OpenStreetMap
+class Way(NamedTuple):
+    name: Optional[str]
+    points: Tuple[Tuple[int, int], ...]       # CARIN units
+
+
+CLASSES = {c + link for c in ("motorway", "trunk", "primary", "secondary", "tertiary") for link in ("", "_link")} | {
+    "unclassified", "residential", "living_street", "road", "service"}
+LOCAL = ("unclassified", "residential", "living_street", "road", "service")
+NO_SERVICE = ("driveway", "parking_aisle", "drive-through", "emergency_access")
+
+
+def open_road(tags: dict) -> bool:
+    """A road that every car may use, a service road without a name too."""
+    vehicles = next((tags[k] for k in ("motorcar", "motor_vehicle", "vehicle") if tags.get(k)), None)
+    if tags.get("highway") not in CLASSES or tags.get("area") == "yes" or vehicles in ("no", "private") or \
+            tags["highway"] == "service" and tags.get("service") in NO_SERVICE:
+        return False
+    return tags.get("access") not in ("no", "private") or vehicles in ("yes", "designated", "permissive", "destination")
+
+
+def is_lane(tags: dict) -> bool:
+    return tags.get("highway") == "service" and not tags.get("name")
+
+
+# who may pass, by the most special tag; of several words the kindest one counts, and one that is not here lets everybody pass
+SOME_CARS = ("private", "permit", "customers", "delivery", "residents", "residential", "employees", "key", "military")
+NO_CARS = ("no", "agricultural", "forestry", "emergency", "bus", "psv", "hgv", "bicycle", "foot")
+
+
+def who_may_pass(tags: dict) -> Optional[str]:
+    """all, destination, some, none; None when the tags do not say."""
+    value = next((tags[k] for k in ("motorcar", "motor_vehicle", "vehicle", "access") if k in tags), None)
+    if value is None:
+        return None
+    words = [w.strip() for w in value.split(";")]
+    if any(w not in SOME_CARS + NO_CARS + ("destination",) for w in words):
+        return "all"
+    return "destination" if "destination" in words else "some" if any(w in SOME_CARS for w in words) else "none"
+
+
+BLOCKS_CARS = {"bollard", "block", "concrete_block", "jersey_barrier", "log", "debris", "boulder", "planter", "chain", "bar", "fence", "wall",
+               "hedge", "barrier_board", "wedge", "tank_trap", "bus_trap", "sump_buster", "cycle_barrier", "motorcycle_barrier",
+               "kissing_gate", "wicket_gate", "stile", "horse_stile", "turnstile", "full-height_turnstile", "pedestrian only"}
+GATES = {"gate", "lift_gate", "swing_gate", "sliding_gate", "sliding_beam", "hampshire_gate", "wire_gate", "yes"}
+
+
+def barrier_of(tags: dict) -> str:
+    """closed: no car passes. gate: a way in, but not a way through. open."""
+    kind, who = tags.get("barrier", "no"), who_may_pass(tags)
+    if kind == "no" or who == "all":
+        return "open"
+    if who:
+        return "closed" if who == "none" else "gate"
+    if tags.get("locked") == "yes" or kind == "bollard" and tags.get("bollard") == "rising" or kind in GATES:
+        return "gate"
+    return "closed" if kind in BLOCKS_CARS and not (kind == "bollard" and tags.keys() & {"maxwidth", "maxwidth:physical"}) else "open"
+
+
+def oneway(tags: dict) -> int:
+    """1 along the nodes, -1 against them, 0 both ways."""
+    said = {"yes": 1, "true": 1, "1": 1, "-1": -1, "reverse": -1, "no": 0}.get(tags.get("oneway"))
+    return said if said is not None else int(tags["highway"] == "motorway" or tags.get("junction") in ("roundabout", "circular"))
+
+
+def road_numbers(ref: str) -> Tuple[str, ...]:
+    """British road numbers as the disc has them, at most two: "A20;A2" -> a20, a2; "A1(M)" -> "a1 m"."""
+    parts = [re.sub(r"\(m\)$", " m", re.sub(r"\s", "", part.lower())) for part in ref.split(";")]
+    return tuple(dict.fromkeys(p for p in parts if ROAD_NUMBER.fullmatch(p)))[:2]
+
+
+def house_numbers(text: str) -> Set[int]:
+    """12A -> 12; 12-16 -> 12 and 16; 12;14 -> both; a name or a flat -> none."""
+    out = set()
+    for part in re.split("[;,/&]", text):
+        match = re.fullmatch(r"\s*(\d+)\s*[a-zA-Z]?(\s*[-\u2013]\s*(\d+)\s*[a-zA-Z]?)?\s*", part)
+        out |= {int(n) for n in (match[1], match[3]) if n and 0 < int(n) < NO_NUMBER} if match else set()
+    return out
+
+
+def letters(name: str) -> str:
+    """For comparing street names: letters and digits only."""
+    return "".join(c for c in unicodedata.normalize("NFKD", name).lower() if c.isalnum())
+
+
+class Road(NamedTuple):
+    """An OSM way that belongs on the disc, or that can."""
+    id: int
+    name: Optional[str]                       # as on the disc
+    nodes: Tuple[int, ...]
+    tags: dict
+    oneway: int
+    lane: bool                                # a service road without a name: on the disc only where it joins a street to the map
+
+
+class House(NamedTuple):
+    street: str                               # letters() of it
+    numbers: Tuple[int, ...]
+    at: Tuple[int, int]                       # CARIN units
+    text: str
+
+
+class Osm:
+    """What an Overpass answer says about the map."""
+
+    def __init__(self, elements: Sequence[dict]):
+        self.items: Dict[Tuple[str, int], dict] = {}
+        for e in elements:
+            self.items.setdefault((e["type"], e["id"]), {}).update(e)
+        self.at = {i: to_carin(e["lon"], e["lat"]) for (kind, i), e in self.items.items() if kind == "node"}
+        self.tags = {key: e.get("tags") or {} for key, e in self.items.items()}
+        self.roads = []
+        for (kind, i), e in sorted(self.items.items()):
+            tags = self.tags[kind, i]
+            if kind != "way" or not (open_road(tags) and who_may_pass(tags) != "none" or self.private(tags)):
+                continue
+            nodes = tuple(n for k, n in enumerate(e["nodes"]) if not k or n != e["nodes"][k - 1])
+            self.roads.append(Road(i, spelling(tags.get("name", "")) or None, nodes, tags, oneway(tags), is_lane(tags)))
+        used = {n for r in self.roads for n in r.nodes}
+        self.barriers = {n: self.tags["node", n] for n in used if "barrier" in self.tags["node", n]}
+        self.restrictions = [(i, e.get("members", ()), self.tags[kind, i]) for (kind, i), e in sorted(self.items.items())
+                             if kind == "relation" and self.tags[kind, i].get("type", "").startswith("restriction")]
+        street_of = {(m["type"], m["ref"]): tags["name"] for (kind, i), tags in self.tags.items()
+                     if kind == "relation" and tags.get("type") in ("associatedStreet", "street") and "name" in tags
+                     for m in self.items[kind, i].get("members", ()) if m.get("role") in ("house", "address")}
+        self.houses, self.places, self.towns = [], [], set()
+        self.named: Set[str] = set()                          # everything that has a name
+        for key, tags in self.tags.items():
+            if tags.get("name"):
+                self.named.add(map_spelling(tags["name"]))
+            if tags.get("addr:city"):
+                self.towns.add(spelling(tags["addr:city"].strip()))
+            place, street = tags.get("place"), tags.get("addr:street") or street_of.get(key) or tags.get("addr:place")
+            numbers = tuple(sorted(house_numbers(tags.get("addr:housenumber", ""))))
+            at = self.middle(key) if (place and tags.get("name")) or (numbers and street) else None
+            if at and place and tags.get("name"):
+                self.places.append((tags["name"], place, at))
+            if at and numbers and street:
+                self.houses.append(House(letters(street), numbers, at, f"{tags['addr:housenumber']} {street}"))
+        self.between = self._interpolated()
+
+    @staticmethod
+    def private(tags: dict) -> bool:
+        """A destination, no way through. Such a service road without a name is on the map only where it alone joins a street to it."""
+        return who_may_pass(tags) in ("destination", "some") and tags.get("highway") in CLASSES and tags.get("area") != "yes" and \
+            (tags["highway"] != "service" or tags.get("service") not in NO_SERVICE)
+
+    def middle(self, key: Tuple[str, int]) -> Optional[Tuple[int, int]]:
+        """A node; the label of a relation; the middle of the box around anything else."""
+        e = self.items.get(key)
+        if e is None:
+            return None
+        if key[0] == "node":
+            return self.at[key[1]]
+        members = e.get("members", ())
+        label = next((m["ref"] for m in members if m["type"] == "node" and m.get("role") in ("label", "admin_centre")), None)
+        if label in self.at:
+            return self.at[label]
+        if "center" in e:
+            return to_carin(e["center"]["lon"], e["center"]["lat"])
+        ways = [e] if key[0] == "way" else [self.items.get(("way", m["ref"]), m) for m in members
+                                            if m["type"] == "way" and m.get("role") != "inner"]
+        points = [self.at[n] for w in ways for n in w.get("nodes", ()) if n in self.at]
+        points += [to_carin(p["lon"], p["lat"]) for w in ways if not w.get("nodes") for p in w.get("geometry", ()) if p]
+        return tuple((min(v) + max(v)) // 2 for v in zip(*points)) if points else None
+
+    def _interpolated(self) -> Dict[str, Set[int]]:
+        """Street -> the numbers between the ends of the ways with addr:interpolation."""
+        out: Dict[str, Set[int]] = defaultdict(set)
+        for (kind, i), tags in self.tags.items():
+            step = {"odd": 2, "even": 2, "all": 1}.get(tags.get("addr:interpolation"))
+            if kind == "way" and step:
+                ends = [self.tags.get(("node", self.items[kind, i]["nodes"][k]), {}) for k in (0, -1)]
+                numbers = [n for e in ends for n in house_numbers(e.get("addr:housenumber", ""))]
+                if numbers and ends[0].get("addr:street"):
+                    out[letters(ends[0]["addr:street"])] |= set(range(min(numbers), max(numbers), step))
+        return out
+
+
+def map_spelling(name: str) -> str:
+    return " ".join(spelling(" ".join(name.split())).split())
+
+
+def read_osm(path: Path) -> Osm:
+    """An Overpass answer."""
+    return Osm(json.loads(path.read_text(encoding="utf-8"))["elements"])
+
+
+def read_roads(path: Path) -> List[Way]:
+    """The ways of an Overpass answer that a map of roads alone has: open to every car, no service roads without a name."""
+    osm = read_osm(path)
+    return [Way(r.name, tuple(osm.at[n] for n in r.nodes)) for r in osm.roads if open_road(r.tags) and not r.lane]
+
+
+def read_graph(path: Path) -> List[Way]:
+    """`{"nodes": [{id, lon, lat}], "segments": [{from, to, shape: [[lon, lat]], highway, name}]}`, filtered already."""
+    graph = json.loads(path.read_text(encoding="utf-8"))
+    at = {n["id"]: (n["lon"], n["lat"]) for n in graph["nodes"]}
+    return [Way(spelling(s.get("name") or "") or None, tuple(to_carin(*p) for p in (at[s["from"]], *s["shape"], at[s["to"]])))
+            for s in graph["segments"] if s["highway"] != "service" or s.get("name")]
+
+
 # ------------------------------------------------------------------ against the input
+class Step(NamedTuple):
+    """A part of a segment that is driven: from its point i to its point j."""
+    key: Key
+    i: int
+    j: int
+
+
+class Traces:
+    """Finds the segments that a line between two OSM nodes became."""
+
+    def __init__(self, tiles: Dict[int, StreetTile]):
+        self.tiles = tiles
+        self.at: Dict[Tuple[Optional[str], Grid], List[Step]] = defaultdict(list)       # (street, point) -> the steps from there
+        self.near: Dict[tuple, Set[Grid]] = defaultdict(set)
+        self.edges = [{v for t in tiles.values() for v in t.box[k::2]} for k in (0, 1)]
+        for tile_id, t in tiles.items():
+            for n, s in enumerate(t.segments):
+                for i, p in enumerate(s.points):
+                    self.near[(s.name, *self._cell(p))].add(p)
+                    self.at[s.name, p] += [Step((tile_id, n), i, j) for j in (i - 1, i + 1) if 0 <= j < len(s.points)]
+
+    @staticmethod
+    def _cell(p: Point) -> Tuple[int, int]:
+        return int(p[0] // (2 * STEP)), int(p[1] // (2 * STEP))
+
+    def rounded(self, p: Point) -> Grid:
+        """The nearest grid point, one step on where that is on a tile edge."""
+        x, y = (round(v / STEP) * STEP for v in p)
+        return x + STEP * (x in self.edges[0]), y + STEP * (y in self.edges[1])
+
+    def vertices(self, name: Optional[str], p: Point) -> List[Grid]:
+        """The points of a street where a node can have gone, the most likely one first."""
+        (x, y), best = self._cell(p), self.rounded(p)
+        near = {q for i in (-1, 0, 1) for j in (-1, 0, 1) for q in self.near.get((name, x + i, y + j), ())
+                if max(abs(q[0] - p[0]), abs(q[1] - p[1])) <= MAX_STEPS * STEP}
+        return sorted(near, key=lambda q: (q != best, hypot(q[0] - p[0], q[1] - p[1]), q))
+
+    def line(self, name: Optional[str], a: Point, b: Point) -> Optional[List[Step]]:
+        """The way from node to node on the disc; empty when both fell on one point, None when there is none."""
+        starts, goals = self.vertices(name, a), self.vertices(name, b)
+        if starts and goals and starts[0] == goals[0]:
+            return []
+        for start in starts:
+            for goal in goals:
+                found = self._walk(name, start, goal) if start != goal else None
+                if found:
+                    return found
+        return None
+
+    def _walk(self, name: Optional[str], start: Grid, goal: Grid) -> Optional[List[Step]]:
+        dx, dy = goal[0] - start[0], goal[1] - start[1]
+        n = hypot(dx, dy)
+        todo: List[Tuple[Grid, float, Tuple[Step, ...]]] = [(start, 0.0, ())]
+        seen = {start}
+        while todo:
+            point, done, way = todo.pop()
+            for step in self.at[name, point]:
+                q = self.tiles[step.key[0]].segments[step.key[1]].points[step.j]
+                if q == goal:
+                    return [*way, step]
+                along = ((q[0] - start[0]) * dx + (q[1] - start[1]) * dy) / n
+                if q not in seen and done - STEP < along < n + STEP and steps_to_line(q, start, goal) <= MAX_OFF + CORNER_STEP:
+                    seen.add(q)
+                    todo.append((q, along, (*way, step)))
+        return None
+
+
+class Arm(NamedTuple):
+    """A road that ends at a node or runs through it, seen from there."""
+    road: Road
+    node: int
+    leaves: bool                              # it can be driven away from the node
+    arrives: bool
+    heading: float                            # degrees, of the direction away from the node
+    leg: int                                  # number of the first line of the way on this side
+    key: Optional[Key]                        # its segment on the disc; None outside the tiles and where the node is inside a segment
+    end: int                                  # the end of the segment at the node
+
+
+INSIDE = -1                                   # Arm.end of a node that is a vertex inside a segment
+Entry = Tuple[Key, int, Key]                  # owner, its end, target
+RESTRICTION = re.compile("(no|only)_((left|right|u)_turn|straight_on)|no_entry|no_exit")
+TURNS = {"left_turn": 90, "right_turn": -90, "straight_on": 0, "u_turn": 180}
+
+
+class Extract:
+    """The rules of an OpenStreetMap extract against the disc. `Disc.run` has to come first.
+
+      one-way, road numbers, class    segment by segment. Class 6 are private streets, and what is reached only over them or through
+                                      gates, unless it has a main road in it
+      service roads without a name    only where they join streets that nothing else joins; and none is missing within LANE_REACH
+      turn restrictions               each gives its bans, or is reported with a reason; no ban without a restriction
+      barriers                        closed ones are closed; a gate is closed exactly where the road goes on at both sides
+      house numbers                   each is in the range of the nearest segment of its street; no range ends at another number, and
+                                      the numbers rise the same way
+      names                           towns, districts and centres; names of places and areas and road numbers on the map
+    """
+    LANE_REACH = 1000.0                       # metres
+
+    def __init__(self, osm: Osm, disc: Disc, report: Report, partial: bool = False):
+        self.osm, self.disc, self.r, self.partial = osm, disc, report, partial
+        self.traces = Traces(disc.tiles)
+        self.lines: Dict[Tuple[int, int], Optional[List[Step]]] = {}      # (way, number of the line) -> its way on the disc
+        self.touch: Dict[int, List[Tuple[Road, int]]] = defaultdict(list)   # node -> places in the roads of the map
+
+    def run(self) -> None:
+        lanes = [r for r in self.osm.roads if r.lane]
+        streets = [r for r in self.osm.roads if not r.lane]
+        for road in self.osm.roads:
+            for k, (a, b) in enumerate(self._legs(road)):
+                self.lines[road.id, k] = self.traces.line(road.name, a, b) if self._on_tiles(a) and self._on_tiles(b) else None
+                if self.lines[road.id, k] is None and not road.lane and self._on_tiles(a) and self._on_tiles(b):
+                    self.r.fault("geometry", f"no segments lead along way {road.id} ({road.name or 'unnamed'}) from {place_of(a)} to {place_of(b)}")
+        self.used = {(r.id, k) for r in lanes for k in range(len(r.nodes) - 1) if self.lines[r.id, k]}     # lines of lanes on the disc
+        ways = [Way(r.name, tuple(self.osm.at[n] for n in r.nodes)) for r in streets]
+        ways += [Way(None, leg) for r in lanes for k, leg in enumerate(self._legs(r)) if (r.id, k) in self.used]
+        Roads(ways, self.disc.tiles, self.r, self.partial).run()
+
+        self.streets = [(r, k) for r in streets for k in range(len(r.nodes) - 1)]      # the lines of the map
+        self.streets += [(r, k) for r in lanes for k in range(len(r.nodes) - 1) if (r.id, k) in self.used]
+        for road, k in self.streets:
+            self.touch[road.nodes[k]].append((road, k))
+            self.touch[road.nodes[k + 1]].append((road, k + 1))
+        self.kind = {n: barrier_of(tags) for n, tags in self.osm.barriers.items()}
+        self._lanes(lanes)
+        self._attributes()
+        self._barriers()
+        self._restrictions()
+        self._houses()
+        self._places()
+
+    def _legs(self, road: Road) -> List[Tuple[Grid, Grid]]:
+        points = [self.osm.at[n] for n in road.nodes]
+        return list(zip(points, points[1:]))
+
+    def _on_tiles(self, p: Point) -> bool:
+        return on_tiles(p, self.disc.tiles)
+
+    # -------------------------------------------------------------- service roads
+    def _groups(self, lines: Iterable[Tuple[Road, int]], shut: Collection[int]) -> Groups:
+        """The nodes that the lines join; at a node of `shut` every line has an end of its own."""
+        net = Groups()
+        for road, k in lines:
+            net.join(*self._line_ends(road, k, shut))
+        return net
+
+    @staticmethod
+    def _line_ends(road: Road, k: int, shut: Collection[int]) -> List[Tuple[int, object]]:
+        return [(n, (road.id, k) if n in shut else None) for n in (road.nodes[k], road.nodes[k + 1])]
+
+    def _lanes(self, lanes: Sequence[Road]) -> None:
+        bad = lambda text: self.r.fault("service roads", text)
+        blocked = {n for n, kind in self.kind.items() if kind == "closed"}
+        for way, k in sorted(self.used):
+            road = next(r for r in lanes if r.id == way)
+            net = self._groups([(r, i) for r, i in self.streets if (r.id, i) != (way, k)], blocked)
+            a, b = self._line_ends(road, k, blocked)
+            if net.of(a) == net.of(b):
+                bad(f"way {way} is on the disc at {place_of(self.osm.at[road.nodes[k]])}, but joins no street that is not joined without it")
+        net = self._groups(self.streets, blocked)
+        homes = defaultdict(set)                              # group -> its ends of lines
+        for road, k in self.streets:
+            for end in self._line_ends(road, k, blocked):
+                homes[net.of(end)].add(end)
+        onward = defaultdict(list)
+        for road in lanes:
+            for k, leg in enumerate(self._legs(road)):
+                a, b = self._line_ends(road, k, blocked)
+                for p, q in ((a, b), (b, a)):
+                    onward[p].append((metres(leg), q))
+        main = max(homes, key=lambda g: len(homes[g]), default=None)
+        for group in sorted(set(homes) - {main}, key=str):
+            heap, seen = [(0.0, i, n) for i, n in enumerate(sorted(homes[group], key=str))], set()      # in order already
+            count = len(heap)
+            while heap:
+                far, _, n = heapq.heappop(heap)
+                if n in seen:
+                    continue
+                seen.add(n)
+                if n in net.above and net.of(n) != group:
+                    names = {r.name for r, k in self.streets if net.of(self._line_ends(r, k, blocked)[0]) == group}
+                    if self._on_tiles(self.osm.at[n[0]]):
+                        bad(f"{', '.join(sorted(map(str, names))[:3])} is cut off, but service roads of {far:.0f} m lead from there to "
+                            f"node {n[0]}")
+                    break
+                for more, q in onward[n]:
+                    if far + more <= self.LANE_REACH:
+                        count += 1
+                        heapq.heappush(heap, (far + more, count, q))
+        self.r.fact(f"service roads that join streets: {len({way for way, _ in self.used})} ways")
+
+    # -------------------------------------------------------------- one-way, road numbers, class
+    def _attributes(self) -> None:
+        self.behind = self._destinations()
+        told: Set[Tuple[int, str]] = set()
+
+        def bad(kind: str, road: Road, text: str) -> None:
+            if (road.id, kind) not in told:                   # once for every way
+                told.add((road.id, kind))
+                self.r.fault(kind, f"way {road.id} ({road.name or 'unnamed'}): {text}")
+
+        counts: Counter = Counter()
+        for road, k in self.streets:
+            numbers = road_numbers(road.tags.get("ref", ""))
+            for step in self.lines[road.id, k] or ():
+                s, where = self.disc.segment(step.key), f"segment {step.key[1]} of tile {step.key[0]:#x}"
+                forward = 1 if step.j > step.i else -1
+                if s.direction != {0: 0, 1: 1, -1: 2}[road.oneway * forward]:
+                    bad("one-way", road, f"{where} has the direction {s.direction}, the way is {'one-way' if road.oneway else 'open both ways'}")
+                if s.label.numbers != numbers:
+                    bad("road numbers", road, f"{where} has {s.label.numbers or 'no number'}, the way {numbers or 'none'}")
+                if (s.road_class == RESTRICTED) != ((road.id, k) in self.behind):
+                    bad("private streets", road, f"{where} has class {s.road_class}, but the way is "
+                                                 f"{'only a destination' if (road.id, k) in self.behind else 'open to through traffic'}")
+                counts[road.oneway != 0, s.road_class == RESTRICTED] += 1
+        self.r.fact(f"attributes: {sum(counts.values())} pieces of road compared, {counts[True, False] + counts[True, True]} one-way, "
+                    f"{counts[False, True] + counts[True, True]} only destinations")
+
+    def _destinations(self) -> Set[Tuple[int, int]]:
+        """The lines of private streets, and of local streets that are reached only over them or through gates."""
+        private = {(r.id, k) for r, k in self.streets if who_may_pass(r.tags) in ("destination", "some")}
+        free = [(r, k) for r, k in self.streets if (r.id, k) not in private]
+        shut = {n for n, kind in self.kind.items() if kind != "open"}
+        blocked = {n for n in shut if self.kind[n] == "closed"}
+        net, whole = self._groups(free, shut), self._groups(self.streets, blocked)
+        group = {(r.id, k): net.of(self._line_ends(r, k, shut)[0]) for r, k in free}
+        if not group:
+            return private
+        main = Counter(group.values()).most_common(1)[0][0]
+        joined = {whole.of(self._line_ends(r, k, blocked)[0]) for r, k in free if group[r.id, k] == main}
+        with_main_road = {group[r.id, k] for r, k in free if r.tags["highway"] not in LOCAL}
+        return private | {(r.id, k) for r, k in free if group[r.id, k] not in with_main_road | {main}
+                          and whole.of(self._line_ends(r, k, blocked)[0]) in joined}
+
+    # -------------------------------------------------------------- arms
+    def _arms(self, node: int) -> List[Arm]:
+        """The roads of the map at a node; a way that runs through it gives two."""
+        out = []
+        for road in {road.id: road for road, _ in self.touch[node]}.values():
+            for i, n in enumerate(road.nodes):
+                if n != node:
+                    continue
+                for step in (-1, 1):
+                    if not 0 <= i + step < len(road.nodes):
+                        continue
+                    leg = i if step > 0 else i - 1
+                    if road.lane and (road.id, leg) not in self.used:
+                        continue
+                    a, b = self.osm.at[node], self.osm.at[road.nodes[i + step]]
+                    heading = degrees(atan2(b[1] - a[1], (b[0] - a[0]) * cos(radians(a[1] / K))))
+                    key, end = self._segment_at(road, leg, step)
+                    out.append(Arm(road, node, road.oneway in (0, step), road.oneway in (0, -step), heading, leg, key, end))
+        return out
+
+    def _segment_at(self, road: Road, leg: int, step: int) -> Tuple[Optional[Key], int]:
+        """The segment that begins at a node of the way in one direction, and its end there."""
+        while 0 <= leg < len(road.nodes) - 1:
+            steps = self.lines[road.id, leg]
+            if steps is None:
+                break
+            if steps:
+                first = steps[0] if step > 0 else steps[-1]
+                i = first.i if step > 0 else first.j
+                last = len(self.disc.segment(first.key).points) - 1
+                return (first.key, int(i == last)) if i in (0, last) else (None, INSIDE)
+            leg += step                                       # a line shorter than a grid step
+        return None, 0
+
+    def _ends_at(self, key: Key, end: int, nodes: Iterable[int]) -> bool:
+        """Does an end of a segment lie at one of the nodes? Asked only for a part of the input, where roads are cut."""
+        x, y = self.disc.segment(key).points[-end]
+        return self.partial and any(max(abs(p[0] - x), abs(p[1] - y)) <= MAX_STEPS * STEP for p in map(self.osm.at.get, nodes))
+
+    # -------------------------------------------------------------- barriers
+    def _barriers(self) -> None:
+        bad = lambda n, text: self.r.fault("barriers", f"node {n} at {place_of(self.osm.at[n])} ({self.osm.barriers[n]['barrier']}) {text}")
+        may_close: Set[Entry] = set()
+        closed_gates, open_gates, counts = [], [], Counter()
+        for n, kind in sorted(self.kind.items()):
+            arms = [a for a in self._arms(n) if a.key or a.end == INSIDE]
+            pairs = {(a.key, a.end, b.key) for a, b in permutations(arms, 2) if a.key and b.key}
+            there = pairs & self.disc.closed
+            if kind != "open":
+                may_close |= pairs
+            if kind == "open" and not there:
+                counts["open"] += bool(arms)
+                continue
+            if len(arms) < 2:
+                counts["at the end of a road"] += bool(arms)
+                continue
+            if there and there != pairs:
+                bad(n, f"is closed for {len(there)} of {len(pairs)} ways past it")
+            if kind == "closed":
+                counts["closed"] += 1
+                if not there:
+                    bad(n, "lets no car pass, but the road goes on there on the disc")
+            elif kind == "gate" and there:
+                counts["gates that are closed"] += 1
+                closed_gates.append((n, arms))
+            elif kind == "gate":
+                counts["gates that are a way in"] += 1
+                open_gates.append((n, arms))
+            else:
+                bad(n, "lets cars pass, but is closed on the disc")
+        shut = {n for n, kind in self.kind.items() if kind != "open"}
+        net = self._groups([(r, k) for r, k in self.streets if (r.id, k) not in self.behind], shut)
+        ends = lambda arms: [(a.node, (a.road.id, a.leg)) for a in arms]
+        through = lambda arms: not any((a.road.id, a.leg) in self.behind for a in arms)
+        for n, arms in open_gates:
+            if through(arms):
+                first, *others = ends(arms)
+                if all(net.of(first) == net.of(other) for other in others):
+                    bad(n, "is on a road that goes on at both sides, but is open on the disc: it would be a way through")
+                for other in others:
+                    net.join(first, other)
+        for n, arms in closed_gates:
+            if not through(arms) or len({net.of(end) for end in ends(arms)}) > 1:
+                bad(n, "is closed on the disc, but it is a way in")
+        cut = {n for n, kind in self.kind.items() if kind != "open" and any(not a.key for a in self._arms(n))}
+        for owner, end, target in sorted(self.disc.closed - may_close):
+            if self._ends_at(owner, end, cut):
+                continue
+            self.r.fault("barriers", f"the passage from {self.disc._called(owner)} to {self.disc._called(target)} is closed without a barrier")
+        self.r.fact("barriers: " + (", ".join(f"{n} {what}" for what, n in counts.items() if n) or "none on the roads of the map"))
+
+    # -------------------------------------------------------------- turn restrictions
+    def _restrictions(self) -> None:
+        explained: Set[Entry] = set()
+        cut: Set[int] = set()                                 # junctions with a road that is not wholly on the tiles
+        left_out, placed = [], 0
+        for i, members, tags in self.osm.restrictions:
+            word, reason = self._word(tags)
+            role = defaultdict(list)
+            for m in members:
+                role[m["role"], m["type"]].append(m["ref"])
+            came, to, nodes, ways = role["from", "way"], role["to", "way"], role["via", "node"], role["via", "way"]
+            bans: List[Tuple[Arm, Arm, Tuple[Step, ...]]] = []
+            if word:
+                if not came or not to or len(nodes) + bool(ways) != 1:
+                    reason = "a member is missing"
+                elif nodes:
+                    bans, reason = self._over_node(came, nodes[0], to, word)
+                else:
+                    bans, reason = self._over_ways(came, set(ways), to, word)
+            wanted = []
+            for source, target, way in bans:
+                if not source.key or not target.key:
+                    reason = "a road is not on the tiles"
+                    cut.add(source.node)
+                    continue
+                explained.add((source.key, source.end, target.key))
+                between = {step.key: self.disc.segment(step.key) for step in way}
+                if len(between) > MOST_BETWEEN or sum(s.metres for s in between.values()) > LONGEST_BETWEEN:
+                    reason = "the two roads are too far apart"
+                elif any(s.junction not in (0, BETWEEN) for s in between.values()):
+                    reason = "it leads over a roundabout"
+                elif way == bans[0][2]:                       # over the nearest way; others may be there as well
+                    wanted.append((source, target))
+            on_disc = self.disc.bans | self.disc.closed
+            for source, target in wanted:
+                if (source.key, source.end, target.key) not in on_disc and \
+                        sum((k, e) == (source.key, source.end) for k, e, _ in on_disc) < MOST_BANS:
+                    self.r.fault("turn restrictions", f"relation {i} ({word}): there is no ban from {self.disc._called(source.key)}, end "
+                                                      f"{source.end}, to {self.disc._called(target.key)}")
+            placed += bool(wanted)
+            if not wanted:
+                left_out.append((i, reason))
+        for owner, end, target in sorted(self.disc.bans - explained):
+            if self._ends_at(owner, end, cut):                # the roads of its lines cannot be told apart there
+                continue
+            self.r.fault("turn restrictions", f"{self.disc._called(owner)}, end {end}: the ban on {self.disc._called(target)} is in no relation")
+        self.r.fact(f"turn restrictions: {len(self.osm.restrictions)} relations, {placed} on the disc, {len(left_out)} left out")
+        for reason in sorted({reason for _, reason in left_out}):
+            self.r.fact(f"  left out, {reason}: {', '.join(str(i) for i, why in left_out if why == reason)}")
+
+    @staticmethod
+    def _word(tags: dict) -> Tuple[Optional[str], str]:
+        """The restriction for a private car, or None and the reason."""
+        word = next((tags[k] for k in ("restriction:motorcar", "restriction:motor_vehicle", "restriction") if k in tags), None)
+        if word is None:
+            return None, "not for cars, or only under a condition"
+        if {"motorcar", "motor_vehicle"} & {w.strip() for w in tags.get("except", "").split(";")}:
+            return None, "cars are excepted"
+        if {"day_on", "day_off", "hour_on", "hour_off"} & set(tags):
+            return None, "at certain hours"
+        return (word, "") if RESTRICTION.fullmatch(word) else (None, f"unknown word {word!r}")
+
+    def _forbidden(self, arms: Sequence[Arm], source: Arm, to: Sequence[int], word: str, inside: Collection[int] = ()) -> List[Arm]:
+        """The arms at a node that nobody may take who came over `source`."""
+        same = lambda a: (a.road.id, a.leg) == (source.road.id, source.leg)
+        out = [a for a in arms if a.leaves and a.road.id not in inside]
+        named = []
+        for way in to:
+            found = [a for a in out if a.road.id == way and (word == "no_u_turn" or not same(a))]
+            angle = TURNS.get(word.split("_", 1)[1])
+            if len(found) > 1 and angle is not None:          # the way runs through: the side in the direction of the word
+                off = lambda a: abs((a.heading - source.heading - 180 - angle + 180) % 360 - 180)
+                found = [min(found, key=off)]
+            named += found
+        if not word.startswith("only_") or not named:
+            return named
+        return [a for a in out if a not in named and not same(a)]
+
+    def _over_node(self, came: Sequence[int], node: int, to: Sequence[int], word: str) -> Tuple[list, str]:
+        arms, bans, reason = self._arms(node), [], "it starts on no road of the map that leads to the junction"
+        for way in came:
+            source = [a for a in arms if a.road.id == way and a.arrives]
+            if len(source) > 1:
+                reason = "the way it starts from runs through the junction"
+            elif source:
+                bans += [(source[0], target, ()) for target in self._forbidden(arms, source[0], to, word)]
+                reason = "it leads to no road of the map that can be driven from the junction"
+        return bans, reason
+
+    def _over_ways(self, came: Sequence[int], via: Set[int], to: Sequence[int], word: str) -> Tuple[list, str]:
+        """The bans over the roads of `via`, the shortest way first."""
+        inside = [(r, k) for r, k in self.streets if r.id in via]
+        onward = defaultdict(list)
+        for road, k in inside:
+            for a, b, ok in ((k, k + 1, road.oneway >= 0), (k + 1, k, road.oneway <= 0)):
+                if ok:
+                    steps = self.lines[road.id, k] or []
+                    onward[road.nodes[a]].append((metres([self.osm.at[road.nodes[i]] for i in (a, b)]), road.nodes[b], (road.id, k), tuple(steps)))
+        heap: list = []
+        count = 0
+        for node in {road.nodes[i] for road, k in inside for i in (k, k + 1)}:
+            for a in self._arms(node):
+                if a.road.id in came and a.arrives and a.road.id not in via:
+                    heap.append((0.0, count, node, a, (), ()))
+                    count += 1
+        heapq.heapify(heap)
+        bans, seen = [], set()
+        while heap:
+            far, _, node, source, legs, way = heapq.heappop(heap)
+            if (node, source.road.id, source.leg) in seen:
+                continue
+            seen.add((node, source.road.id, source.leg))
+            if legs:
+                arms = self._arms(node)
+                last = next((a for a in arms if (a.road.id, a.leg) == legs[-1]), source)
+                bans += [(source, target, way) for target in self._forbidden(arms, last, to, word, via if word != "no_u_turn" else ())
+                         if word == "no_u_turn" or (target.road.id, target.leg) != (source.road.id, source.leg)]
+            for more, there, leg, steps in onward[node]:
+                if leg not in legs and far + more <= 2 * LONGEST_BETWEEN:
+                    count += 1
+                    heapq.heappush(heap, (far + more, count, there, source, legs + (leg,), way + steps))
+        return bans, "the chain of its ways cannot be driven on the map"
+
+    # -------------------------------------------------------------- house numbers
+    HOUSE_REACH, STRAY_REACH = 120.0, 150.0   # metres
+    SPREAD = 10.0                             # metres along the road between houses that say which way the numbers run
+
+    def _houses(self) -> None:
+        streets = defaultdict(list)
+        lat = next(iter(self.disc.tiles.values())).box[1] / K
+        flat = lambda p: (p[0] / K * 111_320.0 * cos(radians(lat)), p[1] / K * 111_320.0)
+        for tile_id, t in self.disc.tiles.items():
+            for i, (s, row) in enumerate(zip(t.segments, t.numbers)):
+                if s.name and s.junction != ROUNDABOUT:
+                    streets[letters(s.name)].append(((tile_id, i), [flat(p) for p in s.points], row))
+        beyond = defaultdict(list)                            # street -> its lines that are not wholly on the tiles
+        for road, k in self.streets if self.partial else ():
+            leg = self._legs(road)[k]
+            if road.name and not all(map(self._on_tiles, leg)):
+                beyond[letters(road.name)].append(leg)
+        houses = defaultdict(list)
+        for h in self.osm.houses:
+            houses[h.street].append((h, flat(h.at)))
+        counts: Counter = Counter()
+        near_numbers = defaultdict(set)                       # segment -> numbers within reach
+        slopes = defaultdict(list)                            # (segment, side) -> [(position, number, no other segment as near)]
+        for street, found in houses.items():
+            for h, p in found:
+                beside = sorted((*beside_line(p, points), key, row) for key, points, row in streets.get(street, ()))
+                beside = [b for b in beside if b[0] <= self.HOUSE_REACH + 2]
+                if not beside:
+                    counts["whose street is not near" if street in streets else "whose street is not on the disc"] += 1
+                    continue
+                for *_, key, _ in beside:
+                    near_numbers[key].update(h.numbers)
+                nearest = [b for b in beside if b[0] <= beside[0][0] + 1.5]
+                for n in h.numbers:
+                    if any(holds(row, side, n) for _, _, left, sure, _, row in nearest
+                           for side in ((int(not left),) if sure else (0, 1))):
+                        counts["found"] += 1
+                        for _, along, left, _, key, _ in nearest:
+                            slopes[key, int(not left)].append((along, n, len(nearest) == 1))
+                    elif self._stray(n, p, found):
+                        counts["far from the numbers beside them"] += 1
+                    elif self._belongs_beyond(h.at, beyond[street], beside[0][0]):
+                        counts["at a part of the street that is not on the disc"] += 1
+                    elif beside[0][0] > self.HOUSE_REACH - 2:
+                        counts["whose street is not near"] += 1
+                    else:
+                        counts["missing"] += 1
+                        _, _, left, _, key, row = beside[0]
+                        self.r.fault("addresses", f"{h.text}, {'left' if left else 'right'} of {self.disc._called(key)}, is not in its "
+                                                  f"numbers {row}")
+        for key, side in sorted(slopes):
+            row, found = self.disc.tiles[key[0]].numbers[key[1]], slopes[key, side]
+            stored = row[side + 2] - row[side]
+            # a house at a corner can be counted for either road, so the numbers have to run the other way with and without those
+            if stored and all(self._slope(houses) * stored < 0 for houses in (found, [h for h in found if h[2]])):
+                self.r.fault("addresses", f"{self.disc._called(key)}: its numbers {row} run against those of the houses")
+        for street, segments in streets.items():
+            for key, _, row in segments:
+                strange = {n for n in row[:4] if n != NO_NUMBER} - near_numbers[key] - self.osm.between.get(street, set())
+                if strange:
+                    self.r.fault("addresses", f"{self.disc._called(key)}: no house of the input has the number {min(strange)}")
+        self.r.fact("addresses: " + ", ".join(f"{n} {what}" for what, n in counts.items()) if counts else "addresses: none in the input")
+
+    def _belongs_beyond(self, p: Point, lines: Sequence[Tuple[Grid, Grid]], far: float) -> bool:
+        """Is a point of the street that is not on the tiles nearer to the house than `far`, the distance to the street on the disc?"""
+        k = cos(radians(p[1] / K))
+        for a, b in lines:
+            dx, dy = (b[0] - a[0]) * k, b[1] - a[1]
+            n = dx * dx + dy * dy
+            t = min(1.0, max(0.0, ((p[0] - a[0]) * k * dx + (p[1] - a[1]) * dy) / n)) if n else 0.0
+            q = a[0] + t * (b[0] - a[0]), a[1] + t * dy
+            if not self._on_tiles(q) and metres((p, q)) < far + 1.5:
+                return True
+        return False
+
+    def _slope(self, houses: Sequence[Tuple[float, int, bool]]) -> float:
+        """How clearly the numbers rise (1) or fall (-1) along a road; 0 where the houses do not say."""
+        positions, numbers = [h[0] for h in houses] or [0], [h[1] for h in houses] or [0]
+        if max(positions) - min(positions) < self.SPREAD or len(set(numbers)) == 1:
+            return 0
+        middles = sum(positions) / len(houses), sum(numbers) / len(houses)
+        along, up = [p - middles[0] for p in positions], [n - middles[1] for n in numbers]
+        slope = sum(a * b for a, b in zip(along, up)) / (hypot(*along) * hypot(*up))        # their correlation
+        return slope if abs(slope) > 0.5 else 0
+
+    def _stray(self, n: int, p: Point, houses: Sequence[Tuple[House, Point]]) -> bool:
+        """A number far from those of the next houses of the street with the same parity is a slip of the mapper."""
+        others = sorted((hypot(p[0] - q[0], p[1] - q[1]), m) for h, q in houses for m in h.numbers if (n - m) % 2 == 0 and (q, m) != (p, n))
+        near = [m for far, m in others[:6] if far <= self.STRAY_REACH]
+        return len(near) >= 3 and abs(n - median(near)) > 3 * median(abs(m - median(near)) for m in near) + 20
+
+    # -------------------------------------------------------------- names
+    OFF_MAIN = 300.0                          # metres that a main road may lie farther from the middle of a town than the next street
+
+    def _places(self) -> None:
+        kinds = ("city", "town", "village", "suburb")
+        known = {spelling(name) for name, kind, _ in self.osm.places if kind in kinds} | self.osm.towns
+        if known:
+            for place in sorted({x for t in self.disc.tiles.values() for s in t.segments for x in (s.place, s.label.district) if x} - known):
+                self.r.fault("towns", f"{place!r} is no place and no post town of the input")
+        by_town = defaultdict(list)
+        for t in self.disc.tiles.values():
+            for s in t.segments:
+                for town in ((s.place, s.label.region), (s.label.district, s.place)):
+                    by_town[town].append(s)
+        for town, key in self.disc.centres.items():
+            middles = [at for name, kind, at in self.osm.places if kind in kinds and spelling(name) == town[0]]
+            away = lambda s, p: min(metres((p, q)) for q in s.points)
+            named = [s for s in by_town[town] if s.name]
+            if len(middles) > 1 and by_town[town]:            # several places of one name: those at its own streets count
+                near = [min(away(s, p) for s in by_town[town]) for p in middles]
+                middles = [p for p, far in zip(middles, near) if far <= min(near) + self.OFF_MAIN + 5]
+            if middles and named and all(away(self.disc.segment(key), p) > min(away(s, p) for s in named) + self.OFF_MAIN + 5 for p in middles):
+                far = min(away(self.disc.segment(key), p) for p in middles)
+                self.r.fault("towns", f"the centre of {town[0]!r} is {self.disc._called(key)}, {far:.0f} m from its place on the map, and "
+                                      "nearer streets are there")
+        numbers = {n for r in self.osm.roads for n in road_numbers(r.tags.get("ref", ""))}
+        for label in dict.fromkeys(self.disc.labels):
+            step = 1 << SCALES[self.disc.types[label.block]].shift
+            if label.kind == "road":
+                fine = label.text in numbers
+            elif label.kind == "area":
+                fine = label.text in self.osm.named
+            else:
+                fine = any(map_spelling(name) == label.text and max(abs(a - b) for a, b in zip(at, label.at)) <= step
+                           for name, _, at in self.osm.places)
+            if not fine:
+                self.r.fault("map names", f"block {label.block:#x}: the input has no {label.kind} {label.text!r}"
+                                          + (f" at {place_of(label.at)}" if label.kind == "place" else ""))
+
+
+def on_tiles(p: Point, tiles: Dict[int, StreetTile]) -> bool:
+    """Well inside: nearer to the end of the map a point can round to beyond it."""
+    reach = MAX_STEPS * STEP
+    return all(any(t.box[0] <= p[0] + dx < t.box[2] and t.box[1] <= p[1] + dy < t.box[3] for t in tiles.values())
+               for dx in (-reach, reach) for dy in (-reach, reach))
+
+
+def place_of(p: Point) -> str:
+    lon, lat = to_wgs84(*p)
+    return f"{lat:.5f},{lon:.5f}"
+
+
+def beside_line(p: Point, points: Sequence[Point]) -> Tuple[float, float, bool, bool]:
+    """(distance, position along the line, left of it, sure of the side) of a point; the side is not sure where the nearest point is a
+    corner or an end."""
+    best, done = (float("inf"), 0.0, False, False), 0.0
+    for a, b in zip(points, points[1:]):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        n = hypot(dx, dy)
+        t = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (n * n) if n else 0.0
+        at = min(1.0, max(0.0, t))
+        far = hypot(p[0] - a[0] - at * dx, p[1] - a[1] - at * dy)
+        if far < best[0]:
+            best = far, done + at * n, dx * (p[1] - a[1]) - dy * (p[0] - a[0]) > 0, 0 < t < 1
+        done += n
+    return best
+
+
+def holds(row: Sequence[int], side: int, n: int) -> bool:
+    """The number is in the range of the left (0) or right (1) side of a segment."""
+    low, high = sorted((row[side], row[side + 2]))
+    return low <= n <= high and low != NO_NUMBER and (row[4] == 1 or (n - low) % 2 == 0)
+
+
 class Roads:
     """The roads of the input against the segments of the disc.
 
@@ -773,6 +2241,8 @@ class Roads:
             if name not in have:
                 if want[name] > SHORT:
                     self.r.fault("name set", f"{label} ({want[name]:.0f} m) is not on the disc")
+            elif self.partial and name in want and not want[name] and have[name] <= SHORT:
+                continue                                      # it only touches the edge of a tile; `_geometry` says whether it is near
             elif name not in want or not want[name]:
                 self.r.fault("name set", f"{label} ({have[name]:.0f} m) is on the disc, but not in the input")
             else:
@@ -800,11 +2270,10 @@ class Roads:
                 if beyond > 0:
                     self.r.fault("geometry", f"tile {block_id:#x}, segment {i} ({s.name or 'unnamed'}): a vertex is {off:.1f} grid steps "
                                              "away from every road of the input with that name")
-        on_tile = lambda x, y: any(t.box[0] <= x < t.box[2] and t.box[1] <= y < t.box[3] for t in self.tiles.values())
-        reach = MAX_STEPS * STEP                              # nearer to the end of the map a point can round to beyond it
+        reach = MAX_STEPS * STEP
         points = missing = 0
         for name, p in {(w.name, p) for w in self.ways for p in w.points}:
-            if not all(on_tile(p[0] + dx, p[1] + dy) for dx in (-reach, reach) for dy in (-reach, reach)):
+            if not on_tiles(p, self.tiles):
                 continue
             points += 1
             near = (v for i in (-1, 0, 1) for j in (-1, 0, 1) for v in vertices.get((name, p[0] // cell + i, p[1] // cell + j), ()))
@@ -813,6 +2282,8 @@ class Roads:
                 lon, lat = to_wgs84(*p)
                 self.r.fault("geometry", f"input point {lat:.5f},{lon:.5f} of {name or 'an unnamed road'!r} has no vertex within {MAX_STEPS} steps")
         self.r.fact(f"geometry: {points} input points, {missing} without a vertex; the vertex farthest from its road is {far:.2f} steps away")
+
+
 
 
 # ------------------------------------------------------------------ against the donor
@@ -849,12 +2320,15 @@ def compare_donor(disc: Disc, donor: Path, report: Report) -> None:
 
 
 # ------------------------------------------------------------------ command line
-def check_image(path: Path, ways: Optional[List[Way]] = None, partial: bool = False, donor: Optional[Path] = None) -> Report:
+def check_image(path: Path, source: Union[Osm, List[Way], None] = None, partial: bool = False, donor: Optional[Path] = None) -> Report:
+    """`source` is a whole OpenStreetMap extract, or only the ways of a map of roads."""
     report = Report()
     disc = Disc(path, report)
     disc.run()
-    if ways is not None and disc.tiles:
-        Roads(ways, disc.tiles, report, partial).run()
+    if disc.tiles and isinstance(source, Osm):
+        Extract(source, disc, report, partial).run()
+    elif disc.tiles and source is not None:
+        Roads(source, disc.tiles, report, partial).run()
     if donor is not None:
         compare_donor(disc, donor, report)
     return report
@@ -866,13 +2340,17 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     source = p.add_mutually_exclusive_group()
     source.add_argument("--osm", type=Path, metavar="OSM.json", help="the Overpass JSON the disc was built from")
     source.add_argument("--graph", type=Path, metavar="GRAPH.json", help="the same as a list of nodes and segments")
+    p.add_argument("--roads-only", action="store_true", help="the disc was built from the roads of OSM.json alone, without its rules, places "
+                                                             "and addresses")
     p.add_argument("--partial", action="store_true", help="the image holds only a part of the input")
     p.add_argument("--donor", type=Path, metavar="DONOR.img", help="the disc the constants came from")
     p.add_argument("--max", type=int, default=10, metavar="N", help="faults shown of each kind (default %(default)s)")
     a = p.parse_args(argv)
+    if a.roads_only and not a.osm:
+        p.error("--roads-only goes with --osm")
     try:
-        ways = read_osm(a.osm) if a.osm else read_graph(a.graph) if a.graph else None
-        report = check_image(a.image, ways, a.partial, a.donor)
+        read = (read_roads(a.osm) if a.roads_only else read_osm(a.osm)) if a.osm else read_graph(a.graph) if a.graph else None
+        report = check_image(a.image, read, a.partial, a.donor)
     except (OSError, ValueError, KeyError) as e:
         print(f"error: {type(e).__name__}: {e}", file=sys.stderr)
         return 2
