@@ -395,7 +395,7 @@ def to_carin(lon, lat):
  0x08   2   LOCAL_Y    position in tile, step 64
  0x0A   2   CATEGORY   (12 petrol, 21 hotels, 37 landmarks, 48 towns, …; 01-architecture.md §4.4.1)
  0x0C   2   BRAND      offset of the POI's brand in this block's name blob, 0 = no brand
- 0x0E   2   0, or 1 on a few ports and airports (187 records on CD-ID 2952, 240 on CD-ID 21594)
+ 0x0E   2   1 on the POIs in the country lists of 0x0A section 3 (GEO-0047, CDs 21462 and 21425), else 0 (187 records with 1 on CD-ID 2952, 240 on CD-ID 21594)
  0x10   4   POI_ID     the 0x10 detail record's +0x1C (§8.1.1); read before as a "brand reference"
  0x14   8   0          DB-REL 34 only: the 20-byte form (DB-REL 22) ends at 0x14
 ```
@@ -464,8 +464,8 @@ and 48 on DB-REL 34, so read it from the descriptor. On DB-REL 22 the header end
 `u32 BLOCK_ID`s at `+0x20` / `+0x24`: the next and the previous `0x10` block (620 / 620 chain
 back). Measured over CD-ID 2952 (92,774 detail records) unless noted. S4 holds one
 8-byte road link per detail record: `u32 BLOCK_ID` of a `0x00` tile, `u16` offset of the
-segment record (in the decoded tile if it is packed), `u16` 0 or 1 (unknown; perhaps the side
-of the road). On CD-ID 2952 the linked segment's name is the detail's street (445 / 445 sampled).
+segment record (in the decoded tile if it is packed), `u16` side of the segment, seen from its start
+node: 0 left, 1 right (GEO-0048, CDs 21462 and 21425; 2 occurs too, half of these lie on the line). On CD-ID 2952 the linked segment's name is the detail's street (445 / 445 sampled).
 The strings follow S4. **Every string pointer below is a
 plain byte offset from the start of the block** (header included) to a Latin-1,
 `\0`-terminated string; `0` means absent.

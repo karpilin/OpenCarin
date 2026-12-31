@@ -1,6 +1,6 @@
 # What the V32 software does with a disc, run in the emulator
 
-> **Status (registry): FW-0073 to FW-0106, all `verified` as runs in the emulator, on DB-REL 34 discs only.** Nothing here was
+> **Status (registry): FW-0073 to FW-0113, all `verified` as runs in the emulator, on DB-REL 34 discs only.** Nothing here was
 > compared with a real unit. A statement without a claim id comes from the README of the tool or a command of section 7 and says so.
 
 ## 1. How the results were obtained

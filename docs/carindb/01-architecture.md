@@ -659,7 +659,7 @@ the categories used by the disc's POIs and city ranges, no more, no less:
 
 On DVD 21708 the code set equals the set of categories used by the disc's `0x06` records, and every name is empty (registry ARCH-0021, verified); DVD 21734 is not checked here.
 The same holds on 21729 and 21730 (ARCH-0098). On 21735 the `0x06` records use the 40 listed categories **plus 48**, which the list lacks (ARCH-0099): that
-image got a POI layer after mastering, with 33,456 records of category 28 (ARCH-0105), most probably speed cameras (GEO-0046, partial). Whether the
+image got a POI layer after mastering, with 33,456 records of category 28 (ARCH-0105), most probably speed cameras (GEO-0046, partial). V32 has no camera category: run in the emulator with points of 28 on a made-up map, it calls 28 "MILITARY BASE", draws its symbol only after that list was opened and says nothing on the way past (FW-0112). Whether the
 28 of 21734 has the same cause is open (ARCH-0107, hypothesis; [`09-known-discs.md`](09-known-discs.md)). Names for some codes,
 from the POIs filed under them (CD-ID 21594, read on a CNI1): 12 petrol stations, 13 car rental,
 14 parking, 16 motorway services, 21 hotels, 22 restaurants, 31 tourist information, 32 museums,
@@ -956,7 +956,7 @@ Section 5: one 12-byte range per brand of a category
   +0x0A u16 0
 ```
 
-A category's brands run from its `BRANDS` to the next section 3 record's `BRANDS`. The section 3
+A category's brands run from its `BRANDS` to the next section 3 record's `BRANDS`. For the last one there is a closing record that the descriptor does not count: ten zeros and the end of section 5 (ARCH-0108, CDs 21462 and 21425; the same behind section 3 of `0x0A`). The section 3
 records of all cities in a block follow each other, so a city's last category ends where the next
 city's first begins. `BRANDS` never decreases and the first one is section 5's start: 605 / 605
 blocks with a section 5 on CD-ID 2952 and 644 / 644 on CD-ID 21594; in the 11 blocks of CD-ID 2952
