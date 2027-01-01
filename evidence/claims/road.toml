@@ -826,3 +826,51 @@ cmd = "uv run python evidence/checks/road_class5.py dataset/NAV_DB_21729.ISO --s
 needs = ["NAV_DB_21729.ISO"]
 disc = "21729"
 timeout_s = 600
+
+[[claim]]
+id = "ROAD-0062"
+statement = "On CD 21462 and DVD 21729 the road lines of the scale layers 0x16 and 0x15 are the roads of class 0 to 2: in the sampled tiles at least 99 % of the length of the lines of category 0x68, 0x69 and 0x6A lies over a road of class 0, 1 and 2 in this order, at least 99 % of the roads of these classes have such a line, and at most 2 % of the streets of class 3 to 6 away from them have a line near them."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#31-road-classes", "docs/carindb/01-architecture.md#block_type-0x140x16-0x1c0x1e--scale-layers-cf0--cf1--cf2"]
+source = "own"
+notes = "Sample: every 200th street tile of 21462 (129 tiles; 415 km of lines of 0x16) and every 1000th of 21729 (97 tiles; 847 km), with the tiles of both layers over them. A point every 50 m is compared with what lies within 35 m (0x16) or 120 m (0x15, whose lines are simpler). The shares for the classes 0 to 2 are 100.0 % on both discs and in both layers. Of class 3 to 6, with no road of class 0 to 2 as near, 0.02 to 0.11 % are near a line of 0x16 and 0.3 to 1.6 % near one of 0x15: streets that lie a little farther from a main road than that distance. The direction of the lines is not compared. Whether a main road without a number has a line was not looked at separately. What the software does with the lines: FW-0115, FW-0116."
+[claim.scope]
+discs = ["21462", "21729"]
+db_rel = [34]
+units = []
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/scale_layers.py dataset/GBR_IR_13_14.img roads --stride 200"
+needs = ["GBR_IR_13_14.img"]
+disc = "21462"
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/scale_layers.py dataset/NAV_DB_21729.ISO roads --stride 1000"
+needs = ["NAV_DB_21729.ISO"]
+disc = "21729"
+timeout_s = 600
+
+[[claim]]
+id = "ROAD-0063"
+statement = "On CD 21462 and DVD 21729, in the sampled street tiles, every one-way slip road of form 1 (+0x0B bits 0-3) at a node of a motorway carriageway (class 0, form 0) arrives there and every one of form 2 leaves from there, and less than half of them are of road class 0."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#31-road-classes", "docs/carindb/03-road-network.md#67-types-0x000x03--road-graph-routing-2026-09-28"]
+source = "own"
+notes = "Sample: every 20th street tile of 21462 (72 of form 1, 77 of form 2) and every 200th of 21729 (72 and 78), without an exception. Number by class, from 0 up: 16, 30, 50, 18, 0, 35 on 21462 and 10, 61, 29, 31, 12, 7 on 21729. So class 0 for every motorway_link, as tools/build_osm_disc.py writes it after junction 3 of the M25, is not the rule of these discs; what decides the class was not looked into. Counted are segments at the motorway, not whole slip roads or km. Only the nodes where one carriageway segment arrives and one leaves are looked at; form 3 (from motorway to motorway) and the forms 8 to 10 of other roads are not checked. ROAD-0010 and ROAD-0018 (partial) name the same forms from CD 21594."
+[claim.scope]
+discs = ["21462", "21729"]
+db_rel = [34]
+units = []
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/slip_roads.py dataset/GBR_IR_13_14.img --stride 20"
+needs = ["GBR_IR_13_14.img"]
+disc = "21462"
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/slip_roads.py dataset/NAV_DB_21729.ISO --stride 200"
+needs = ["NAV_DB_21729.ISO"]
+disc = "21729"
+timeout_s = 600

@@ -10,6 +10,7 @@
     python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map full --without barriers drive_route.py --country "UNITED KINGDOM" \\
         --town TESTHAM --street "BADGER ROW" --expect route_km=1.2
     python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points symbols
+    python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map classes colours
     python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points poi_route.py --category "PETROL STATIONS" --pick CURLEW --route \\
         --expect result=route
 
@@ -21,7 +22,8 @@ types in TYPES and no other, all plain (COMPRESSION_FLAG 0), and a 0x13 block of
 
 --map takes another made-up map, out of invented_map.py, built as tools/build_osm_disc.py builds the map of an extract: "full" has ground,
 two towns, house numbers and a street for every rule about driving; "points" is the same with points of interest (POIs), chosen by the table of the build
-tool, and a slow road; "cameras" has two speed cameras besides, with category 28 of that table switched on; "line" is a road of 36 km, "dense" the same in a grid of streets.
+tool, and a slow road; "cameras" has two speed cameras besides, with category 28 of that table switched on; "classes" is one road
+and one roundabout whose classes can be chosen; "line" is a road of 36 km, "dense" the same in a grid of streets.
 --without THING, repeatable, leaves something out of it: a FEATURE of the build tool, one of invented_map.LEAVE, or
   level-marks    the street tiles name a distance of FALSE_LEVEL metres to the three coarse road levels instead of "no such level"
   rings-listed, petrol-listed   category 48 or 12 is taken off the list in block 0x07; its POIs stay everywhere else
@@ -37,6 +39,8 @@ What comes next:
   ground         only with --map full: boots six discs, the map and the map without one of GROUND, and compares their pictures, see judge_ground()
   symbols        only with --map points: boots four discs, that map, the same without POIs, the same without "rings-listed", and "cameras", and
                  compares the maps before and after the list of a category was opened, see judge_symbols()
+  colours        only with --map classes: boots the discs of COLOUR_DISCS, in which the test road has another class in the street tiles, or another line
+                 or none in the scale layers, and compares colour and width of that road, see judge_colours()
 
 Exit codes, as in unit_disc.py and unit_tool.py: 0 every expectation holds, 1 one does not, 2 usage, 3 an error, also when the image cannot be
 built or is not made of the blocks named above: that says nothing about the software. 77 the check cannot run here (not
@@ -48,9 +52,10 @@ from __future__ import annotations
 import struct
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from typing import Collection, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
@@ -71,12 +76,13 @@ from carin.osm.disc import build_database, build_image, build_map, default_cd_id
 from carin.osm.extract import read_extract  # noqa: E402
 from carin.osm.graph import build_graph  # noqa: E402
 from carin.osm.pois import SPEED_CAMERAS, PoiTable, read_poi_table  # noqa: E402
-from carin.osm.streets import Place  # noqa: E402
-from carin.parser.cf1.tile00 import TileError  # noqa: E402
+from carin.osm.streets import Place, grid_for  # noqa: E402
+from carin.parser.cf1.tile00 import Tile00, TileError  # noqa: E402
 from carin.parser.iso import CarinVolume, IsoImage  # noqa: E402
 from carin.serializer.poi import TOWN_CENTRE  # noqa: E402
 from carin.serializer.database import AREA_LAYERS, LEVEL_WORDS, STREET_WORDS, read_constants  # noqa: E402
 from run_disc import count_traps  # noqa: E402
+from scale_layers import LINE_CLASS, records  # noqa: E402
 from tools.build_osm_disc import FEATURES, leave_out  # noqa: E402
 from trace_disc import change_scale  # noqa: E402
 from unit_flash import make_flash  # noqa: E402
@@ -92,7 +98,7 @@ NODES = {                                        # metres east and north of CENT
 WAYS = (
     (101, (1, 2, 3, 4, 5, 6, 7), {"highway": "primary", "name": "Quarry Highway", "ref": "A999"}),
     (102, (10, 11, 12, 3, 25, 13, 14), {"highway": "secondary", "name": "Mill Street", "ref": "B999"}),
-    (103, (10, 32, 31, 7), {"highway": "tertiary", "name": "Harbour Road"}),
+    (103, (10, 32, 31, 7), {"highway": "primary", "name": "Harbour Road"}),              # from 1 km up only the classes 0 to 2 are drawn
     (104, (12, 20, 21, 5), {"highway": "residential", "name": "Zebra Road"}),
     (105, (20, 22, 11), {"highway": "residential", "name": "Otter Lane"}),
     (106, (21, 23), {"highway": "residential", "name": "Ferret Close"}),
@@ -108,8 +114,8 @@ WAY_TO_WALRUS = (13, 25, 3, 4, 5, 6, 30)         # nodes
 TYPES = (0x00, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x12, 0x13, 0x16)
 BUILD_INFO = 0x13
 TOOLS = ("unit_disc.py", "trace_disc.py", "drive_route.py", "poi_route.py")
-DRAWN, GROUND_DRAWN, SYMBOLS = "drawn", "ground", "symbols"
-ROADS, FULL, POINTS, CAMERAS = "roads", "full", "points", "cameras"              # values of --map; "roads" is the network above
+DRAWN, GROUND_DRAWN, SYMBOLS, COLOURS = "drawn", "ground", "symbols", "colours"
+ROADS, FULL, POINTS, CAMERAS, CLASSES = "roads", "full", "points", "cameras", "classes"              # values of --map; "roads" is the network above
 COARSE, NUMBERS, CATEGORIES, POI_TYPES = 0x03, 0x04, 0x07, (0x06, 0x10, 0x11)
 LEVEL_MARKS, FALSE_LEVEL = "level-marks", 1000
 PETROL = 12
@@ -158,9 +164,11 @@ def build(constants, path: Path, **changes) -> str:
 
 def expected_types(name: str, without: Collection[str]) -> Tuple[int, ...]:
     """The block types of an invented map without these THINGS."""
-    more = {*TYPES} | ({COARSE} if "coarse" not in without else set())
+    more = {*TYPES} | ({COARSE} if "coarse" not in without and name != CLASSES else set())
     if name in (FULL, POINTS, CAMERAS):
-        more |= ({NUMBERS} if "numbers" not in without else set()) | ({*AREA_LAYERS} if "ground" not in without else set())
+        more |= {NUMBERS} if "numbers" not in without else set()
+    if name in (FULL, POINTS, CAMERAS, CLASSES):
+        more |= {*AREA_LAYERS} if "ground" not in without else set()
     if name in (POINTS, CAMERAS) and "pois" not in without:
         more |= {*POI_TYPES}
     return tuple(sorted(more))
@@ -357,15 +365,15 @@ FINE = ("500 m", "200 m", "100 m")
 RING, DUNLIN, CAMERA = (0, 0), (350, 0), (300, 0)              # the town centre of Testham; the petrol station and the speed camera in view at 100 m
 SYMBOL = 18                                      # pixels from the point of a symbol to its edge, with some room; it is 28 wide
 LIST_LEVELS = 5                                  # pages from the list of a category back to "Destination input"
+ROUNDS = 3                                       # how often the disc without points goes through the scales
 
 
-def with_list(fw, flash: Path, disc: Path, log: Path, category: Optional[str]) -> Tuple[Dict[str, Frame], Dict[str, Frame], int]:
-    """(the maps at 1 km and FINE, the same after the list of `category` around the car was opened, processor exceptions). Without a
-    category there is no second set."""
-    after: Dict[str, Frame] = {}
+def with_list(fw, flash: Path, disc: Path, log: Path, category: Optional[str]) -> Tuple[List[Dict[str, Frame]], int]:
+    """([the maps at 1 km and FINE, the same after the list of `category` around the car was opened], processor exceptions). Without a
+    category the same views ROUNDS times: whether a street has its label at 200 m depends on the scales that were shown before."""
     with Navigator(fw, flash, disc=disc, gps=invented_map.lonlat(LOOK)[::-1], log_dir=log) as unit:
-        def views() -> Dict[str, Frame]:
-            out = {"1 km": unit.open_map()}
+        def views(at_1km: Callable[[], Frame]) -> Dict[str, Frame]:
+            out = {"1 km": at_1km()}
             for name in FINE:
                 change_scale(unit, -1)
                 out[name] = unit.settle(stable=3000, timeout=60000)
@@ -373,9 +381,9 @@ def with_list(fw, flash: Path, disc: Path, log: Path, category: Optional[str]) -
 
         unit.boot_to_menu()
         unit.open_navigation()
-        before = views()
+        found = [views(unit.open_map)]
+        change_scale(unit, len(FINE))
         if category:
-            change_scale(unit, len(FINE))
             unit.push()                          # the menu of the map; its first entry leads back to "Destination input"
             unit.settle()
             unit.left(9)
@@ -383,11 +391,15 @@ def with_list(fw, flash: Path, disc: Path, log: Path, category: Optional[str]) -
             poi_route.choose(unit, lambda name: None, {}, poi_route.Wish(category=category, most=1))
             for _ in range(LIST_LEVELS):
                 poi_route.leave(unit)
-            after = views()
-    return before, after, count_traps(log / "console.txt")
+            found.append(views(unit.open_map))
+        else:
+            for _ in range(1, ROUNDS):
+                found.append(views(lambda: unit.settle(stable=3000, timeout=60000)))
+                change_scale(unit, len(FINE))
+    return found, count_traps(log / "console.txt")
 
 
-Pictures = Tuple[Dict[str, Frame], Dict[str, Frame]]                             # before and after the list of a category was opened
+Pictures = Sequence[Dict[str, Frame]]                                            # before and after the list of a category was opened
 SYMBOL_DISCS = {                                 # name: map, without, the category whose list is opened
     "points": (POINTS, (), "PETROL STATIONS"), "no points": (POINTS, ("pois",), None),
     "rings not listed": (POINTS, ("rings-listed",), "PETROL STATIONS"), "cameras": (CAMERAS, (), "MILITARY BASE")}
@@ -400,6 +412,12 @@ def judge_symbols(points: Pictures, none: Pictures, unlisted: Pictures, cameras:
     def same(views: Sequence[str], a: Dict[str, Frame], b: Dict[str, Frame], what: str) -> None:
         for v in views:
             n = changed(a[v], b[v])["pixels"]
+            out.append((not n, f"{v}: {n} pixels differ {what}, expected none"))
+
+    def bare(views: Sequence[str], a: Dict[str, Frame], what: str) -> None:
+        """Like one of the rounds of the disc without points. A label that comes and goes is no symbol, and no round has a symbol."""
+        for v in views:
+            n = min(changed(pictures[v], a[v])["pixels"] for pictures in none)
             out.append((not n, f"{v}: {n} pixels differ {what}, expected none"))
 
     def one_symbol(place: Tuple[float, float], a: Dict[str, Frame], b: Dict[str, Frame], what: str) -> None:
@@ -416,7 +434,7 @@ def judge_symbols(points: Pictures, none: Pictures, unlisted: Pictures, cameras:
     n = changed(points[0]["1 km"], points[1]["1 km"])["pixels"]
     out.append((n > 0, f"1 km: {n} pixels differ after the list of petrol stations was opened"))
     same(("1 km", *FINE), none[0], unlisted[0], "between no points and category 48 not listed")
-    same(FINE, none[0], unlisted[1], "between no points and category 48 not listed, after the list of petrol stations was opened")
+    bare(FINE, unlisted[1], "between no points and category 48 not listed, after the list of petrol stations was opened")
     same(("1 km", *FINE), points[0], cameras[0], "with speed cameras as category 28, unasked")
     one_symbol(CAMERA, cameras[0], cameras[1], "category 28, after the list was opened,")
     return out
@@ -431,7 +449,150 @@ def symbols(donor: Path, fw, work: Path) -> int:
             image = Path(folder) / f"{name}.iso"
             print(f"INFO {name}: blocks {build_invented(constants, image, map_name, without)}", flush=True)
             results.append(with_list(fw, flash, image, Path(folder) / name, category))
-    return verdict(judge_symbols(*((before, after) for before, after, _ in results)), [n for *_, n in results])
+    return verdict(judge_symbols(*(found for found, _ in results)), [n for _, n in results])
+
+
+# ---------------------------------------------------------------- "colours"
+MainRoads = Tuple[Optional[int], Optional[int]]                                  # class of the test road, class of the ring
+COLOUR_DISCS: Dict[str, Tuple[MainRoads, MainRoads]] = {                         # name: in the street tiles, as lines of the scale layers
+    "nothing": ((None, None), (None, None)),
+    **{f"class {c}": ((c, None), (c if c <= 2 else None, None)) for c in range(7)},
+    "a slip road of class 0": ((invented_map.SLIP, None), (invented_map.SLIP, None)),
+    "ring": ((None, 1), (None, 1)), "ring without a line": ((None, 1), (None, None)),
+    **{f"class {c} without a line": ((c, None), (None, None)) for c in range(3)},
+    **{f"class 4 with the line of class {c}": ((4, None), (c, None)) for c in range(3)}}
+COARSE_VIEWS = ("1 km", "2 km", "5 km")
+COLUMNS, ABOVE = range(32, 90), 104              # of the picture, between the north arrow and the car; rows above this one: only the test road lies there
+RED, YELLOW, BROWN, GREY = "red", "yellow", "brown", "grey"
+COLOUR_OF = (YELLOW, RED, YELLOW, YELLOW, BROWN, BROWN, GREY)                    # the middle of the road by class
+MOST = 0.9                                       # of the columns: where a step of the line falls the colours are mixed
+AT_ONCE = 4                                      # emulators: there are many discs
+OFF = 3                                          # pixels between the place of a point by `pixel` and its picture, half the width of the road included
+
+
+def colour(rgb: bytes) -> Optional[str]:
+    """One of the four colours of roads; None for the mixtures at their edges and for everything else."""
+    r, g, b = rgb
+    if b < 0x28:
+        return RED if r > 0xC0 and g < 0x28 else YELLOW if r > 0xE0 and g > 0xC0 else BROWN if 0x60 < r < 0x90 and g < 0x28 else None
+    return GREY if max(rgb) - min(rgb) < 0x10 and max(rgb) < 0x48 else None
+
+
+def at(frame: Frame, x: int, y: int) -> bytes:
+    return frame.rgb[3 * (y * frame.width + x):][:3]
+
+
+def cross_section(frame: Frame, empty: Frame) -> Tuple[float, List[str]]:
+    """(width of the test road in pixels with its edges, the colours in MOST of the columns); `empty` is the picture without the road."""
+    pixels, seen = 0, {}
+    for x in COLUMNS:
+        column = [at(frame, x, y) for y in range(ABOVE) if at(frame, x, y) != at(empty, x, y)]
+        pixels += len(column)
+        for name in {colour(rgb) for rgb in column} - {None}:
+            seen[name] = seen.get(name, 0) + 1
+    return pixels / len(COLUMNS), sorted(name for name, n in seen.items() if n >= MOST * len(COLUMNS))
+
+
+def judge_colours(pictures: Dict[str, Dict[str, Frame]]) -> List[Tuple[bool, str]]:
+    """(holds, sentence) for the pictures of COLOUR_DISCS."""
+    out = []
+
+    def same(views: Sequence[str], a: str, b: str) -> None:
+        for v in views:
+            n = changed(pictures[a][v], pictures[b][v])["pixels"]
+            out.append((not n, f"{v}: {n} pixels differ between {a} and {b}, expected none"))
+
+    def differ(views: Sequence[str], a: str, b: str) -> None:
+        for v in views:
+            n = changed(pictures[a][v], pictures[b][v])["pixels"]
+            out.append((n > 0, f"{v}: {n} pixels differ between {a} and {b}"))
+
+    def drawn_as(view: str, name: str, wanted: Collection[str]) -> float:
+        width, seen = cross_section(pictures[name][view], pictures["nothing"][view])
+        out.append((set(seen) == set(wanted), f"{view}: {name} is {' and '.join(seen) or 'not drawn in one colour'}, {width:.1f} pixels wide"))
+        return width
+
+    for v in FINE:                               # colour and width by class; at 500 m the red edges of a motorway are mixed with what is beside them
+        edges = {RED} if v != "500 m" else set()
+        wide = [drawn_as(v, f"class {c}", {COLOUR_OF[c]} | (edges if c == 0 else set())) for c in range(7)]
+        slip = drawn_as(v, "a slip road of class 0", {RED})
+        out.append((wide[0] > wide[1] == wide[2] > wide[3] >= wide[4] == wide[5] >= wide[6] and slip <= wide[1],
+                    f"{v}: class 0 is the widest, 1 and 2 are equal and wider than 3, which is no narrower than 4 and 5; 6 and the slip road are no wider than these and 1"))
+    same(FINE, "class 4", "class 5")
+
+    for c in range(3):                           # from 1 km up only the line counts
+        same(COARSE_VIEWS, f"class {c}", f"class 4 with the line of class {c}")
+        differ(COARSE_VIEWS, f"class {c}", "nothing")
+        same(COARSE_VIEWS, f"class {c} without a line", "nothing")
+    for a, b in ((0, 1), (1, 2), (0, 2)):
+        differ(COARSE_VIEWS, f"class {a}", f"class {b}")
+    for c in (3, 4, 5, 6):
+        same(COARSE_VIEWS, f"class {c}", "nothing")
+
+    for c in (0, 1):                             # at 100 to 500 m the classes 0 and 1 are the line, and only the line
+        same(FINE, f"class {c} without a line", "nothing")
+        for v in FINE:
+            drawn_as(v, f"class 4 with the line of class {c}", {COLOUR_OF[c]} | ({RED} if c == 0 and v != "500 m" else set()))
+    same(FINE, "ring without a line", "nothing")
+    differ(FINE, "ring", "nothing")
+    points = [pixel("map_100m", CENTRE, *invented_map.lonlat(p)) for p in invented_map.RING_POINTS]
+    near = range(-OFF, OFF + 1)
+    red = sum(any(colour(at(pictures["ring"]["100 m"], x + dx, y + dy)) == RED for dx in near for dy in near) for x, y in points)
+    out.append((red == len(points), f"100 m: the ring of class 1 with its line is red at {red} of {len(points)} points"))
+    same(FINE, "class 2 without a line", "class 2")                              # the others are the street
+    same(FINE, "class 4 with the line of class 2", "class 4")
+    return out
+
+
+def build_classes(constants, path: Path, in_tiles: MainRoads, as_lines: MainRoads) -> str:
+    """A disc of CLASSES whose street tiles and scale layers are of two different maps. What it holds, read back; NotBuilt when that is not
+    what was asked for."""
+    from carin.osm.ground import GroundRules, draw_ground                        # imports shapely
+    try:
+        found, lines = (read_extract(invented_map.elements(invented_map.classes(*m))) for m in (in_tiles, as_lines))
+        grid = grid_for(found.graph.extent())
+        drawn = draw_ground(lines.ground, lines.places, lines.graph, (grid.x0, grid.y0, grid.side), PLACE.country_id, rules=GroundRules())
+        data = build_database(found.graph, constants, PLACE, grid=grid, area_layers=drawn.layers, coarse_level=False).data
+        path.write_bytes(build_image(data, constants, PLACE.name, default_cd_id(data)))
+    except (ValueError, TileError) as e:
+        raise NotBuilt(f"the image cannot be built: {e}") from None
+    text = contents(path, expected_types(CLASSES, ()))
+    streets, drawn_lines = classes_of(path)
+    road_class = lambda c: 0 if c == invented_map.SLIP else c
+    wanted = {(road_class(c), ring) for ring, c in enumerate(in_tiles) if c is not None}, {road_class(c) for c in as_lines if c is not None}
+    if streets != wanted[0] or any(found != wanted[1] for found in drawn_lines.values()):
+        raise NotBuilt(f"the disc has streets {streets} and lines {drawn_lines}, not {wanted}")
+    return text
+
+
+def classes_of(path: Path) -> Tuple[set, Dict[int, set]]:
+    """({(road class, is a roundabout)} of the streets without a name, {block type: road classes of the lines} for 0x16 and 0x15)."""
+    image = IsoImage(str(path))
+    try:
+        volume = CarinVolume(image)
+        streets: set = set()
+        lines: Dict[int, set] = {0x16: set(), 0x15: set()}
+        for block in list(volume.walk()):
+            if block.type == 0x00:
+                tile = Tile00.parse(volume.block(block.sector).payload, volume.layout, volume.sector_size)
+                streets |= {(s.raw[0x10] & 0x0F, int(s.raw[0x11] & 0x0F == 6)) for s in tile.segs if not tile.passive[2][s.name][0]}
+            elif block.type in lines:
+                lines[block.type] |= {LINE_CLASS[category] for category, _ in records(volume.block(block.sector).payload)[1]}
+    finally:
+        image.close()
+    return streets, lines
+
+
+def colours(donor: Path, fw, work: Path) -> int:
+    constants = donor_constants(donor)
+    with tempfile.TemporaryDirectory(prefix="osm-", dir=work) as folder:
+        flash = make_flash(fw, work, "en", CENTRE)
+        images = {name: Path(folder) / f"{number}.iso" for number, name in enumerate(COLOUR_DISCS)}
+        for name, image in images.items():
+            print(f"INFO {name}: blocks {build_classes(constants, image, *COLOUR_DISCS[name])}", flush=True)
+        with ThreadPoolExecutor(AT_ONCE) as pool:
+            results = dict(zip(images, pool.map(lambda image: maps(fw, flash, image, image.with_suffix("")), images.values())))
+    return verdict(judge_colours({name: pictures for name, (pictures, _) in results.items()}), [n for _, n in results.values()])
 
 
 # ---------------------------------------------------------------- a tool with the disc
@@ -472,7 +633,7 @@ def parse_map(argv: Sequence[str]) -> Tuple[str, List[str], List[str]]:
 
 
 def main(argv: Sequence[str]) -> int:
-    usage = (f"usage: osm_disc.py DONOR {DRAWN} | DONOR --map {FULL} {GROUND_DRAWN} | DONOR --map {POINTS} {SYMBOLS} | "
+    usage = (f"usage: osm_disc.py DONOR {DRAWN} | DONOR --map {FULL} {GROUND_DRAWN} | DONOR --map {POINTS} {SYMBOLS} | DONOR --map {CLASSES} {COLOURS} | "
              f"DONOR [--map {'|'.join(invented_map.MAPS)} [--without THING]...] {'|'.join(TOOLS)} OPTIONS (at least one --expect)\n"
              f"THING: {', '.join(THINGS)}")
     try:
@@ -480,7 +641,8 @@ def main(argv: Sequence[str]) -> int:
     except ValueError as e:
         print(f"{e}\n{usage}", file=sys.stderr)
         return USAGE
-    pictures = {(DRAWN,): (drawn, ROADS), (GROUND_DRAWN,): (ground, FULL), (SYMBOLS,): (symbols, POINTS)}.get(tuple(rest))
+    pictures = {(DRAWN,): (drawn, ROADS), (GROUND_DRAWN,): (ground, FULL), (SYMBOLS,): (symbols, POINTS),
+                (COLOURS,): (colours, CLASSES)}.get(tuple(rest))
     if not (pictures and pictures[1] == name and not without or rest and rest[0] in TOOLS and any(o.startswith("--expect") for o in rest[1:])):
         print(usage, file=sys.stderr)
         return USAGE

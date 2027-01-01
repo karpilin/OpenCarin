@@ -19,21 +19,21 @@
       "partial": 27,
       "refuted": 5,
       "unknown": 1,
-      "verified": 79
+      "verified": 82
     },
     "GEO": {
       "hypothesis": 3,
       "partial": 12,
       "refuted": 1,
       "unknown": 2,
-      "verified": 30
+      "verified": 31
     },
     "ROAD": {
       "hypothesis": 3,
       "partial": 29,
       "refuted": 8,
       "unknown": 2,
-      "verified": 19
+      "verified": 21
     },
     "TMC": {
       "hypothesis": 1,
@@ -2411,6 +2411,27 @@
       "status": "verified"
     },
     {
+      "area": "FW",
+      "discs": [],
+      "has_proof": true,
+      "id": "FW-0114",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [],
+      "has_proof": true,
+      "id": "FW-0115",
+      "status": "verified"
+    },
+    {
+      "area": "FW",
+      "discs": [],
+      "has_proof": true,
+      "id": "FW-0116",
+      "status": "verified"
+    },
+    {
       "area": "GEO",
       "discs": [
         "21708"
@@ -2835,6 +2856,16 @@
       ],
       "has_proof": true,
       "id": "GEO-0048",
+      "status": "verified"
+    },
+    {
+      "area": "GEO",
+      "discs": [
+        "21462",
+        "21729"
+      ],
+      "has_proof": true,
+      "id": "GEO-0049",
       "status": "verified"
     },
     {
@@ -3327,6 +3358,26 @@
       ],
       "has_proof": true,
       "id": "ROAD-0061",
+      "status": "verified"
+    },
+    {
+      "area": "ROAD",
+      "discs": [
+        "21462",
+        "21729"
+      ],
+      "has_proof": true,
+      "id": "ROAD-0062",
+      "status": "verified"
+    },
+    {
+      "area": "ROAD",
+      "discs": [
+        "21462",
+        "21729"
+      ],
+      "has_proof": true,
+      "id": "ROAD-0063",
       "status": "verified"
     },
     {

@@ -2155,7 +2155,7 @@ statement = "Run in the emulator, the V32 software draws the streets of newly wr
 status = "verified"
 docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/fw/06-rr-v32-disc-behaviour.md#4-what-the-software-draws-from-edited-blocks"]
 source = "own"
-notes = "Run in the emulator tools/unit_emulator, not on a unit; The disc is made for the check by evidence/checks/osm_disc.py: 13 made-up roads around 54.0,2.0 in the North Sea, where CD 21462 has no 0x00 tile, written by carin/osm and carin/serializer. CD 21462 is the donor of constants (docs/carindb/14-osm-disc.md section 1), so the statement is about a disc with its superblock, record sizes and layer parameters, not about one without a donor. scope.discs is empty because the disc under test is none of the known discs. Three discs are compared: the network, one with Zebra Road called Lemur Road and without the tertiary Harbour Road, one without the residential Ferret Close. The places are checked at 100 m and 1 km, where the scale of the picture is known (2.5 m and 20 m per pixel); at 200 m, 500 m, 2 km and 5 km only that the picture changes. Ferret Close is not in a 0x16 tile, and at 1 km to 5 km the pictures with and without it are equal. The letters and the scale texts were read by eye once. Colours and line widths follow the road class and were not checked. Run once, not a check: on the disc of Chislehurst (FW-0090) at 100 m, 99.7 % of the pixels of the OpenStreetMap road lines have a road within 2 pixels. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+notes = "Run in the emulator tools/unit_emulator, not on a unit; The disc is made for the check by evidence/checks/osm_disc.py: 13 made-up roads around 54.0,2.0 in the North Sea, where CD 21462 has no 0x00 tile, written by carin/osm and carin/serializer. CD 21462 is the donor of constants (docs/carindb/14-osm-disc.md section 1), so the statement is about a disc with its superblock, record sizes and layer parameters, not about one without a donor. scope.discs is empty because the disc under test is none of the known discs. Three discs are compared: the network, one with Zebra Road called Lemur Road and without the primary Harbour Road, one without the residential Ferret Close. The places are checked at 100 m and 1 km, where the scale of the picture is known (2.5 m and 20 m per pixel); at 200 m, 500 m, 2 km and 5 km only that the picture changes. Ferret Close is not in a 0x16 tile, and at 1 km to 5 km the pictures with and without it are equal. The letters and the scale texts were read by eye once. Colours and line widths follow the road class and were not checked. Run once, not a check: on the disc of Chislehurst (FW-0090) at 100 m, 99.7 % of the pixels of the OpenStreetMap road lines have a road within 2 pixels. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
 [claim.scope]
 discs = []
 db_rel = [34]
@@ -2643,7 +2643,7 @@ statement = "Run in the emulator, the V32 software draws of the points of intere
 status = "verified"
 docs = ["docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it", "docs/carindb/14-osm-disc.md#32-points-of-interest"]
 source = "own"
-notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map points: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with its table of categories and with CD 21462 as the donor of constants. scope.discs is empty because the disc under test is none of the known discs. Four discs are compared pixel by pixel: the map with points, without them, with 48 taken off the list in 0x07, and with category 28 as well (FW-0112). At 100 m the ring and the petrol station PETROL STATIONS was opened for lie at their places and nothing else changes; at the coarser scales the check only asks that something changes, because labels move and symbols close together are left out. With 48 not listed the petrol stations are still drawn at 1 km. Other scales and other categories are not checked. Run once, not a check: the same on the map of Chislehurst and on CD 21462, for petrol stations, restaurants and shops. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The disc is made for the check by evidence/checks/osm_disc.py --map points: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built as tools/build_osm_disc.py builds the map of an extract, with its table of categories and with CD 21462 as the donor of constants. scope.discs is empty because the disc under test is none of the known discs. Four discs are compared pixel by pixel: the map with points, without them, with 48 taken off the list in 0x07, and with category 28 as well (FW-0112). At 100 m the ring and the petrol station PETROL STATIONS was opened for lie at their places and nothing else changes; at the coarser scales the check only asks that something changes, because labels move and symbols close together are left out. With 48 not listed the petrol stations are still drawn at 1 km. At 200 m the name of a street comes and goes with the scales that were shown before, also on the disc without points, so the pictures after the list are compared with three rounds of that disc through the scales and have to equal one of them. Other scales and other categories are not checked. Run once, not a check: the same on the map of Chislehurst and on CD 21462, for petrol stations, restaurants and shops. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
 [claim.scope]
 discs = []
 db_rel = [34]
@@ -2707,3 +2707,54 @@ kind = "check"
 cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points --without slow drive_route.py --country 'UNITED KINGDOM' --town TESTHAM --street 'EIDER CLOSE' --expect result=route --expect 'town=TESTHAM, NOWHERE' --expect 'street=EIDER CLOSE' --expect route_km=2.1 --expect traps=0"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 timeout_s = 600
+
+[[claim]]
+id = "FW-0114"
+statement = "Run in the emulator, the V32 software draws a road at 100, 200 and 500 m in a colour and a width that follow its road class: class 0 yellow and the widest, with red edges at 100 and 200 m; class 1 red and class 2 yellow, equally wide; class 3 yellow and narrower; classes 4 and 5 brown and the same to the pixel; class 6 dark grey and no wider than these; a slip road of class 0 red."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#31-road-classes", "docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The discs are made for the check by evidence/checks/osm_disc.py --map classes: made-up maps around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), written by carin/osm and carin/serializer with CD 21462 as the donor of constants. scope.discs is empty because the discs under test are none of the known discs. They hold one test road of 18 km without a name or a number, on built-up land, and some have a roundabout of 80 m radius; 17 discs differ only in the class that the test road or the roundabout has in the street tiles and in the line that the scale layers have for it, and both are read back from the image before it is run. Widths with the blended edge pixels, at 100 / 200 / 500 m: class 0 6 / 6 / 5, class 1 and 2 4 / 4 / 4, class 3 3 / 3 / 3, class 4 and 5 3 / 3 / 2, class 6 2 / 2 / 2, slip road 4 / 4 / 3. At 500 m the red edges of class 0 are blended with what is beside them, and the check does not ask for them there. The classes 0 and 1 are drawn from the lines of 0x16 (FW-0116); the line of a motorway has the form of way 0, that of a slip road another one. Class 6 is that of a private street, subtype 3; the subtypes 5 and 6 of pedestrian streets were not checked. The tags from which the builder makes a class also set form, speed and flags, so these change together with the class here. Run once, not a check, on CD 21462 with only the class of three streets patched: the same colours for the classes 1 to 6, and no change with the form 4 instead of 12 or the speed category 5 instead of 11; class 0 came out red there, but the patched streets had stayed in the level group of their old class. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462, the night colours."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map classes colours"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 1500
+
+[[claim]]
+id = "FW-0115"
+statement = "Run in the emulator, the V32 software draws roads at 1, 2 and 5 km only from the lines of the scale layers: a road of class 0, 1 or 2 without a line is missing there, a street of class 4 with the line of class 0, 1 or 2 gives the same picture as a road of that class, and the three line categories 0x68, 0x69 and 0x6A look different."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#31-road-classes", "docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The discs are made for the check by evidence/checks/osm_disc.py --map classes: made-up maps around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), written by carin/osm and carin/serializer with CD 21462 as the donor of constants. scope.discs is empty because the discs under test are none of the known discs. They hold one test road of 18 km without a name or a number, on built-up land, and some have a roundabout of 80 m radius; 17 discs differ only in the class that the test road or the roundabout has in the street tiles and in the line that the scale layers have for it, and both are read back from the image before it is run. Lines and no lines are always in both 0x16 (1 km) and 0x15 (2 and 5 km), see FW-0097 for the layer of each scale. 0x68 is drawn yellow with red edges when its form of way is 0, 0x69 red, 0x6A yellow (read from the pictures; the check asks only that they differ). Streets of class 3 to 6 without a line leave no pixel at these scales. Roads with a number get a road sign from the line too, which is not checked here (FW-0098). Coarser scales were not looked at. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462, the night colours."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map classes colours"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 1500
+
+[[claim]]
+id = "FW-0116"
+statement = "Run in the emulator, the V32 software does not draw roads and roundabouts of class 0 and 1 from the street tiles at 100, 200 and 500 m but from the lines of layer 0x16: without the line nothing is drawn, and with such a line a street of class 4 looks red or yellow; roads of class 2 are drawn from the street tiles with or without a line, and a line of category 0x6A is not drawn at these scales."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#34-the-ground", "docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The discs are made for the check by evidence/checks/osm_disc.py --map classes: made-up maps around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), written by carin/osm and carin/serializer with CD 21462 as the donor of constants. scope.discs is empty because the discs under test are none of the known discs. They hold one test road of 18 km without a name or a number, on built-up land, and some have a roundabout of 80 m radius; 17 discs differ only in the class that the test road or the roundabout has in the street tiles and in the line that the scale layers have for it, and both are read back from the image before it is run. The roundabout is of class 1. What counts in the street tile seems to be the level group of section 3 in which a segment lies, one group per class, and not its class byte: run once, not a check, a street written as class 4 whose class byte alone was patched to 0 or 1 was drawn in red without any line, and a road written as class 0 or 1 was not drawn without one. So a patch of the class byte alone says little about a disc that is built that way. First seen on a map of junction 3 of the M25, whose roundabout of class 1 was missing until it had a line. Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462, the night colours."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map classes colours"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 1500

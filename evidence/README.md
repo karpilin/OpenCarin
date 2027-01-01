@@ -84,9 +84,9 @@ tools/evidence/target/release/evidence check
 tools/evidence/target/release/evidence report --out docs/evidence --html docs/site/evidence.html --status-html docs/site/status.html
 ```
 
-The emulator checks (`checks/unit_disc.py`, `checks/unit_tool.py`, `checks/osm_disc.py`; FW-0073 to FW-0113) are slower. FW-0073 to FW-0088: 80 commands of 4 s to about
+The emulator checks (`checks/unit_disc.py`, `checks/unit_tool.py`, `checks/osm_disc.py`; FW-0073 to FW-0116) are slower. FW-0073 to FW-0088: 80 commands of 4 s to about
 90 s each with `--jobs 6`, 38 minutes in sum, and `run --only FW --jobs 6` took 7 minutes (24 threads shared with other work,
-caches filled). With the default of one job expect that sum. FW-0089 to FW-0095 add 14 commands of 4 s to 100 s, 7 minutes with one job, FW-0096 to FW-0106 another 31 of 6 s to 3 minutes, 10 minutes with one job, FW-0107 to FW-0113 another 22 of 8 s to 3 minutes, 9 minutes with one job; those build maps with points of interest and need Python 3.11. They need Linux, make, a C compiler and `NAV_SW(v32).iso`; without these they are skipped.
+caches filled). With the default of one job expect that sum. FW-0089 to FW-0095 add 14 commands of 4 s to 100 s, 7 minutes with one job, FW-0096 to FW-0106 another 31 of 6 s to 3 minutes, 10 minutes with one job, FW-0107 to FW-0113 another 22 of 8 s to 3 minutes, 9 minutes with one job, FW-0114 to FW-0116 share one that runs 17 discs, 4 at a time, in 2 to 3 minutes; FW-0107 to FW-0113 build maps with points of interest and need Python 3.11. They need Linux, make, a C compiler and `NAV_SW(v32).iso`; without these they are skipped.
 They also need the package mk4emu, which `uv run --with-requirements tools/unit_emulator/requirements.txt` in their commands fetches from
 GitHub with git; when uv cannot fetch it, the checks are `failed`, not skipped, and the reason is only in
 `output_tail` of `status.json`. To leave them out, run the other areas with `--only`.

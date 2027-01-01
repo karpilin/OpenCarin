@@ -38,13 +38,18 @@ which begins 650 m farther east and makes the way 1.3 km longer.
 
 CAMERAS is POINTS with two speed cameras on Quarry Highway, 300 m west and 300 m east of the car.
 
+CLASSES is for what the class of a road does to the map. The test road, 18 km long, passes 150 m north of the car from west to east; a
+roundabout of 80 m radius, the ring, lies to the south-east. Neither has a name or a number, so no label covers it. `classes` makes the map
+with any class for either, or without them. The street of the car joins them, and a short street at either end keeps the size of the map
+the same without the road.
+
 DENSE is a main road of the same length in the middle of a grid of streets without names, one every 100 m, 1.5 km to either side.
 Badger Row and Walrus Way are short streets at its north edge, 18 and 36 km from the west end.
 """
 from __future__ import annotations
 
 import math
-from typing import Dict, Iterator, List, NamedTuple, Sequence, Tuple
+from typing import Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
 CENTRE = (54.0, 2.0)                             # lat, lon: open sea
 Point = Tuple[float, float]
@@ -139,6 +144,34 @@ POINTS = FULL._replace(
            _poi(550, 1220, "Kraken Cave", "tourism", "attraction", wikidata="yes"), _poi(220, -200, "Sand Castle", "tourism", "attraction")))
 CAMERAS = POINTS._replace(nodes=(*POINTS.nodes, ((-300, 8), {"highway": "speed_camera"}), ((300, 8), {"highway": "speed_camera"})))
 
+# ---------------------------------------------------------------- one road and one ring, of any class
+ROAD_NORTH, ROAD_HALF = 150, 9000                # metres from the car to the test road, and from its middle to either end
+RING, RING_RADIUS = (180, -150), 80
+
+
+CLASS_TAGS: Tuple[Dict[str, str], ...] = (        # what the builder writes as class 0, 1 ... 6, and last a slip road of class 0
+    {"highway": "motorway"}, {"highway": "trunk"}, {"highway": "primary"}, {"highway": "tertiary"}, {"highway": "residential"},
+    {"highway": "residential", "maxspeed": "20 mph"}, {"highway": "residential", "access": "private"}, {"highway": "motorway_link"})
+SLIP = 7
+RING_POINTS = tuple((round(RING[0] - RING_RADIUS * math.cos(math.radians(a)), 1), round(RING[1] + RING_RADIUS * math.sin(math.radians(a)), 1))
+                    for a in range(0, 360, 15))
+
+
+def classes(road: Optional[int], ring: Optional[int]) -> Invented:
+    """CLASSES with a test road and a ring of these road classes (or SLIP), or without them (None)."""
+    ways = [("own", ((0, -600), (0, RING[1]), (0, 0), (0, ROAD_NORTH)), street("Curlew Lane")),
+            ("to ring", ((0, RING[1]), RING_POINTS[0]), street("Plover Lane")),
+            *((name, ((x, ROAD_NORTH - 50), (x, ROAD_NORTH + 50)), street(name)) for name, x in (("Gull Lane", -ROAD_HALF - 100), ("Heron Lane", ROAD_HALF + 100))),
+            ("land", _rectangle(-15000, -15000, 15000, 15000), {"landuse": "residential"})]
+    if road is not None:
+        ways.append(("road", ((-ROAD_HALF, ROAD_NORTH), (0, ROAD_NORTH), (ROAD_HALF, ROAD_NORTH)), CLASS_TAGS[road]))
+    if ring is not None:
+        ways.append(("ring", (*RING_POINTS, RING_POINTS[0]), {**CLASS_TAGS[ring], "junction": "roundabout"}))
+    return Invented(ways=tuple(ways))
+
+
+CLASSES = classes(2, 1)
+
 # ---------------------------------------------------------------- the long maps
 HALF, ROWS, STEP = 18_000, 15, 100               # metres to either end; streets on either side of the main road; metres between them
 _BENDS = [(x, 150 * (x // 1000 % 2)) for x in range(-HALF, HALF + 1, 1000)]
@@ -160,7 +193,7 @@ def _grid() -> Iterator[Tuple[str, Tuple[Point, ...], dict]]:
 
 LINE = Invented(ways=(("main", tuple(_BENDS), MAIN), *_side_streets()))
 DENSE = Invented(ways=tuple(_grid()))
-MAPS = {"full": FULL, "points": POINTS, "cameras": CAMERAS, "line": LINE, "dense": DENSE}
+MAPS = {"full": FULL, "points": POINTS, "cameras": CAMERAS, "classes": CLASSES, "line": LINE, "dense": DENSE}
 
 # ---------------------------------------------------------------- as an Overpass answer
 LEAVE = {                                        # what can be missing: does this way, tags and point stay?

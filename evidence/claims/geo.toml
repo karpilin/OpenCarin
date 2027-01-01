@@ -906,3 +906,27 @@ cmd = "uv run python evidence/checks/poi_records.py dataset/BNL_13_14.img --nati
 needs = ["BNL_13_14.img"]
 disc = "21425"
 timeout_s = 600
+
+[[claim]]
+id = "GEO-0049"
+statement = "The far scale layers have no small areas: on CD 21462 the smallest green area has 1.66 km2 on 0x15 and 2.30 km2 on 0x1C and the smallest site 0.38 and 1.88 km2, on DVD 21729 they have 1.55 and 1.98 km2 and 0.37 and 1.54 km2, and on 0x15 of CD 21462 the smallest water has 0.17 km2 and the smallest built-up area 0.23 km2."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#34-the-ground"]
+source = "own"
+notes = "All blocks of both types on each disc. The size is the field of the area record (section 1 +4), that of the whole area and not of the part in a tile; that the field is right was not checked here. Areas with one vertex are names of places and do not count. The check asks for the smallest size from the given limit to a tenth above it. Site is category 0x06: sports grounds, industry, cemeteries and the like. Left out because there are a few much smaller ones, whose reason is not known: water on 0x1C of 21462, water and built-up areas of 21729, some of them under 0.01 km2; built-up areas on 0x1C of 21462 start at 0.43 km2, but only two are smaller than 1.24. The area of a category is not complete down to these sizes: which larger areas are left out was not looked at."
+[claim.scope]
+discs = ["21462", "21729"]
+db_rel = [34]
+units = []
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/scale_layers.py dataset/GBR_IR_13_14.img smallest --least 15:3:1.66e6 --least 15:6:0.37e6 --least 15:1:0.17e6 --least 15:5:0.23e6 --least 1C:3:2.3e6 --least 1C:6:1.88e6"
+needs = ["GBR_IR_13_14.img"]
+disc = "21462"
+timeout_s = 600
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/scale_layers.py dataset/NAV_DB_21729.ISO smallest --least 15:3:1.55e6 --least 15:6:0.37e6 --least 1C:3:1.98e6 --least 1C:6:1.53e6"
+needs = ["NAV_DB_21729.ISO"]
+disc = "21729"
+timeout_s = 600
