@@ -6,8 +6,12 @@
     for lines in shared_out(thin_one, tiles, 4):   [thin_one(t) for t in tiles], by four processes
         ...
 
-The processes are forks: they see all that the program has read, without a copy of it or a word sent to them, and only what they find is sent
-back. Where a program cannot be forked safely, on Windows and macOS, everything is done in the one process.
+    for i, lines, stages in each_apart([(make_cell, work, name) for name in names], 2):
+        ...                                        calls that share nothing with the program, two at a time, as they end
+
+The processes of the first two are forks: they see all that the program has read, without a copy of it or a word sent to them, and only what they find is sent
+back. Where a program cannot be forked safely, on Windows and macOS, everything is done in the one process. Those of `each_apart` are new programs, on any system: each has
+the memory of its own work only, and gives all of it back.
 """
 from __future__ import annotations
 
@@ -17,7 +21,11 @@ import os
 import pickle
 import sys
 import threading
-from typing import Callable, Generic, Iterator, List, Sequence, TypeVar
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
+from typing import Callable, Generic, Iterator, List, Sequence, Tuple, TypeVar
+
+from . import timing
 
 Part, Found = TypeVar("Part"), TypeVar("Found")
 
@@ -128,3 +136,36 @@ def shared_out(work: Callable[[Part], Found], parts: Sequence[Part], jobs: int) 
     finally:
         for process in processes:
             process.stop()
+
+
+def apart(work: Callable[..., Found], *args) -> Tuple[Found, List[timing.Stage]]:
+    """What the call gives, done by a new program that ends with it or with this one, and the stages that it had. The call and its answer are sent, so `work` has to be a
+    function of a module."""
+    with ProcessPoolExecutor(1, multiprocessing.get_context("spawn")) as other:
+        try:
+            return other.submit(_alone, work, args).result()
+        except BrokenProcessPool:
+            raise JobLost("a process was ended from outside before it gave its answer: was there too little memory?") from None
+
+
+def _alone(work: Callable[..., Found], args: tuple) -> Tuple[Found, List[timing.Stage]]:
+    end_with_parent()
+    gc.disable()                                               # next to nothing to find, and it takes time; the process ends with its answer
+    timing.watch()
+    try:
+        return work(*args), timing.stages()
+    except Exception as e:
+        raise _sendable(e)
+
+
+def each_apart(calls: Sequence[tuple], jobs: int) -> Iterator[Tuple[int, object, List[timing.Stage]]]:
+    """(number of the call, what it gives, its stages) of these calls, (function, argument, ...) each, by `apart`; as they end, `jobs` at a time. When one fails, no more are
+    begun, and its error is raised once those that run have ended."""
+    with ThreadPoolExecutor(jobs) as pool:
+        waiting = {pool.submit(apart, *call): i for i, call in enumerate(calls)}
+        try:
+            for done in as_completed(waiting):
+                yield (waiting[done], *done.result())
+        finally:
+            for other in waiting:
+                other.cancel()

@@ -31,7 +31,7 @@ from __future__ import annotations
 import re
 import struct
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from carin.parser.iso import CarinVolume, to_carin
 from carin.parser.spatial import (DIR_OFFSET, DIR_RECORD_SIZE, DIR_RECORDS, SpatialIndex, TYPE_CELL, TYPE_DIRECTORY,
@@ -52,6 +52,7 @@ LAYER_PARAMS = 20                                   # 0x07 layer record: four u1
 DIR_TAIL = DIR_OFFSET + DIR_RECORDS * DIR_RECORD_SIZE
 CATEGORY = struct.Struct(">HHH")                     # 0x07 section 0: category of points of interest, its name (all are empty), 0
 EXTRA_CATEGORIES = (28,)                            # the software knows it ("MILITARY BASE"), but the CDs do not list it
+LARGEST_CELL = 0xFFFF                               # bytes of a block 0x09: its offsets are u16
 STREET_WORDS = (0x54, 0x74)                         # street tile header, after the bbox
 LEVEL_WORDS, NO_LEVEL = 0x60, 0x0020C49B             # in it: metres to the road levels 0x01, 0x02, 0x03; the value for "no such level"
 AREA_LAYERS = {0x14: 5, 0x15: 6, 0x16: 7, 0x1C: 9, 0x1D: 10, 0x1E: 11}       # tile type -> record in 0x07
@@ -155,16 +156,20 @@ def build_grid(cell_side: int, cells: List[int]) -> bytes:
     return struct.pack(">IHBBHHI", 0, TYPE_GRID, 0, 0, 0x10, len(cells), cell_side) + struct.pack(f">{len(cells)}I", *cells)
 
 
+def cell_size(across: int, tiles: int) -> int:
+    """Bytes of an index block 0x09 with `across` x `across` items that name so many tiles."""
+    items = 0x14 + 2 * across * across
+    return items + -items % 4 + 4 * tiles
+
+
 def build_cell(root: Tuple[int, int, int], tiles: Mapping[int, Box]) -> bytes:
     """0x09 over the square `root` = (x0, y0, side): which tile covers each item. An item is the shortest tile side."""
     x0, y0, side = root
     item = min(min(b[2] - b[0], b[3] - b[1]) for b in tiles.values())
     q = side // item
     ids = sorted(tiles)
-    first = 0x14
-    second = first + 2 * q * q
-    second += -second % 4
-    if side % item or second + 4 * len(ids) > 0xFFFF:
+    first, second = 0x14, cell_size(q, 0)
+    if side % item or cell_size(q, len(ids)) > LARGEST_CELL:
         raise ValueError(f"a cell of {side} units cannot hold {len(ids)} tiles in items of {item} units")
     pointers = [0] * (q * q)
     for i, block_id in enumerate(ids):
@@ -181,6 +186,16 @@ def build_cell(root: Tuple[int, int, int], tiles: Mapping[int, Box]) -> bytes:
 
 
 # ------------------------------------------------------------------ the database
+def sealed(block_id: int, block_type: int, data: bytes) -> bytes:
+    """The block as it is on the disc: its BLOCK_ID is written into it, and the rest up to the last sector is 0."""
+    if struct.unpack_from(">H", data, 4)[0] != block_type:
+        raise ValueError(f"block {block_id:#x} was reserved for type {block_type:#04x}")
+    size = (block_id & 0xFF) * SECTOR
+    if len(data) > size:
+        raise ValueError(f"block {block_id:#x} has room for {size} bytes, not {len(data)}")
+    return (struct.pack(">I", block_id) + data[4:]).ljust(size, b"\0")
+
+
 class Database:
     def __init__(self, constants: DonorConstants, categories: Optional[Iterable[int]] = None):
         """`categories` are those of the points of interest on the map; without points, None."""
@@ -222,14 +237,8 @@ class Database:
         return block_id
 
     def fill(self, block_id: int, data: bytes) -> None:
-        """Set the bytes of a reserved block. The BLOCK_ID in them is written here, the rest up to the last sector is 0."""
-        block_type = self._types[block_id]
-        if struct.unpack_from(">H", data, 4)[0] != block_type:
-            raise ValueError(f"block {block_id:#x} was reserved for type {block_type:#04x}")
-        size = (block_id & 0xFF) * SECTOR
-        if len(data) > size:
-            raise ValueError(f"block {block_id:#x} has room for {size} bytes, not {len(data)}")
-        self._data[block_id] = (struct.pack(">I", block_id) + data[4:]).ljust(size, b"\0")
+        """Set the bytes of a reserved block, as `sealed` makes them."""
+        self._data[block_id] = sealed(block_id, self._types[block_id], data)
 
     def append(self, data: bytes) -> int:
         """Place a finished block in the next free sectors; its BLOCK_ID field is set."""
@@ -295,13 +304,21 @@ class Database:
             raise ValueError(f"the donor's BLOCK_MAP has no entry for type {min(missing):#04x}")
         return bytes(out)
 
-    def build(self) -> bytes:
-        """The bytes of `/carindb`."""
+    def finish(self) -> None:
+        """Write the start blocks, once all blocks are reserved and all layers are there. For this nothing else has to be filled."""
         self.fill(FRONT_IDS[TYPE_DIRECTORY], self._directory())
         for block_type in (BUILD_INFO, LETTERS, COUNTRIES):
             if FRONT_IDS[block_type] not in self._data:
                 self.fill(FRONT_IDS[block_type], struct.pack(">IHBB", 0, block_type, 0, 0))
         self.fill(FRONT_IDS[SUPERBLOCK], self._superblock())
+
+    def blocks(self) -> Iterator[Tuple[int, int, Optional[bytes]]]:
+        """(BLOCK_ID, type, bytes) of every block in the order of the disc; None for one that is not filled."""
+        return ((block_id, block_type, self._data.get(block_id)) for block_id, block_type in self._types.items())
+
+    def build(self) -> bytes:
+        """The bytes of `/carindb`."""
+        self.finish()
         empty = [i for i in self._types if i not in self._data]
         if empty:
             raise ValueError(f"block {empty[0]:#x} (type {self._types[empty[0]]:#04x}) was reserved but not filled")

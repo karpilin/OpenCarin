@@ -1,12 +1,13 @@
 """The reader of OpenStreetMap files in PBF, on a made-up file (no disc, no OSM data). One step of x or y is 10 m, as in test_osm_extract.py."""
 import sys
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
 from carin.osm import timing
 from carin.osm.extract import read_extract
-from carin.osm.pbf import pbf_elements
+from carin.osm.pbf import box_of, pbf_elements
 from carin.osm.pois import read_poi_table
 from tests.test_osm_extract import CROSS, lonlat, node, rel, square, way
 from tools import build_osm_disc as tool
@@ -17,9 +18,13 @@ pytest.importorskip("tomllib")
 BOX = (*lonlat(-50, -50), *lonlat(50, 50))
 
 
-def written(path, elements):
-    """A file with the elements in the order that such files have."""
-    with osmium.SimpleWriter(str(path)) as out:
+def written(path, elements, box=None):
+    """A file with the elements in the order that such files have; `box` is what it says it was cut with."""
+    header = osmium.io.Header()
+    if box:
+        header.add_box(osmium.osm.Box(*box))
+    Path(path).unlink(missing_ok=True)
+    with osmium.SimpleWriter(str(path), header=header) as out:
         for e in sorted(elements, key=lambda e: (("node", "way", "relation").index(e["type"]), e["id"])):
             common = dict(id=e["id"], version=1, visible=True, tags=e["tags"])
             if e["type"] == "node":
@@ -29,6 +34,14 @@ def written(path, elements):
             else:
                 out.add_relation(osmium.osm.mutable.Relation(members=[(m["type"][0], m["ref"], m["role"]) for m in e["members"]], **common))
     return path
+
+
+def test_the_box_that_a_file_was_cut_with(tmp_path):
+    assert box_of(written(tmp_path / "a.osm.pbf", INSIDE, box=(-0.5, 51.0, 0.25, 51.5))) == pytest.approx((-0.5, 51.0, 0.25, 51.5))
+    assert box_of(written(tmp_path / "b.osm.pbf", INSIDE)) is None
+    (tmp_path / "c.osm.pbf").write_bytes(b"no such file")
+    with pytest.raises(ValueError, match="c.osm.pbf"):
+        box_of(tmp_path / "c.osm.pbf")
 
 
 def as_stored(elements):
@@ -116,6 +129,19 @@ def test_a_line_that_crosses_the_box_without_a_node_in_it(tmp_path):
     assert {"w70", "n70", "n71", "w72", "n75", "n77"} <= found and not {"w71", "n72", "n78"} & found
     with_gap = written(tmp_path / "gap.pbf", CROSS + [way(70, [70, 999, 71], highway="motorway"), way(71, [76, 999], highway="motorway"), more[0], more[1], more[6]])        # a node that is not there joins nothing
     assert not {"w70", "w71"} & ids(pbf_elements(with_gap, BOX))
+
+
+def test_a_part_of_a_map(tmp_path):
+    """What the whole map would take and has something in the part, each whole. A road that leaves the map is there as well in a part beyond its edge."""
+    path = written(tmp_path / "map.pbf", INSIDE + OUTSIDE)
+    table = read_poi_table()
+    whole = {(e["type"], e["id"]): e for e in pbf_elements(path, BOX, table)}
+    assert {(e["type"], e["id"]): e for e in pbf_elements(path, BOX, table, part=(*lonlat(-900, -900), *lonlat(900, 900)))} == whole
+    beyond = list(pbf_elements(path, BOX, table, part=(*lonlat(55, 5), *lonlat(400, 400))))
+    assert all(whole[e["type"], e["id"]] == e for e in beyond)
+    assert {"w13", "n2", "n50", "w30", "r5", "w20", "n8"} <= ids(beyond) and not {"w10", "w11", "n9", "n6", "r6", "w41", "n60"} & ids(beyond)
+    assert "w13" not in ids(pbf_elements(path, (*lonlat(55, 15), *lonlat(400, 400)), table))         # the box alone is another map
+    assert not list(pbf_elements(path, BOX, table, part=(*lonlat(-40, -40), *lonlat(-35, -35))))
 
 
 def county(i, side, name, member=()):

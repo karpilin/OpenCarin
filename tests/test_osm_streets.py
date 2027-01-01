@@ -330,6 +330,8 @@ def test_streets_that_are_cut_off():
             (4, [6, 7], road("Side Road"))]                                 # over a tile edge as well
     tiles, _ = linked(build_graph(elements(nodes, ways + [(5, [3, 1], {"highway": "residential"})])))
     assert cut_off_streets(tiles, GRID) == {"lone close": True, "side road": False}
+    nameless, _ = linked(build_graph(elements(nodes, ways[:3] + [(4, [6, 7], {"highway": "residential"}), (5, [3, 1], {"highway": "residential"})])))
+    assert cut_off_streets(nameless, GRID) == {"lone close": True}
     assert cut_off_streets(linked(build_graph(elements()))[0], GRID) == {}
 
 

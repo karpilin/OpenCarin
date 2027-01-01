@@ -55,7 +55,6 @@ import sys
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from dataclasses import replace
 from multiprocessing import get_context
 from pathlib import Path
 from typing import Callable, Collection, Dict, Iterable, List, Mapping, Optional, Tuple
@@ -64,8 +63,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from carin.osm.disc import MapDatabase, build_image, build_map, default_cd_id  # noqa: E402
 from carin.osm import timing  # noqa: E402
-from carin.osm.extract import Ground, MapInput, read_extract  # noqa: E402
-from carin.osm.graph import Plane, RoadGraph, stream_elements  # noqa: E402
+from carin.osm.extract import MapInput, leave_out, read_extract  # noqa: E402
+from carin.osm.graph import Plane, stream_elements  # noqa: E402
 from carin.osm.jobs import JobLost, can_share, end_with_parent  # noqa: E402
 from carin.osm.numbers import NO_NUMBERS  # noqa: E402
 from carin.osm.pois import TABLE, PoisFound, PoiTable, read_poi_table  # noqa: E402
@@ -145,6 +144,20 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     p.add_argument("osm", type=Path, metavar="OSM.json", help="Overpass JSON with ways and their nodes, or with --box a file in PBF (*.pbf)")
     p.add_argument("--donor", type=Path, required=True, help="image of a 2013/14 BMW CD, read for constants only")
     p.add_argument("--out", type=Path, required=True, help="the image to write")
+    add_map_options(p)
+    p.add_argument("--cd-id", type=int, metavar="N",
+                   help="CD-ID in /BIBLIOGR, up to five digits, not the donor's (default: 90000-99999, from the content)")
+    p.add_argument("--timing", action="store_true", help="print how many seconds and how much memory every stage took, behind the report; the processes of --jobs are not counted")
+    p.add_argument("--jobs", type=int, default=1, metavar="N",
+                   help="how many processes work at a time, on Linux; each needs memory of its own. The image is the same (default %(default)s)")
+    a = p.parse_args(argv)
+    if a.jobs < 1:
+        p.error("--jobs: one process at least")
+    return a
+
+
+def add_map_options(p: argparse.ArgumentParser) -> None:
+    """The options that say what the map is; tools/build_osm_country.py has them too."""
     p.add_argument("--box", type=box_of, metavar="W,S,E,N",
                    help="write only the street tiles that touch this box, in degrees (default: all of the extract); "
                         "a west below 0 needs the form --box=-0.1,51.4,0.1,51.5")
@@ -192,15 +205,12 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     p.add_argument("--centre", type=position_of, metavar="LAT,LON",
                    help="middle of --place, for a destination without a street: a main road near it is taken "
                         "(default: where the extract has the place, else the middle of the map)")
-    p.add_argument("--cd-id", type=int, metavar="N",
-                   help="CD-ID in /BIBLIOGR, up to five digits, not the donor's (default: 90000-99999, from the content)")
-    p.add_argument("--timing", action="store_true", help="print how many seconds and how much memory every stage took, behind the report; the processes of --jobs are not counted")
-    p.add_argument("--jobs", type=int, default=1, metavar="N",
-                   help="how many processes work at a time, on Linux; each needs memory of its own. The image is the same (default %(default)s)")
-    a = p.parse_args(argv)
-    if a.jobs < 1:
-        p.error("--jobs: one process at least")
-    return a
+
+
+def ground_options(a: argparse.Namespace) -> Dict[str, object]:
+    """The options for the ground as the fields of `carin.osm.ground.GroundRules`."""
+    return dict(area_tolerance=a.area_tolerance, outline_tolerance=a.outline_tolerance, small_parks=a.small_parks, meadows=a.meadows == "all", pond=a.pond,
+                old=a.old_ground, far_lines=a.far_line_tolerance, far_outlines=a.far_outline_tolerance, minor_rings=a.rings == "all")
 
 
 def in_pbf(path: Path) -> bool:
@@ -242,26 +252,6 @@ def read_input(path: Path, box: Optional[Tuple[float, float, float, float]], tab
     return read_extract(elements_of(path, box, table), table, tertiary, pedestrian, jobs)
 
 
-def leave_out(data: MapInput, features: Collection[str]) -> MapInput:
-    """The input without these FEATURES; "coarse" is no part of it, and "pedestrian" is for `read_extract`. The roads and their order stay, since the turn restrictions count on it."""
-    def roads(**changes) -> RoadGraph:
-        return RoadGraph(tuple(replace(r, **changes) for r in data.graph.roads))
-
-    if "towns" in features:
-        data = replace(data, graph=roads(filed=None), centres={})
-    if "numbers" in features:
-        data = replace(data, addresses=())
-    if "restrictions" in features:
-        data = replace(data, rules=(), rules_left_out=())
-    if "barriers" in features:
-        data = replace(data, graph=roads(restricted=False), closed={}, barriers=())
-    if "ground" in features:
-        data = replace(data, ground=Ground())
-    if "pois" in features:
-        data = replace(data, pois=PoisFound())
-    return data
-
-
 # ------------------------------------------------------------------ what is printed
 def counted(things: Iterable[str]) -> str:
     return ", ".join(f"{n} {thing}" for thing, n in Counter(things).most_common()) or "none"
@@ -280,9 +270,8 @@ def bounds_of(built: MapDatabase) -> Tuple[float, float, float, float]:
     return tuple(f(v) for f, v in zip((min, min, max, max), zip(*(s.tile.frame.bounds for s in built.tiles.values()))))
 
 
-def bare_edge(built: MapDatabase, extent: Tuple[float, float, float, float]) -> float:
+def bare_edge(grid: TileGrid, extent: Tuple[float, float, float, float]) -> float:
     """How far the map square reaches beyond the roads of the extract, in metres."""
-    grid = built.grid
     (west, south), (east, north) = to_wgs84(grid.x0, grid.y0), to_wgs84(grid.x0 + grid.side, grid.y0 + grid.side)
     plane = Plane((south + north) / 2)
     return max((extent[0] - west) * plane.kx, (east - extent[2]) * plane.kx,
@@ -416,18 +405,25 @@ def rules_report(built: MapDatabase, data: MapInput) -> List[str]:
 def ground_report(built: MapDatabase, data: MapInput) -> List[str]:
     if not data.ground:
         return []
-    out = [f"ground: {counted(a.kind for a in data.ground.areas)}", f"lines: {counted(line.kind for line in data.ground.lines)}"]
-    out += by_reason("parts of areas", ((f"r{relation}", fault) for relation, fault in data.ground.faults))
     drawn = built.ground
-    if drawn and drawn.greens:
-        bands = Counter(next((f"under {limit}" for limit in GREEN_BANDS if size < limit), f"from {GREEN_BANDS[-1]}") for size in drawn.greens)
+    return ground_lines((a.kind for a in data.ground.areas), (line.kind for line in data.ground.lines), data.ground.faults, *((drawn.greens, drawn.left_out, drawn.others_left_out) if drawn else ((), {}, {})),
+                        bare_edge(built.grid, data.graph.extent()))
+
+
+def ground_lines(areas: Iterable[str], lines: Iterable[str], faults: Iterable[Tuple[int, str]], greens: Collection[int], left_out: Mapping[str, int],
+                 others_left_out: Mapping[str, int], edge: float) -> List[str]:
+    """`areas` and `lines` are the kinds of all there are, one behind the other or counted; `greens` and what is left out are as in
+    `carin.osm.ground.DrawnGround`; `edge` is that of `bare_edge`."""
+    out = [f"ground: {counted(areas)}", f"lines: {counted(lines)}"]
+    out += by_reason("parts of areas", ((f"r{relation}", fault) for relation, fault in faults))
+    if greens:
+        bands = Counter(next((f"under {limit}" for limit in GREEN_BANDS if size < limit), f"from {GREEN_BANDS[-1]}") for size in greens)
         names = [*(f"under {limit}" for limit in GREEN_BANDS), f"from {GREEN_BANDS[-1]}"]
-        out.append(f"green areas at 1 km and closer: {len(drawn.greens)}; by m2 {', '.join(f'{name}: {bands[name]}' for name in names)}")
-    if drawn and drawn.left_out:
-        out.append(f"green areas not drawn: {', '.join(f'{n} {reason}' for reason, n in sorted(drawn.left_out.items(), key=lambda r: (-r[1], r[0])))}")
-    if drawn and drawn.others_left_out:
-        out.append(f"not drawn as areas of their own at 1 km and closer: {', '.join(f'{n} {what}' for what, n in drawn.others_left_out.items())}")
-    edge = bare_edge(built, data.graph.extent())
+        out.append(f"green areas at 1 km and closer: {len(greens)}; by m2 {', '.join(f'{name}: {bands[name]}' for name in names)}")
+    if left_out:
+        out.append(f"green areas not drawn: {', '.join(f'{n} {reason}' for reason, n in sorted(left_out.items(), key=lambda r: (-r[1], r[0])))}")
+    if others_left_out:
+        out.append(f"not drawn as areas of their own at 1 km and closer: {', '.join(f'{n} {what}' for what, n in others_left_out.items())}")
     if edge > BARE:
         out.append(f"note: the map square reaches {edge / 1000:.1f} km beyond the roads of the extract; the ground is bare there")
     return out
@@ -507,8 +503,7 @@ def build(argv: Optional[List[str]] = None) -> int:
         rules = None
         if data.ground:
             from carin.osm.ground import GroundRules                  # imports shapely
-            rules = GroundRules(a.area_tolerance, a.outline_tolerance, a.small_parks, a.meadows == "all", a.pond, a.old_ground,
-                                a.far_line_tolerance, a.far_outline_tolerance, a.rings == "all")
+            rules = GroundRules(**ground_options(a))
         built = build_map(data, constants, place, box=a.box, centre=a.centre and (a.centre[1], a.centre[0]),
                           coarse_level=False if "coarse" in a.without else None, ground_rules=rules,
                           road_tolerance=a.road_tolerance, jobs=a.jobs)

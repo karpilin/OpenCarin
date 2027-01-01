@@ -242,6 +242,9 @@ lines of the kind "other road" on `0x15` have none. Without these the A222 had a
 
 An estate or a hospital is a "site"; one that is also tagged as built-up land of the same shape is written as a site only, because the software drew the town on top of it.
 
+**Long names.** A name on these layers has at most 64 letters (`LONGEST_NAME`); a longer one ends after the last whole word. On eight of the 2013/14 CDs and DVD 21729 none has more than 37. Run in the emulator, the software restarts as soon as it draws
+a name of 76 letters, whatever they are, and not with 75: a park of OpenStreetMap near Walsall with such a name made the map of Birmingham (box -2.065,52.38,-1.675,52.64) restart at 52.60,-1.75 and 52.49,-1.90. That map, and one of Greater London that restarted at 51.60,-0.35, are drawn there with this limit. The checker reports a name above 75.
+
 **Smallest areas.** Each area is measured by itself, with two exceptions: estates and other sites at most 10 m apart are measured together against the 10,000 m² of the table, and on the far layers a river or lake that OSM has in pieces counts as one water. The tool prints how many sites and waters are left out. The far layers have limits near the smallest area on the official discs (counted on CD 21462 and DVD 21729, 50.8 to 53.6 N, 3 W to 1.2 E; the table is in `ground.py`; GEO-0049 has the smallest green areas and sites of the whole discs, which are 1.55 km² and more for green on `0x15`, 1.98 on `0x1C`):
 
 | Layer | Scales | Green | Water | Built-up | Sites |
@@ -352,14 +355,14 @@ that can only be entered or only be left, two segments with the same ends and be
 An Overpass answer for a county has hundreds of MB. For such a map the tool reads an OpenStreetMap file in PBF, as download.geofabrik.de has them, and takes from it what the query would give for the box (`osm/pbf.py`):
 
 ```sh
-osmium extract --strategy smart --set-option types=multipolygon,boundary,site -b -0.28,50.89,0.69,51.77 country.osm.pbf -o cut.osm.pbf
+osmium extract --strategy smart --option types=multipolygon,boundary,site --set-bounds -b -0.28,50.89,0.69,51.77 country.osm.pbf -o cut.osm.pbf
 python tools/build_osm_disc.py cut.osm.pbf --box=-0.17,50.96,0.575,51.70 --donor dataset/GBR_IR_13_14.img --place Sevenoaks --region Kent \
     --out build/osm_disc/map.iso --jobs 2 --timing
 ```
 
 - **It needs `--box` and the package `osmium`, 4.0 or later.** Its wheel needs the system library libexpat, which small container images lack (Debian: `libexpat1`); the tool says so. The file has to be sorted, as downloaded ones are.
 - **Cut with a margin of some 7 km and with `site` among the types**, as above. Towns are looked for up to 6 km around the box, and a large site such as a university is placed by all its parts. Without the two the map depends
-  on how the file was cut.
+  on how the file was cut. `--set-bounds` writes the box into the file; only a map in cells (3.9) asks for it.
 - For boxes of 18 and 27 km in south-east London the image from the PBF and the one from a JSON answer to the query, made from the same file by another program, are the same byte for byte.
 - **Regions.** A town gets its region from the boundary of level 6 or 5 around it. A county that lies around the whole box is found only when the file has all of its boundary; a cut file mostly has not. Then the town goes to `--region`, and the tool lists these towns.
 - **A new rule that reads a tag needs it in three places:** in the query; in `TAGS_READ` of `osm/extract.py`, since all other tags are dropped while reading (those of the table of points of interest and `addr:*` are kept by themselves); and, when it decides which objects are taken, in
@@ -399,7 +402,7 @@ The test areas have none of these places; their images did not change by a byte.
 
 ### 3.8 A part of a map: the table of the whole
 
-`read_extract` can read a part of a map so that its roads come out as in the whole (`osm/national.py`). This is a function only: the tool has no option for it and makes every map in one piece.
+`read_extract` can read a part of a map so that its roads come out as in the whole (`osm/national.py`). `tools/build_osm_disc.py` has no option for it and makes every map in one piece; 3.9 uses it.
 
 ```python
 make_national(elements_of_the_whole, table).save(folder)
@@ -441,7 +444,74 @@ From 300 m on the house numbers, turn restrictions and closed barriers are the s
 Two denser places were tried the same way. Four parts of 2^20 units in Birmingham and four of 2^19 at the Thames in London, with 2,000 m, have all 512 and all 256 street tiles as in one piece, house numbers included. With 300 m
 it is 510 and 247: the others have other house numbers. So that margin is enough for Kent and not for every place. The points of interest are the same with both.
 
-Not done: joining parts to one image, and the ground of a part, which is not that of the whole at any margin tried.
+Parts are joined to one image in 3.9. Not done: the ground of a part, which is not that of the whole at any margin tried.
+
+### 3.9 A map in cells
+
+`tools/build_osm_country.py` builds a map in cells, each in a process of its own, and joins them to one disc. **The image is the one that `tools/build_osm_disc.py` makes of the same box, byte for byte**, when both have the same grid and tile size.
+
+```sh
+python tools/build_osm_country.py all WORK cut.osm.pbf --box 0.03,50.91,1.45,51.49 --donor dataset/GBR_IR_13_14.img --place Maidstone --region Kent \
+    --out build/osm_disc/kent.iso --jobs 2 --timing
+```
+
+`all` does the steps below one after the other, `--jobs` cells at a time. Each step is a process of its own and can be called alone too, as `job WORK MAP ...`, `cell WORK 1_2`, `ground WORK`, `join WORK`, `link WORK 1_2`, `image WORK --out MAP.iso`; `list WORK` prints the names of the cells and `report WORK` says
+what is on the map.
+
+| Step | What it does | What it writes |
+|---|---|---|
+| `job` | What all cells share: the options, what is taken from the donor, and the table of 3.8. It reads the whole map. This step and `ground` need the most memory, and it grows with the map | `job.json`, `donor.pickle`, `national/` |
+| `cell`, for each | The street tiles of a cell without links, and tables about them. It reads nothing of the other cells | `cells/1_2/` |
+| `ground` | The six scale layers of the whole map, in one piece. It reads the whole map once more | `ground/` |
+| `join` | From the tables of all cells, without their street tiles: where every block is on the disc, the coarse level, the lists of streets and of points of interest, all indexes | `join/` |
+| `link`, for each | The links between the street tiles of a cell, and to those beside them, whose places it finds in the tables of the other cells; their final bytes | `links/1_2/` |
+| `image` | All blocks at their places, the CD-ID, the files around them | the image, `image.json` |
+
+- **A cell** is a square of 2^21 CARIN units (`--cell-side`; 26 x 42 km at 51 N), counted from the south-west corner of the map's grid: `1_2` is the second column, the third row. It owns the street tiles whose south-west corner is in it. It reads its square and 2,000 m around it (`--margin`), with every object whole.
+- **Tiles have one size** in the whole job (`--tile W,H`). The map in one piece takes smaller ones when one is too large; here that is an error which names the cell and the tile, since a cell cannot know of the others.
+- **A house or a point of interest** belongs to the tile of its road, wherever it stands itself.
+- **A cell without roads**, at sea, has files with nothing in them.
+- **`--cuts FOLDER`** gives each cell a file of its own, `1_2.osm.pbf`, cut as in 3.7 with some 7 km around the cell. Without it every cell looks through the whole file, which a large map does not allow: a cell of Greater London with 501 segments took 66 s and 764 MB for a file of 133 MB. The files of the cell are the same. A file
+  that was cut closer than the cell reads, or does not say its box (`--set-bounds`), is an error: what is missing in it would be gone from the disc without a word.
+- **What is finished is not made again.** Every folder has a `done.json` that comes last and says what it was made from: map data, options, tables, the source of the program, the versions of Python, numpy, shapely and osmium where a step uses them, the files of the steps before. If one of them is another now, the step is done again, and only what follows from it: with another option for the ground
+  the street tiles and their links stay as they are. So after a fault the same line goes on where it stopped.
+  After a new `job` with other options each later step refuses to go on from the old cells. Only `cell` looks at the files of `--cuts`: after another cut, run `all` or the cells again.
+- **A damaged file is found.** A step compares the sha256 of what it reads from the steps before. When a file is another one, as after a power failure, the step names it and stops, and the next run makes it again.
+
+The files are described at the head of `osm/cells.py` and of `osm/join.py`. The tables of a cell are about its own tiles only, so counts add up over the cells. Some files are
+pickles, which can run code: read only what you made yourself. They hold map data, and `donor.pickle` bytes of the donor, so they stay private like the images.
+
+**The size of a map.** The square of all cells is one block of the index, and with street tiles of the usual size it can be 2^23 units long, 168 km from south to north and 106 from west to east at 51 N. `job` refuses a larger one; a map of more than about 1.5 degrees would get one.
+
+**The same object in two cells.** Points of interest come from the table of the whole map, so every object has one road and is in one cell. Should two cells have it all the same, the join keeps it once in each category: at the road that is nearest, of equally near ones at that with the lower key.
+
+**Kent in cells**, from the PBF of 3.8, two processes at a time, all cells reading the whole file:
+
+| | Four cells of 2^20 units that meet at 51.271,0.505 | All eight cells of 2^21 units |
+|---|---|---|
+| Image, against the map in one piece | the same, 6,621,184 bytes | the same, 21,002,240 bytes |
+| `job` | 40 s, 587 MB | 75 s, 1,331 MB |
+| One cell | 29 to 33 s, 493 to 528 MB | 31 to 41 s, 519 to 600 MB |
+| `ground` | 52 s, 593 MB | 110 s, 958 MB |
+| `join` | 1 s, 90 MB | 2 s, 201 MB |
+| `link`, one cell | 0.5 to 0.7 s, 60 to 92 MB | 0.2 to 0.9 s, 64 to 167 MB |
+| `image` | 0.7 s, 56 MB | 0.3 s, 84 MB |
+| All steps | 162 s | 341 s |
+| The map in one piece | 74 s, 591 MB | 168 s, 1,398 MB |
+
+For Kent the cells are slower than one piece, since every cell looks through the whole file; with a file for each cell (`--cuts`) all cells took 69 s instead of 152, and 31 s to cut them. The cells are there for maps that do not fit one process. The files of Kent: `national/` 9 MB, `cells/` 42 MB, 34 of them street tiles,
+`ground/` 3 MB, `join/` 7 MB, `links/` 12 MB.
+
+Both images pass `check_osm_disc.py` without `--osm`, and with `--junctions`. The smaller one was run in the emulator: accepted, map drawn, and a route of 3.8 km from 51.2730,0.4880 to Week Street in Maidstone, in the cell to the east, was found. Kent has no turn restriction that leads into another street tile. A map of Birmingham has one, at 52.48 N, 1.918 W; with a border of cells laid there its image is the one of the map in one piece too. The rest was tried on an invented map
+(`tests/test_osm_country.py`, `tests/test_osm_join.py`), which is compared with one piece as a whole image, with several options.
+
+Not there yet:
+
+- **The ground is one piece**, so `ground` needs the memory for the whole map, like `job`.
+- **All street tiles have one size**, and all cells lie in one square of the index, the grid of the map. Neither is enough for a country.
+- **The image is put together in memory.**
+- **The checker reads the whole image at once**; it knows no cells.
+- The largest map that was built this way is Greater London (box -0.50,51.29,0.30,51.69, 316,817 segments, eight cells): the same image as in one piece, with 2.4 GB for `job` and 2.7 for `ground`. Two runs of one step in the same folder at the same time write over each other; nothing stops that.
 
 ## 4. What the software does with it
 
@@ -564,7 +634,7 @@ What the software does with points of interest in general is FW-0107 to FW-0112 
   **Three forbid turning back into the same road (`no_u_turn` with one way as `from` and `to`). Two of these were tried and changed neither route nor arrow.** The car stood on that
   road itself, so this may be a turn in the middle of the road; that this form works was never seen.
 - The coarse levels `0x02` and `0x01`, packing (`COMPRESSION_FLAG` 1), and maps larger than one grid (about 52 x 84 km by calculation).
-- **No country on one disc yet.** The largest map that was built is the full cell of 3.7. Joining such cells is not written.
+- **No country on one disc yet.** The largest map that was built is the full cell of 3.7. A larger one can be built in cells (3.9), but not yet a country: what is missing is listed there.
 - On a map that is tall, house numbers and points of interest are measured with the width of a degree in its middle; 1 degree farther north or south that is about 2 % off, so a point near two streets could go to the
   other one. On the test areas (up to 0.08 degrees) it makes no difference. The distance to the coarse level (`+0x68`) and the thinning of lines use the width at the tile.
 - The checker needs much memory for a large map: 6.8 GB for Kent with all its roads (3.7). An earlier version took 6 GB and 4 minutes for the main roads of Great Britain and Ireland with `--osm`, 2 minutes with `--junctions`. It was not tried on a country with all its small roads. On a map of a few hundred metres its tolerance of 0.5 % for the length of all roads is too narrow: a few grid steps exceed it.
@@ -574,6 +644,8 @@ What the software does with points of interest in general is FW-0107 to FW-0112 
   The checks of directions, road numbers and slip roads have no such guard, so for two roads that lie that close together they can report a fault that is none.
 - Offsets in a street tile end at 64 KB, about 1,700 segments on a made-up street grid. Where one tile has more, all street tiles of the map are made smaller, down to 100 x 160 m; each halving
   of their height halves the largest map too.
+- A street name of 88 letters ends the software's process for the database with an exception, one of 84 does not (run in the emulator, a High Street with an invented name). The tool does not shorten street names; the longest of a road for cars in Great Britain and Ireland has 79. The checker reports one above 84. The names
+  of points of interest can have up to 183 there. One of 100 letters was on the map without harm; in the menus no long one was tried.
 - An entry of a street list holds 255 pieces of a street, and all entries of one name in a town have 16 KB together. Of a longer list the smallest pieces are left out; the tool names them.
   The test map has at most a few dozen.
 - Values from other sources than OSM: road class, speed and form of way come from a table fitted to CD 21462 (`carin/osm/streets.py`); of the speed limits only fast trunk roads and slow streets (3.1) are used. Road numbers are read in their British form only.

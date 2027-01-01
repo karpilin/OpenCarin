@@ -622,25 +622,32 @@ def _place_ban(net: _Net, roads: Sequence[Road], ban: Ban) -> str:
 
 
 def place_rules(tiles: Mapping[Key, StreetTile], grid: TileGrid, roads: Sequence[Road], bans: Iterable[Ban],
-                closed: Mapping[int, LonLat]) -> Placed:
+                closed: Mapping[int, LonLat], counted: Callable[[Key], bool] = lambda key: True) -> Placed:
     """Write bans between `roads`, the ones the tiles were made from, and the closed nodes into the tiles. Their sizes change, so
     this comes before sectors are given out. An entry names its target by the key of the tile and the index of the segment in it, so that
     a tile can be stored without its neighbours; `streets.link_street_tiles` completes the entries.
 
-    At a closed node there is an entry each way between any two roads that end there. Pedestrian streets need none."""
+    At a closed node there is an entry each way between any two roads that end there. Pedestrian streets need none.
+
+    What is returned is about the tiles that are `counted`: the entries of their segments, and those left out at junctions in them."""
     net = _Net(tiles, grid, roads)
+    w, h = grid.steps
     left_out: List[Tuple[str, str]] = []
 
     def entries() -> int:
-        return sum(len(s.turns) for street in tiles.values() for s in street.tile.segs)
+        return sum(len(s.turns) for key, street in tiles.items() if counted(key) for s in street.tile.segs)
+
+    def here_counted(point: Point) -> bool:
+        return counted((point[0] // w, point[1] // h))
 
     for node, position in sorted(closed.items()):
         here = [s for s in net.at.get(net.ends.point(node, position), ()) if node in (s.road.start, s.road.end) and not s.road.on_foot]
         reasons = [_add_entry(s, t, PHYSICAL) for s in here for t in here if t.segment is not s.segment]
-        left_out += [(f"n{node}", reason) for reason in reasons if reason]
+        if here_counted(net.ends.point(node, position)):
+            left_out += [(f"n{node}", reason) for reason in reasons if reason]
     walls = entries()
     for ban in bans:
         reason = _place_ban(net, roads, ban)
-        if reason:
+        if reason and here_counted(net.point(roads[ban.source], ban.node)):
             left_out.append((f"r{ban.relation}", reason))
     return Placed(entries() - walls, walls, tuple(left_out))

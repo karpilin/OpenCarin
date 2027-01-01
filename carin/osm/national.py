@@ -62,6 +62,9 @@ class National:
     cuts: Mapping[LonLat, int]         # where pedestrian streets cut roads for cars: position -> node
     strays: frozenset                  # ways that are left out (`extract._strays`)
     barriers: Tuple[Barrier, ...]      # all of them, with what was done
+    rules: Mapping[int, str]           # what is said of the map as one: relation -> its word, of the turn restrictions that are understood;
+    rules_left_out: Tuple[Tuple[int, str], ...]      # the others with the reason, and `notes` as in MapInput, but those about the ground
+    notes: Mapping[str, int]
     places: Tuple[PlacePoint, ...]
     pois: numpy.ndarray                # of `_packed`: every point of interest, by the way of its road
     about_pois: PoisFound              # what there is to say about them, without the points themselves
@@ -191,5 +194,6 @@ def make_national(elements: Iterable[dict], poi_table: Optional[PoiTable] = None
     rows = sorted(((r.way, r.start, r.end, number.setdefault(r.filed, len(number)),
                     CONNECTOR * r.connector | RESTRICTED * r.restricted | TRUNKS * r.trunks | r.slip << SLIP) for r in graph.roads), key=lambda row: row[0])
     return National(pieces=numpy.array(rows, PIECE), junctions=junctions, filed=tuple(number), cuts=net.cuts, strays=frozenset(net.strays),
-                    barriers=net.about_roads["barriers"], places=tuple(net.places), pois=_packed(pois.pois), about_pois=pois._replace(pois=()),
+                    barriers=net.about_roads["barriers"], rules={ban.relation: ban.word for ban in net.about_roads["rules"]},
+                    rules_left_out=net.about_roads["rules_left_out"], notes=dict(+net.notes), places=tuple(net.places), pois=_packed(pois.pois), about_pois=pois._replace(pois=()),
                     latitude=net.latitude, tertiary=tertiary, pedestrian=pedestrian, with_pois=poi_table is not None)

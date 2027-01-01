@@ -723,13 +723,17 @@ def _least_size(pieces: Sequence[Piece], table: dict) -> int:
     return size[4] * len(pieces) + min(size[5], size[6]) * len({end for p in pieces for end in (p.points[0], p.points[-1])})
 
 
-def link_street_tiles(tiles: Dict[Key, StreetTile], block_ids: Dict[Key, int], grid: TileGrid) -> None:
+def link_street_tiles(tiles: Mapping[Key, StreetTile], block_ids: Mapping[Key, int], grid: TileGrid, twins: Mapping[Tuple[Key, Key, Point], int] = {},
+                      targets: Mapping[Tuple[Key, int], int] = {}) -> None:
     """Write the BLOCK_IDs into the tiles, pair every edge node with its twin in the neighbour, and turn the entries of section
-    10 from [key of a tile, index of a segment in it, flag], as `rules.place_rules` leaves them, into what the disc has."""
+    10 from [key of a tile, index of a segment in it, flag], as `rules.place_rules` leaves them, into what the disc has.
+
+    When `tiles` are only some of the map, these are offsets in the others: of the `twins` by (key of their tile, key of the tile on the other side,
+    place in their tile), and of the segments that entries of section 10 lead to by (key of their tile, index)."""
     w, h = grid.steps
     segments = {key: list(s.tile.offsets()[0].values()) for key, s in tiles.items()}
     offsets = {key: s.tile.offsets()[2] for key, s in tiles.items()}
-    twins = {(key, s.neighbour[n.xy], n.xy): offsets[key][id(n)] for key, s in tiles.items() for n in s.tile.nodes6}
+    twins = {**twins, **{(key, s.neighbour[n.xy], n.xy): offsets[key][id(n)] for key, s in tiles.items() for n in s.tile.nodes6}}
     for key, s in tiles.items():
         s.tile.tile_id = block_ids[key]
         s.tile.prolog = struct.pack(">I", block_ids[key]) + s.tile.prolog[4:]
@@ -744,15 +748,21 @@ def link_street_tiles(tiles: Dict[Key, StreetTile], block_ids: Dict[Key, int], g
             struct.pack(">IHH", block_ids[beyond], {-1: 0, 0: w // 2, 1: w}[dx], {-1: 0, 0: h // 2, 1: h}[dy])
             for dx, dy in SIDES for beyond in [(key[0] + dx, key[1] + dy)] if beyond in used]
         for owner in s.tile.segs:
-            owner.turns = [[block_ids[there], s.tile.segs[index] if there == key else segments[there][index], flag]
+            owner.turns = [[block_ids[there], s.tile.segs[index] if there == key else segments[there][index] if there in segments else targets[there, index], flag]
                            for there, index, flag in owner.turns]
         s.refuse_faults()
 
 
-def cut_off_streets(tiles: Dict[Key, StreetTile], grid: TileGrid) -> Dict[str, bool]:
-    """The named streets with a piece that no chain of roads on the map joins to its largest connected part (by number of
-    segments), in order; True when that holds for the whole street. One-way directions, closed passages and private roads are
-    not looked at. Pedestrian streets join nothing and are not among them."""
+class Net(NamedTuple):
+    """Roads that hang together."""
+    segments: int
+    names: Tuple[str, ...]         # of its streets, in order
+    points: Tuple[Point, ...]      # where its segments end, in steps from the corner of the grid
+
+
+def street_nets(tiles: Mapping[Key, StreetTile], grid: TileGrid) -> List[Net]:
+    """The nets of the roads in these tiles. One-way directions, closed passages and private roads are not looked at. Pedestrian streets join nothing and
+    are not among them."""
     w, h = grid.steps
     parent: Dict[Point, Point] = {}
 
@@ -769,11 +779,25 @@ def cut_off_streets(tiles: Dict[Key, StreetTile], grid: TileGrid) -> Dict[str, b
             a, b = ((i * w + n.u, j * h + n.v) for n in (s.a, s.b))
             parent[top(a)] = top(b)
             ends.append((label.name, a))
-    main = Counter(top(a) for _, a in ends).most_common(1)[0][0]
-    joined = defaultdict(set)
+    segments = Counter(top(a) for _, a in ends)
+    names, points = defaultdict(set), defaultdict(list)
     for name, a in ends:
-        joined[name].add(top(a) == main)
-    return {name: True not in found for name, found in sorted(joined.items()) if name and False in found}
+        names[top(a)].add(name)
+    for point in list(parent):
+        points[top(point)].append(point)
+    return [Net(n, tuple(sorted(names[first] - {""})), tuple(sorted(points[first]))) for first, n in segments.items()]
+
+
+def cut_off_streets(tiles: Dict[Key, StreetTile], grid: TileGrid) -> Dict[str, bool]:
+    """The named streets with a piece that no chain of roads on the map joins to its largest connected part (by number of
+    segments), in order; True when that holds for the whole street. What hangs together is said by `street_nets`."""
+    nets = street_nets(tiles, grid)
+    main = max(nets, key=lambda net: net.segments)
+    joined = defaultdict(set)
+    for net in nets:
+        for name in net.names:
+            joined[name].add(net is main)
+    return {name: True not in found for name, found in sorted(joined.items()) if False in found}
 
 
 class StreetRun(NamedTuple):
@@ -799,6 +823,28 @@ def street_runs(street: StreetTile) -> List[StreetRun]:
 OFF_MAIN = 300                     # metres: a main road this much farther from the middle of a town still is its centre
 
 
+class CentreRoad(NamedTuple):
+    """A segment, for the question whether it is the centre of its town."""
+    on_foot: bool
+    nameless: bool
+    main: bool                     # of the classes of main roads
+    key: Key
+    index: int                     # in its tile
+    line: Tuple[Point, ...]        # all points of the road, in steps from the corner of the tile
+
+    @classmethod
+    def of(cls, street: StreetTile, index: int) -> "CentreRoad":
+        road = street.roads[index]
+        return cls(road.on_foot, not street.labels[index].name, attributes(road).road_class <= MAIN_CLASS, street.key, index, street.lines[index])
+
+    def rank(self, grid: TileGrid, x: int, y: int) -> Tuple[bool, bool, float, Key, int]:
+        """The segment with the least rank is the centre, when the middle of the town is at this position in CARIN units."""
+        (x0, y0), (east, north) = grid.box(self.key)[:2], step_metres(grid, self.key[1])
+        px, py = (x - x0) / STEP, (y - y0) / STEP
+        away = min([math.hypot((u - px) * east, (v - py) * north) for u, v in self.line])
+        return self.on_foot, self.nameless, away + OFF_MAIN * (not self.main), self.key, self.index
+
+
 def centre_street(tiles: Dict[Key, StreetTile], grid: TileGrid, x: int, y: int,
                   wanted: Callable[[Label], bool] = lambda label: True, among: Optional[Iterable[Tuple[Key, int]]] = None) -> Tuple[Key, int]:
     """(tile, offset of the segment) of the centre of a town: of the named roads with a `wanted` label, `among` these segments (tile, index) when they
@@ -807,15 +853,9 @@ def centre_street(tiles: Dict[Key, StreetTile], grid: TileGrid, x: int, y: int,
     centres lie on one. Distances are measured to the points of a road."""
     best = None
     for key, i in ((key, i) for key, street in tiles.items() for i in range(len(street.labels))) if among is None else among:
-        street, (x0, y0) = tiles[key], grid.box(key)[:2]
-        if not wanted(street.labels[i]):
-            continue
-        east, north = step_metres(grid, key[1])
-        px, py = (x - x0) / STEP, (y - y0) / STEP
-        away = min([math.hypot((u - px) * east, (v - py) * north) for u, v in street.lines[i]])
-        road = street.roads[i]
-        rank = road.on_foot, not street.labels[i].name, away + OFF_MAIN * (attributes(road).road_class > MAIN_CLASS), key, i
-        best = min(best, rank) if best else rank
+        if wanted(tiles[key].labels[i]):
+            rank = CentreRoad.of(tiles[key], i).rank(grid, x, y)
+            best = min(best, rank) if best else rank
     if best is None:
         raise ValueError("no road has the label asked for")
     *_, key, i = best

@@ -23,7 +23,9 @@ up to 40 km, run in the emulator, 0x02 changed no route.
 
     coarse = build_coarse(tiles, grid, table)           # after rules.place_rules, before streets.link_street_tiles
     link_coarse_tiles(coarse, coarse_ids, ids, grid)    # once all tiles have a BLOCK_ID; of the street tiles it needs no more than that
-    link_below(coarse, coarse_ids, tiles, grid)         # for any of the street tiles
+    link_below(coarse, coarse_ids, tiles, grid)         # for any of the street tiles; `above_streets`, which needs the keys only, and `mark_streets`
+
+Of a street tile the level needs its main roads only: `build_coarse` gives the same for the tiles that `main_roads` makes of them.
 """
 from __future__ import annotations
 
@@ -31,7 +33,7 @@ import math
 import struct
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, Iterator, List, Mapping, NamedTuple, Sequence, Set, Tuple
+from typing import AbstractSet, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Sequence, Set, Tuple
 
 from carin.parser.cf1.tile00 import Node, Seg, Tile00
 from carin.serializer.database import NO_LEVEL, Box
@@ -141,6 +143,24 @@ def build_coarse(tiles: Mapping[Key, StreetTile], grid: TileGrid, table: dict, *
 
 
 # ------------------------------------------------------------------ the streets of the level
+def main_roads(street: StreetTile) -> StreetTile:
+    """The tile with no more than its segments of the level and their ends, for `build_coarse`. They are the first ones of the tile, so each keeps its
+    index, by which the entries of section 10 name it. It is no tile to be written."""
+    found = [s for s in street.tile.segs if s.raw[0x10] & 15 <= MAIN_CLASS]
+    if any(a is not b for a, b in zip(found, street.tile.segs)):
+        raise ValueError(f"tile {street.key}: its segments are not in the order of their classes")
+    out, ends = Tile00(), {}
+    for s in found:
+        for n in (s.a, s.b):
+            if id(n) not in ends:
+                ends[id(n)] = there = Node(n.sec, n.u, n.v, n.flags, ext=n.ext)
+                (out.nodes5 if n.sec == 5 else out.nodes6).append(there)
+        copy = s.clone()
+        copy.a, copy.b, copy.turns = ends[id(s.a)], ends[id(s.b)], [list(entry) for entry in s.turns]
+        out.segs.append(copy)
+    return StreetTile(street.key, out, lines=street.lines[:len(found)])
+
+
 def _streets(tiles: Mapping[Key, StreetTile], grid: TileGrid) -> Iterator[_Street]:
     w, h = grid.steps
     for key, street in tiles.items():
@@ -369,21 +389,38 @@ def link_coarse_tiles(coarse: Coarse, coarse_ids: Mapping[Key, int], ids: Mappin
 
 
 def link_below(coarse: Coarse, coarse_ids: Mapping[Key, int], tiles: Mapping[Key, StreetTile], grid: TileGrid) -> None:
-    """Mark the nodes of the level in the street tiles, and write the parent and the distance to the level into their headers. This changes no
-    size. `tiles` can be some of those that the level was made from: each gets the same as among all of them."""
+    """Write into the street tiles what they get from the level. `tiles` can be some of those that it was made from: each gets the same as among all of
+    them."""
+    mark_streets(tiles, above_streets(coarse, coarse_ids, tiles, grid), coarse.nodes, grid)
+
+
+class Above(NamedTuple):
+    """What the header of a street tile says of the level."""
+    parent: int                        # BLOCK_ID of the coarse tile above it, 0 for none
+    away: int                          # metres, `_away`
+
+
+def above_streets(coarse: Coarse, coarse_ids: Mapping[Key, int], keys: Iterable[Key], grid: TileGrid) -> Dict[Key, Above]:
+    """For the street tiles with these keys; nothing when there is no level."""
     if not coarse.tiles:
-        return
-    for point, node in _street_nodes(tiles, grid):
-        if point in coarse.nodes:
-            node.flags = node.flags & ~LEVEL_BITS | ON_COARSE
+        return {}
     parent = {below: coarse_ids[key] for key, t in coarse.tiles.items() for below in t.below}
     squares: Dict[Key, List[Point]] = defaultdict(list)                  # the nodes of the level by street tile
     for u, v in coarse.nodes:
         squares[u // grid.steps[0], v // grid.steps[1]].append((u, v))
+    return {key: Above(parent.get(key, 0), _away(key, squares, grid)) for key in keys}
+
+
+def mark_streets(tiles: Mapping[Key, StreetTile], above: Mapping[Key, Above], nodes: AbstractSet[Point], grid: TileGrid) -> None:
+    """Mark the `nodes` of the level in these street tiles, and write what is `above` them into their headers. This changes no size."""
+    for point, node in _street_nodes(tiles, grid):
+        if point in nodes:
+            node.flags = node.flags & ~LEVEL_BITS | ON_COARSE
     for key, street in tiles.items():
-        if key in parent:
-            _set_word(street, PARENT, parent[key])
-        _set_word(street, COARSE_AWAY, _away(key, squares, grid))
+        if key in above:
+            if above[key].parent:
+                _set_word(street, PARENT, above[key].parent)
+            _set_word(street, COARSE_AWAY, above[key].away)
 
 
 def _set_word(street: StreetTile, at: int, value: int) -> None:

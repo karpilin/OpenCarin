@@ -5,7 +5,7 @@
 The elements come as in an Overpass answer, but only those that a rule of the map reads, one at a time: ways, nodes, relations. Cut a large file
 first, since the positions of all its nodes are in memory while it is read, 16 bytes each:
 
-    osmium extract --strategy smart --set-option types=multipolygon,boundary,site -b W,S,E,N country.osm.pbf -o cut.osm.pbf
+    osmium extract --strategy smart --option types=multipolygon,boundary,site --set-bounds -b W,S,E,N country.osm.pbf -o cut.osm.pbf
 
 with a box here that is some 7 km larger on every side than that of the map, for the places around it (PLACES_AROUND). Without the margin, or
 without `site` among the types, objects at the edge are not whole, and the map depends on how the file was cut.
@@ -71,9 +71,24 @@ def _meets(xs: Sequence[int], ys: Sequence[int], box: Bounds) -> bool:
     return False
 
 
-def pbf_elements(path: Union[str, Path], box: Tuple[float, float, float, float], table: Optional[PoiTable] = None) -> Iterator[dict]:
+def box_of(path: Union[str, Path]) -> Optional[Tuple[float, float, float, float]]:
+    """The box that the file says it was cut with (west, south, east, north), None when it says nothing."""
+    import osmium
+    try:
+        with osmium.io.Reader(osmium.io.File(str(path), "pbf"), osmium.osm.osm_entity_bits.NOTHING) as file:
+            box = file.header().box()
+    except RuntimeError as e:
+        raise ValueError(f"{path}: {e}")
+    return (box.bottom_left.lon, box.bottom_left.lat, box.top_right.lon, box.top_right.lat) if box.valid() else None
+
+
+def pbf_elements(path: Union[str, Path], box: Tuple[float, float, float, float], table: Optional[PoiTable] = None,
+                 part: Optional[Tuple[float, float, float, float]] = None) -> Iterator[dict]:
     """The elements of the file for a map of `box` (west, south, east, north), with the points of interest of `table`. ValueError for a file
-    that is none or that is not sorted, as the files that one can download are."""
+    that is none or that is not sorted, as the files that one can download are.
+
+    With `part`, another box, only those of them that have something in it: a line, or a node that is a member. They are whole too. At the edge of the
+    map that is not what a smaller `box` would give: a road that lies in the part and beyond the edge comes only when the map has it."""
     try:
         import numpy
         import osmium
@@ -84,6 +99,7 @@ def pbf_elements(path: Union[str, Path], box: Tuple[float, float, float, float],
     west, south, east, north = near = tuple(round(v * UNITS) for v in box)
     dx, dy = (round(PLACES_AROUND / k * UNITS) for k in (Plane((box[1] + box[3]) / 2).kx, METRES_PER_DEGREE))
     far = west - dx, south - dy, east + dx, north + dy
+    within = tuple(round(v * UNITS) for v in part) if part else None
     poi, wanted_at_all = may_be_poi(table) if table else lambda tags: False, _Wanted(table).at_all
     address = lambda tags: any(key in tags for key in ADDRESS_KEYS)
     is_place = lambda tags: tags.get("place", TOO_LARGE[0]) not in TOO_LARGE or tags.get("boundary") == "place"
@@ -107,7 +123,8 @@ def pbf_elements(path: Union[str, Path], box: Tuple[float, float, float, float],
     at = osmium.index.create_map("flex_mem")                          # node -> position, outside of Python
     needed = array("q")                                               # nodes
     tags_of: Dict[int, Mapping[str, str]] = {}                        # of the nodes that a rule reads
-    taken, here, around, roads = (array("q") for _ in range(4))       # ways: those given, those in the box, those up to PLACES_AROUND from it, roads in the box
+    taken, here, around, roads, ours = (array("q") for _ in range(5))       # ways: those given, those in the box, those up to PLACES_AROUND from it, roads in
+                                                                      # the box; all those in the part
     relations = []
     missing: Dict[int, None] = {}                                     # ways of these relations
     counties = []                                                     # relations whose boundary is not in the box
@@ -122,11 +139,16 @@ def pbf_elements(path: Union[str, Path], box: Tuple[float, float, float, float],
             if kind == "n":
                 if "barrier" in tags or wanted_at_all(tags):
                     tags_of[o.id] = tags                              # also outside the box: a way that is taken can have it
-                    if inside(o.location, far if "place" in tags else near):
+                    if inside(o.location, far if "place" in tags else near) and (not within or inside(o.location, within)):
                         needed.append(o.id)
             elif kind == "w":
                 xs, ys = [n.x for n in o.nodes], [n.y for n in o.nodes]
-                if not xs or not _meets(xs, ys, far):
+                if not xs:
+                    continue
+                wanted = not within or _meets(xs, ys, within)
+                if within and wanted:
+                    ours.append(o.id)
+                if not _meets(xs, ys, far):
                     continue
                 around.append(o.id)
                 in_box = _meets(xs, ys, near)
@@ -134,6 +156,8 @@ def pbf_elements(path: Union[str, Path], box: Tuple[float, float, float, float],
                     here.append(o.id)
                     if "highway" in tags:
                         roads.append(o.id)
+                if not wanted:
+                    continue
                 if (in_box and wanted_at_all(tags)) or "place" in tags:
                     taken.append(o.id)
                     yield way(o, tags)
@@ -150,6 +174,8 @@ def pbf_elements(path: Union[str, Path], box: Tuple[float, float, float, float],
                 else:
                     wanted = (form in ("associatedStreet", "street") or (form == "multipolygon" and area_kind(tags) is not None) or address(tags)
                               or poi(tags) or is_county(tags)) and touches(here, near)
+                if within and not touches(ours, within):
+                    continue
                 if wanted:
                     relations.append((o.id, tags, members))
                     if form.startswith("restriction") or form in WITH_ALL_WAYS or address(tags) or "place" in tags:

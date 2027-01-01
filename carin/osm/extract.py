@@ -31,7 +31,7 @@ import re
 from array import array
 from bisect import bisect_left
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from itertools import islice
 from operator import lt
@@ -330,6 +330,13 @@ def _strays(data: _Elements, table: PoiTable) -> Set[int]:
     return {i for i in members if not any(west <= x <= east and south <= y <= north for x, y in lines[i])}
 
 
+class NoRoads(ValueError):
+    """There are no roads in the extract. For a part of a map, such as a piece of the sea, that need not be an error."""
+
+    def __init__(self) -> None:
+        super().__init__("there are no roads in the extract")
+
+
 class _Roads(NamedTuple):
     graph: RoadGraph                   # not filed yet
     about: dict                        # the other fields of MapInput about roads
@@ -348,7 +355,7 @@ def _read_roads(data: _Elements, strays: Collection[int], tertiary: str, pedestr
     """The roads without the ways of `strays`."""
     ways, lanes = _ways_for_cars(data, strays)
     if not ways:
-        raise ValueError("there are no roads in the extract")
+        raise NoRoads()
     if lanes:
         used = {r.way for r in _split_roads(data, ways + list(lanes.values()), lanes, latitude)[0] if r.connector}
         ways += [w for i, w in lanes.items() if i in used]
@@ -371,7 +378,7 @@ def _roads_of_a_part(data: _Elements, national: National, tertiary: str, pedestr
     ways, lanes = _ways_for_cars(data, national.strays)
     ways += [lanes[i] for i in national.known(lanes)]
     if not ways:
-        raise ValueError("there are no roads in the extract")
+        raise NoRoads()
     on_foot = _walkways(data, pedestrian, notes)
     joined = national.known([w["id"] for w in on_foot])
     notes[ISLANDS] += len(on_foot) - len(joined)
@@ -670,7 +677,7 @@ def _with_filed(net: _Net, filed: Mapping[int, Optional[Filed]]) -> RoadGraph:
 
 
 def read_extract(elements: Iterable[dict], poi_table: Optional[PoiTable] = None, tertiary: str = ALL, pedestrian: bool = True,
-                 jobs: int = 1, latitude: Optional[float] = None, national: Optional[National] = None) -> MapInput:
+                 jobs: int = 1, latitude: Optional[float] = None, national: Optional[National] = None, ground: bool = True) -> MapInput:
     """The `elements` of an Overpass answer, in any order, as the input of the map. It has points of interest only when `poi_table`
     says which; then roads far away that only came with one of these are left out, and counted in `notes`. `tertiary` is the rule
     for the tertiary roads, one of `rules.TERTIARY_RULES`. Without `pedestrian` the map has no pedestrian streets. With `jobs` above 1 the towns
@@ -682,7 +689,9 @@ def read_extract(elements: Iterable[dict], poi_table: Optional[PoiTable] = None,
     `national` is the table of a map that these elements are a part of, made with the same options (`national.make_national`): the roads then are
     those of that map, with its marks and places, and so are `barriers` and `closed` at them, its points of interest on these roads, all its `places`
     and `centres`, and the latitude, so none can be given. What `pois` says besides, which were left out and why, is about the whole map. ValueError
-    when the part has a road that the whole has not, or has otherwise."""
+    when the part has a road that the whole has not, or has otherwise, and NoRoads when it has none.
+
+    Without `ground` the areas, railways and rivers are not looked at, for whoever wants the streets only."""
     if national:
         if latitude is not None:
             raise ValueError("a part of a map is measured by the latitude in the table of the whole map: none can be given")
@@ -694,8 +703,8 @@ def read_extract(elements: Iterable[dict], poi_table: Optional[PoiTable] = None,
     try:
         filed = None if filing or national else _file_net(net)
         stage("areas")
-        areas, faults = _read_areas(data, plane, notes)
-        lines = _read_lines(data)
+        areas, faults = _read_areas(data, plane, notes) if ground else ((), ())
+        lines = _read_lines(data) if ground else ()
         if not national:
             graph = _with_filed(net, filing.result() if filing else filed)
     finally:
@@ -711,3 +720,24 @@ def read_extract(elements: Iterable[dict], poi_table: Optional[PoiTable] = None,
     return MapInput(graph=graph, **net.about_roads, addresses=tuple(net.addresses), places=tuple(places), centres=centres(places),
                     ground=Ground(tuple(areas), tuple(lines), tuple(faults)), pois=pois,
                     notes=dict(+notes))
+
+
+def leave_out(data: MapInput, features: Collection[str]) -> MapInput:
+    """The input without these features of a map: "towns", "numbers", "restrictions", "barriers", "ground", "pois". "coarse" is no part of it, and "pedestrian" is for
+    `read_extract`. The roads and their order stay, since the turn restrictions count on it."""
+    def roads(**changes) -> RoadGraph:
+        return RoadGraph(tuple(replace(r, **changes) for r in data.graph.roads))
+
+    if "towns" in features:
+        data = replace(data, graph=roads(filed=None), centres={})
+    if "numbers" in features:
+        data = replace(data, addresses=())
+    if "restrictions" in features:
+        data = replace(data, rules=(), rules_left_out=())
+    if "barriers" in features:
+        data = replace(data, graph=roads(restricted=False), closed={}, barriers=())
+    if "ground" in features:
+        data = replace(data, ground=Ground())
+    if "pois" in features:
+        data = replace(data, pois=PoisFound())
+    return data
