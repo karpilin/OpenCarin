@@ -21,7 +21,7 @@ its `NOTES.md` at that commit. `flash_image.py` was ported from the mk4-nav-re w
 version just before it, whose sources of the processor, the drive, the flash, the sensors and the picture are the same. "An earlier version" below is an older one that can give other results.
 
 **Another commit of mk4emu:** change it in `requirements.txt`, and `VERSION` in `mk4emu_dep.py` with it. The numbers in this file, `KNOWN_MAPS` in `edit_roundtrip.py`, the digests in
-`unit_disc.py` and the claims FW-0073 to FW-0113 must then be measured again (`evidence run --only FW`, `accept_matrix.py --twice`, the commands below).
+`unit_disc.py` and the claims FW-0073 to FW-0116 must then be measured again (`evidence run --only FW`, `accept_matrix.py --twice`, the commands below).
 `evidence` is the runner of the claims; how to build it is in [`evidence/README.md`](../../evidence/README.md), section Runner. That needs cargo, which the image of `Dockerfile` does not have. Another installed version gives a warning.
 
 ## Requirements
@@ -61,7 +61,7 @@ The first two are not needed: the tools below do the extraction and the flash th
 | `edit_roundtrip.py` | edits the database with the project's code and compares the maps drawn with and without the edit |
 | `evidence/checks/unit_disc.py` | check for the evidence registry: one image, changes of single fields, expectations, exit code |
 | `evidence/checks/unit_tool.py` | check for the evidence registry: runs `trace_disc.py` or `drive_route.py` (with `--expect`) or `edit_roundtrip.py` (with `--strict`); exit code 3 when one of the first two ended with an error, 1 when the software reset the unit in them (0 for `drive_route.py` with `--expect result=reset`), 77 when it cannot run here |
-| `evidence/checks/osm_disc.py` | check for the evidence registry: builds a small disc from made-up roads, or with `--map` from a made-up map with everything (`evidence/checks/invented_map.py`), and runs `unit_disc.py`, `trace_disc.py` or `drive_route.py` with it, or compares the maps of several such discs (`drawn`, `ground`) |
+| `evidence/checks/osm_disc.py` | check for the evidence registry: builds a small disc from made-up roads, or with `--map` from a made-up map with everything (`evidence/checks/invented_map.py`), and runs `unit_disc.py`, `trace_disc.py` or `drive_route.py` with it, or compares the maps of several such discs (`drawn`, `ground`, `symbols`, `colours`) |
 | `accept_matrix.py` | runs 224 cases through `unit_disc.py` and prints a table |
 | `drive_route.py` | enters a destination, starts guidance, drives the car along a track |
 | `poi_route.py` | the same with a point of interest: lists the categories and entries that the menus offer, chooses one, starts guidance to it |

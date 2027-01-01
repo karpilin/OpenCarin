@@ -580,6 +580,8 @@ parse and build give the tile byte for byte, and a tile whose sections are shift
 Facts found on the way:
 - **Level group k of S3 holds the class-k segments and the S5 nodes whose lowest class is k** (7 groups for classes 0 to 6; 460 / 460 segments and 294 / 294 nodes
   here, 7 groups). A new record goes into the group of its class; a class change moves it.
+- V32, run in the emulator, does not draw the roads of class 0 and 1 from the `0x00` tiles at 100 to 500 m, but from the lines of `0x16` (FW-0116);
+  the group seems to decide this, not the class byte: a street of group 4 whose byte alone was patched to class 1 was drawn in red from the `0x00` tile (run once, notes of the claim)
 - A node with one segment holds that segment as its first and each segment's next at that node is itself (32 / 32 here); at an S6 edge node a lone segment's next is 0 (64 / 64).
 - The cycle and ordering rules of the paragraph above hold on 43 of 62 sampled tiles untouched; the exceptions are 10 cycles at nodes on the tile edge and 36 S10 entries
   whose target shares no node with the owner (19 tiles). The tile of this test has none.

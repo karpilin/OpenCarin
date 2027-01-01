@@ -22,7 +22,7 @@
 | `carin/parser/carinet.py` | `CARINET` (own block space): `read_carinet`, `unit_of` (512 or 2048-byte sectors, from the root block), `parse_events` (`0x64`), `parse_texts` (`0x65`), `Event.quantifier` / `.update_class` |
 
 | `carin/export/` | **routable export** of the street-level graph (`0x00`) and its layers: `tiles.parse_tile` (nodes, segments, S10 bans, S11 signposts, S13 marks of one decoded tile; coarse tiles with `level=`), `levels` (coarse segments and the street paths they are made of), `graph.build_graph` (joins tiles through the S6 twins, `components`), `cost.CostModel` (travel time: default speed for category 0, divisor per road type, junction delay), `router.Router` (edge-based Dijkstra with turn bans, for validation), `writers` (GeoPackage, CSV, OSM XML), `readers.read_gpkg` — see [`03-road-network.md`](03-road-network.md) §6.7. Stdlib only |
-| `carin/osm/` | **OpenStreetMap to a map disc**: `extract.read_extract` (Overpass JSON -> roads, `rules` for barriers, private streets and turn restrictions, `places`, `numbers`, ground), `pois` (points of interest, by the table `poi_categories.toml`), `streets` (tile grid, `0x00` tiles with twins), `coarse` (road level `0x03`), `ground` (the six scale layers; needs shapely), `disc.build_map` and `disc.build_image`. `graph.load_overpass` and `disc.build_database` make a map of roads alone. See [`14-osm-disc.md`](14-osm-disc.md) |
+| `carin/osm/` | **OpenStreetMap to a map disc**: `extract.read_extract` (Overpass JSON -> roads, `rules` for barriers, private streets and turn restrictions, `places`, `numbers`, ground), `pois` (points of interest, by the table `poi_categories.toml`), `streets` (tile grid, `0x00` tiles with twins), `walkways` (pedestrian streets), `thin` (fewer shape points), `coarse` (road level `0x03`), `ground` (the six scale layers, with `greens` for the choice of parks; needs shapely), `disc.build_map` and `disc.build_image`. `graph.load_overpass` and `disc.build_database` make a map of roads alone. See [`14-osm-disc.md`](14-osm-disc.md) |
 | `carin/serializer/` | writers of plain blocks: `database` (block placement, `0x07`–`0x09`, `BLOCK_MAP`, `read_constants` for the donor), `scale_layer` (`0x14`–`0x16`, `0x1C`–`0x1E`), `search` (`0x0A`–`0x0F`), `numbers` (`0x04`), `poi` (`0x06`, `0x10`, `0x11`), `iso9660` (the image) |
 
 ## Analysis & extraction tools (`tools/`, old-to-new names in [`../RENAMES.md`](../RENAMES.md))
@@ -67,8 +67,8 @@
 ### Disc from OpenStreetMap
 | Script | Function |
 |---|---|
-| `tools/build_osm_disc.py` | `python tools/build_osm_disc.py OSM.json --donor DONOR.img --out build/osm_disc/map.iso [--box W,S,E,N] [--without FEATURE] [--poi-table FILE]`: a whole CD image from an Overpass extract (query: `tools/build_osm_disc.overpassql`) with streets, towns, house numbers, points of interest, turn restrictions, barriers and ground; constants are read from a 2013/14 CD; lists what it left out; see [`14-osm-disc.md`](14-osm-disc.md) |
-| `tools/verify/check_osm_disc.py` | structure of such an image; roads, one-way streets, turn restrictions, barriers, house numbers, towns, points of interest and map names against the extract (`--osm`; `--partial` for a map cut with `--box`, `--roads-only` for one of roads alone); blocks against the donor (`--donor`); exit 0 only without faults; says nothing about acceptance |
+| `tools/build_osm_disc.py` | `python tools/build_osm_disc.py OSM.json --donor DONOR.img --out build/osm_disc/map.iso [--box W,S,E,N] [--without FEATURE] [--poi-table FILE] [--tertiary all\|numbered] [--road-tolerance M] [--area-tolerance M] [--outline-tolerance M] [--small-parks few\|usual\|all] [--meadows named\|all] [--pond M2] [--old-ground]`: a whole CD image from an Overpass extract (query: `tools/build_osm_disc.overpassql`) with streets, towns, house numbers, points of interest, turn restrictions, barriers and ground; constants are read from a 2013/14 CD; lists what it left out; see [`14-osm-disc.md`](14-osm-disc.md) |
+| `tools/verify/check_osm_disc.py` | structure of such an image; roads with their classes and shapes, one-way and pedestrian streets, turn restrictions, barriers, house numbers, towns, points of interest, areas and map names against the extract (`--osm`; `--tertiary`, `--road-tolerance`, `--area-tolerance`, `--pond`, `--meadows` and `--without pedestrian` as in the build; `--partial` for a map cut with `--box`, `--roads-only` for one of roads alone); blocks against the donor (`--donor`); exit 0 only without faults; says nothing about acceptance |
 
 ### Road-network oracles (STEP 2, 3 & 4)
 | Script | Function |
@@ -100,7 +100,7 @@ The disc scans the evidence registry runs are Rust subcommands (fast, low memory
 `layout`, `system-blocks` and `frame-poi` need a profile of the disc (`src/profile.rs`: 21708, 21734, 21729, 21730, 21735). `--expect-fail NAME=N` pins a measured exception of one disc without loosening the rule for the others (`tools/discverify/README.md`).
 
 ### Registry checks on CDs (Python, `evidence/checks/`)
-`discverify` has no raw-image reader and no profile for a CD, so the CD claims (ARCH-0077..0087, CODEC-0031..0033, ROAD-0056..0058, ROAD-0061, GEO-0047, GEO-0048, ARCH-0108, TMC-0031, TMC-0032) run Python scripts. All take the `.img` of a CloneCD set as it is, e.g. `uv run python evidence/checks/cd_layout.py dataset/GBR_IR_13_14.img --cd-id 21462`.
+`discverify` has no raw-image reader and no profile for a CD, so the CD claims (ARCH-0077..0087, CODEC-0031..0033, ROAD-0056..0058, ROAD-0061 to ROAD-0063, GEO-0047 to GEO-0049, ARCH-0108, TMC-0031, TMC-0032) run Python scripts. All take the `.img` of a CloneCD set as it is, e.g. `uv run python evidence/checks/cd_layout.py dataset/GBR_IR_13_14.img --cd-id 21462`.
 
 | Script | Function |
 |---|---|
@@ -110,9 +110,11 @@ The disc scans the evidence registry runs are Rust subcommands (fast, low memory
 | `subrel_links.py` | the CF=1 sub-revision, decided by the section 6 neighbour references of `0x00` and the S2 links of `0x0E` under subrel 8 and 9; CD or DVD |
 | `poi_records.py` | points of interest: `0x06` `+0x0E` against the country lists of `0x0A`, the closing records behind section 3 of `0x0A` and `0x0C`, the side in section 4 of `0x10` against the positions; CD |
 | `road_class5.py` | the speed categories of the road classes 4 and 5 in `0x00`; CD or DVD |
+| `scale_layers.py` | `roads`: the road lines of `0x16` and `0x15` against the classes of the streets below; `smallest`: the smallest areas of the far layers; CD or DVD |
+| `slip_roads.py` | form of way and class of the slip roads at motorways in `0x00`; CD or DVD |
 | `road_s4_graph.py`, `road_0e_links.py`, `assert_house_numbers.py`, `tmc_record_size.py`, `tools/verify/check_carinet.py` | the DVD checks, unchanged for DVDs |
 | `unit_disc.py`, `unit_tool.py` | run in the emulator ([`tools/unit_emulator`](../../tools/unit_emulator/README.md)): what the unmodified V32 software of the RoadRunner does with a disc image or with one changed field (FW-0073..0088, [`../fw/06-rr-v32-disc-behaviour.md`](../fw/06-rr-v32-disc-behaviour.md)); CD or DVD; need the package mk4emu (`uv run --with-requirements tools/unit_emulator/requirements.txt`), Linux, make, a C compiler and the update CD, otherwise skipped (exit 77) |
-| `osm_disc.py` | the same for a disc that the check builds itself from 13 made-up roads, or with `--map` from a map of `invented_map.py`, and the constants of CD 21462, with the code of `tools/build_osm_disc.py` (FW-0089..0113, [`14-osm-disc.md`](14-osm-disc.md)) |
+| `osm_disc.py` | the same for a disc that the check builds itself from 13 made-up roads, or with `--map` from a map of `invented_map.py`, and the constants of CD 21462, with the code of `tools/build_osm_disc.py` (FW-0089..0116, [`14-osm-disc.md`](14-osm-disc.md)) |
 
 Two ignored `cargo test` cases replay Python results on byte-mutated blocks and tiles (`tools/discverify/tests/*_fixture.py`) so the failure branches are compared too.
 

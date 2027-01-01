@@ -2,12 +2,13 @@
 
 > **Status: run in the emulator only.** The unmodified V32 software of the RoadRunner takes the disc in
 > [`tools/unit_emulator`](../../tools/unit_emulator/README.md), draws it, finds towns, streets, house numbers and points of interest, and guides along routes.
-> **Nothing was tried on a real unit**, and no disc was burned. FW-0089 to FW-0113 in the registry, all `verified` as runs in the emulator,
+> **Nothing was tried on a real unit**, and no disc was burned. FW-0089 to FW-0116 in the registry, all `verified` as runs in the emulator,
 > are about small discs with made-up maps. What was seen on the map of Chislehurst only is marked "no claim" and names its command.
 
 `tools/build_osm_disc.py` makes a whole CD image from an Overpass extract. The test map is 80 km² of south-east London around
-Chislehurst (51.377,0.011,51.458,0.139; S,W,N,E): 54 street tiles, 12,431 segments, 2,367 street names, 812 km of road, 56 towns and
-districts, house numbers in 873 streets, 1,874 points of interest, 980 sectors of `/CARINDB`, an image of 2,056,192 bytes.
+Chislehurst (51.377,0.011,51.458,0.139; S,W,N,E): 54 street tiles, 12,449 segments, 2,372 street names, 812 km of road, 56 towns and
+districts, house numbers in 874 streets, 1,926 points of interest, 884 sectors of `/CARINDB`, an image of 1,859,584 bytes. Two more areas were built and run:
+Kidbrooke (51.424,-0.034,51.496,0.082: 851 km of road, 2,412,544 bytes) and junction 3 of the M25 (51.354,0.139,51.426,0.255: 278 km, 618,496 bytes).
 
 ```sh
 python tools/build_osm_disc.py extract.json --donor dataset/GBR_IR_13_14.img --place Chislehurst --out build/osm_disc/map.iso
@@ -15,7 +16,7 @@ python tools/verify/check_osm_disc.py build/osm_disc/map.iso --osm extract.json 
 ```
 
 The second command checks the structure with code of its own and compares roads, rules, house numbers, towns and map names with the extract.
-It needs `--partial` for an image built with `--box`, and `--roads-only` for one built with `build_graph` alone. The image is not in the repository and must not be
+Options that change roads or ground (3.1, 3.3 to 3.5) have to be given to it as well. It needs `--partial` for an image built with `--box`, and `--roads-only` for one built with `build_graph` alone. The image is not in the repository and must not be
 published: it holds some bytes of the donor. Its map data is (c) OpenStreetMap contributors, ODbL 1.0; `/COPYRIGH` says so.
 
 ## 1. What comes from the donor
@@ -43,13 +44,13 @@ All blocks are plain (`COMPRESSION_FLAG` 0). Number = on the test map.
 | `0x04` | 47 | house numbers of the segments of one street tile; the header of that tile names the block (`+0x54`, `+0x70`) | `serializer/numbers.py` |
 | `0x06`, `0x10`, `0x11` | 6, 19, 2 | points of interest: symbols on the map, records, letter trees (3.2) | `osm/pois.py`, `serializer/poi.py` |
 | `0x03` | 4 | coarse road level: the road classes 0 to 2 once more, for planning long routes | `osm/coarse.py` |
-| `0x16`, `0x15`, `0x1C`, `0x14`, `0x1D`, `0x1E` | 16, 3, 1, 1, 1, 1 | the ground at every scale, and the main roads from 1 km up: areas, railways, rivers, road numbers, names | `osm/ground.py`, `serializer/scale_layer.py` |
+| `0x16`, `0x15`, `0x1C`, `0x14`, `0x1D`, `0x1E` | 8, 1, 1, 1, 1, 1 | the ground at every scale, and the main roads from 1 km up: areas, railways, rivers, road numbers, names | `osm/ground.py`, `serializer/scale_layer.py` |
 | `0x09`, `0x08` | 9 each | grids of the street level, the coarse level, the points of interest and the six scale layers | `serializer/database.py` |
 
 Around them an ISO 9660 image with `/BIBLIOGR`, `/COPYRIGH`, `/ABSTRACT` and `/CARINDB`; there is no `/CARINET`.
 
 A map of roads alone has no `0x04` and no `0x03`, and `0x16` is its only scale layer: the kind of disc that FW-0090 to FW-0095 are about. FW-0096 to FW-0106 are about one without points of interest. `--without FEATURE` leaves
-out `towns`, `numbers`, `restrictions`, `barriers`, `ground`, `coarse` or `pois`.
+out `towns`, `numbers`, `restrictions`, `barriers`, `ground`, `coarse`, `pois` or `pedestrian`.
 
 Four rules whose breach the software answered with an exception, a refusal or a wrong destination:
 
@@ -68,6 +69,8 @@ lead to them. The tool names these streets.
 | Subject | Rule | Code |
 |---|---|---|
 | Roads | everything a car may use. Service roads without a name are left out, except one that is all that joins a street to the rest | `graph.py`, `rules.py` |
+| Pedestrian streets | `highway=pedestrian`: destinations that no route leads through, with their names and house numbers; 3.3. `--without pedestrian` leaves them out | `walkways.py` |
+| Shape of the roads | shape points are left out as long as the line stays within 2 m of the one in OSM, 1 m in roundabouts (`--road-tolerance`, 0 keeps all). That leaves 7.8 points per km on the test map, where CD 21462 has 6.9 and DVD 21729 10.0; 3.5 | `thin.py` |
 | Barriers that no car passes (bollard, block, `motor_vehicle=no` ...) | closed: the street stays whole on the map, and section 10 closes the passage in both directions, as on CD 21462 | `rules.py` |
 | Gates without a word about cars, and private ones | closed where the road goes on at both sides; otherwise a way in, but not a way through | |
 | Private and gated streets | road class 6: a destination from every entrance, no through traffic. A private service road without a name is written only where nothing else joins a street to the rest | |
@@ -75,28 +78,78 @@ lead to them. The tool names these streets.
 | Towns | the post town of the addresses near the street; the district from OSM `place` objects; the region from the administrative boundary of level 6 or 5. Two post towns of one name become one, since an address does not tell them apart | `places.py` |
 | House numbers | lowest and highest number per side of a segment, nothing in between is made up; numbered segments are cut to at most 100 m; "12A" counts as 12 | `numbers.py` |
 | Names | lower case Latin-1. A name in another script is left out, and its street has none; the tool counts them | `streets.py` |
-| Ground | water, green, sites (sports, industry, cemeteries), built-up land; grass, scrub, allotments and farmland stay grey, as on CD 21462. Names of areas from 20,000 m² up | `ground.py` |
+| Ground | water, green, sites (sports, industry, cemeteries), built-up land; grass, scrub, allotments and farmland stay grey, as on CD 21462. Names of areas from 20,000 m² up. From 2 to 10 km built-up land covers the parks in or beside it that are too small for the scale, and the fields between them; both discs have hardly any bare land there. Which areas and lines at which scale: 3.4 | `ground.py` |
 
 On the test map: 157 barriers on roads, 8 of them closed to cars and 4 gates closed on a through road; 76 turn restrictions, 59 placed;
-35,493 house numbers found on the disc by the checker; 1,618 of 2,491 street entries (65 %) have no number, because OSM has none.
+35,494 house numbers found on the disc by the checker; 1,622 of 2,496 street entries (65 %) have no number, because OSM has none.
 
 ### 3.1 Road classes
 
-The class of a road follows its OSM `highway` value: motorway 0, trunk 1, primary 2, secondary and tertiary 3, local streets 4 (`KINDS` in `streets.py`). Two classes need more:
-6 is a private or gated street, and **5 is a slow local street**.
+The class of a road follows from the tags of its own OSM way (`KINDS` and `attributes` in `streets.py`), not from its name or the roads around it. Two things need more: a slip road of a trunk
+road takes its class from the roads at its ends, and a street behind a private one or a gate goes with it into class 6.
+
+| OSM `highway` | Condition | Class |
+|---|---|---|
+| `motorway`, `motorway_link` | | 0 |
+| `trunk` | | 1 |
+| `trunk_link` | leads from trunk road or motorway to trunk road or motorway | 1 |
+| | any other | 2 |
+| `primary`, `primary_link` | | 2 |
+| `secondary`, `secondary_link` | with or without a road number, whatever the speed limit | 3 |
+| `tertiary`, `tertiary_link` | `--tertiary all`, the default | 3 |
+| | `--tertiary numbered`, and the way has a road number (`ref`) | 3 |
+| | `--tertiary numbered`, no number | like `residential` |
+| `residential`, `unclassified`, `road`, `service` | `maxspeed` of 20 mph (32 km/h) or less | 5 |
+| | any other | 4 |
+| `living_street` | `maxspeed` of 20 mph or less, or none | 5 |
+| | a higher one | 4 |
+| any of these | private or gated: a destination, no way through | 6 |
+| `pedestrian` | a line, no square; 3.3 | 6, closed to cars |
+
+**Colours from 100 to 500 m** (FW-0114): class 0 yellow with red edges and the widest, a slip road of class 0 red; 1 red and 2 yellow, equally wide; 3 yellow and narrower; 4 and 5 brown and the same to the pixel; 6 dark grey, the thinnest or as thin as 4.
+
+OSM calls more streets tertiary than the official discs have in class 3: in the box of the test map 40 of 83 km on CD 21462. No tag tells which. None of the tertiary ways there has a road number,
+nor has one around Kidbrooke or at junction 3 of the M25, so in these places `numbered` turns every tertiary road into a local street, through roads such as Leesons Hill, Southborough Lane and Elmstead Lane too.
+The checker needs the same `--tertiary` as the build.
+
+**From 1 km up only the classes 0 to 2 are drawn**, as on both discs: CD 21462 and DVD 21729 have no line of class 3 or lower on `0x16` and `0x15`, and a line of its own category for every road of class 0, 1 and 2 (`0x68`, `0x69`, `0x6A`; ROAD-0062, sampled tiles). The software draws these lines there and nothing of the street tiles (FW-0115). So tertiary and secondary roads disappear at 1 km, also some that both discs still draw there, such as the B263: they have it in a higher class.
+
+Length in km by class in the box of each area (the street tiles reach beyond it); "before" is the map without the rules for slip roads, limits in words and pedestrian streets:
+
+| Area (S,W,N,E) | | 0 | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|---|
+| Chislehurst, 51.377,0.011,51.458,0.139 | CD 21462 | | 39.5 | 71.5 | 61.6 | 500.0 | 75.5 | 85.1 |
+| | DVD 21729 | | 39.5 | 71.6 | 61.5 | 465.1 | 119.8 | 83.5 |
+| | before | | 40.9 | 74.1 | 106.2 | 409.1 | 117.1 | 22.8 |
+| | this map | | 42.4 | 72.6 | 106.1 | 407.4 | 118.0 | 23.4 |
+| Kidbrooke, 51.442,-0.005,51.478,0.053 | CD 21462 | | 19.8 | 15.1 | 12.2 | 113.5 | 55.9 | 17.5 |
+| | DVD 21729 | | 19.8 | 15.1 | 12.2 | 61.9 | 105.9 | 17.2 |
+| | before | | 27.4 | 13.0 | 22.2 | 29.7 | 116.3 | 10.3 |
+| | this map | | 30.3 | 10.1 | 22.2 | 29.7 | 116.1 | 11.6 |
+| M25 junction 3, 51.372,0.168,51.408,0.226 | CD 21462 | 20.4 | 6.1 | 5.0 | 5.2 | 42.4 | 3.7 | 1.9 |
+| | DVD 21729 | 20.4 | 6.1 | 5.0 | 5.2 | 43.3 | 4.3 | 2.0 |
+| | before | 15.8 | 11.2 | 6.1 | 18.0 | 26.5 | 6.7 | 0.1 |
+| | this map | 23.8 | 4.3 | 5.0 | 18.0 | 26.5 | 6.7 | 0.6 |
+
+**Slip roads**, measured in the same three areas and alike on both discs. All 6.5 km of `motorway_link` are class 0 there. They have the form of way 1 onto the motorway, 2 off it, 3 from one motorway to another (forms 1 and 2 at motorways: ROAD-0063). **That a slip road of a motorway is class 0 is not true everywhere:** in the samples of ROAD-0063 only 16 of 149 segments on CD 21462 and 10 of 150 on DVD 21729 that leave or join a motorway are class 0, the others 1 to 5; what decides it was not looked into, and this tool writes 0 for all. A `trunk_link` between two trunk roads is mostly class 1 (2.1 of 3.0 km), any other mostly
+class 2 (4.7 of 6.5 km, the rest class 3); its forms are 8, 9 and 10. The end of a slip road is where it first meets a road that is none. One that is open both ways is looked at end by end: with a main road at both ends it has the form between two, else the form off the main road,
+the commonest one of such roads on CD 21462 (215 of 349 km).
+
+**Limits** are read from the first of `maxspeed`, `zone:maxspeed`, `maxspeed:type` and `source:maxspeed` that has one (the last only with a country, since it can also be a year): "20 mph", "30", "30 km/h", "DE:zone30" and "FR:zone 30" are 20 mph or less, "walk" and "XX:living_street" are walking pace, and a word that is not known is no limit. The rule is the same in all countries,
+so the 30 km/h zones of the continent are class 5; that was tested on tags only, no map of the continent was built. Where a whole borough has 20 mph nearly every local street is class 5: 484 of 851 km on the map around Kidbrooke, against 107 km of class 4.
 
 What class 5 is on the official discs, measured in the box of the test map: it carries the speed value of 20 mph (5 in the low bits of `+0x0A`) on all 75 km of CD 21462 and on 119.4 of
 119.8 km of DVD 21729, and no class 4 road carries it there (500 and 464 km). ROAD-0061 checks this on all tiles that touch the box, and on a sample of each disc: class 5 always has
 a speed value of 5 or less. So a residential, unclassified, living_street, road or service way with a `maxspeed` of 20 mph or less that is
-neither private nor gated becomes class 5 with the speed byte `0x85`. Tertiary roads get that byte but stay class 3: the official discs have those of 20 mph in 3, 4 and 5 alike,
-and class 5 is not on the map from 1 km up. On the test map 427.7 km are class 4 and 125.1 km class 5; the tool prints the km of every class, and the checker compares class and speed of
+neither private nor gated becomes class 5 with the speed byte `0x85`. Ways tagged `tertiary` in class 3 get that byte but stay in their class, secondary roads and `tertiary_link` get neither: the official discs have tertiary roads of 20 mph in 3, 4 and 5 alike,
+and class 5 is not on the map from 1 km up. On the test map 426.6 km are class 4 and 126.2 km class 5; the tool prints the km of every class, and the checker compares class and speed of
 these streets with the tags.
 
 The discs are older than the 20 mph zones of today's OSM. Under the roads of the test map the rule finds 65 % of the class 5 of DVD 21729 (2016) and 55 % of that of CD 21462 (2013), and 62 % and 31 % of
 what it calls class 5 is class 5 there. A rule that also asks for speed humps on the street is right more often (82 % and 40 %) but finds less (51 % and 41 %); it was not built: the limit alone is the plainer rule, and the zones have grown since the discs were made.
 
-What the software does with it: **it plans around class 5** (FW-0113, on a made-up map: 3.4 km around a street of 1.2 km, 2.1 km over it when it is class 4). Run in the emulator, no claim: it draws class 5 like class 4,
-and still takes such a street when the way round is long. On CD 21462, with only the class of one street changed from 5 to 4 by a patch:
+What the software does with it: **it plans around class 5** (FW-0113, on a made-up map: 3.4 km around a street of 1.2 km, 2.1 km over it when it is class 4). It draws class 5 like class 4 (FW-0114),
+and, run in the emulator, no claim, still takes such a street when the way round is long. On CD 21462, with only the class of one street changed from 5 to 4 by a patch:
 
 | Street | Trip | Class 5, as on the CD | Class 4 |
 |---|---|---|---|
@@ -110,7 +163,7 @@ The speed byte alone changed no route in seven tries.
 `carin/osm/pois.py` picks the objects, `carin/serializer/poi.py` writes them. Which tags make which category is data: **`carin/osm/poi_categories.toml`**. To change it, copy the file, edit the copy
 and build with `--poi-table my_categories.toml`; it replaces the table. Every category has a switch (`on`), its tags, a name for objects without one and, where wanted, a single brand; the comments in the file explain the keys, and a misspelt
 key is an error. **The query fetches only what the shipped table needs:** a tag or value that is new in the copy has to be added to the block "points of interest" of `tools/build_osm_disc.overpassql` too, and
-the extract fetched again, else the category stays empty or has gaps without a word. The table is read with Python 3.11 or newer; the rest of the repository, and this tool with `--without pois`, need 3.9. Only the category codes of the 2013/14 CDs can be used, because the software has their names, groups and symbols, not the disc. `--without pois` leaves all of them out, and the image is then the same, byte for byte, as before there were any.
+the extract fetched again, else the category stays empty or has gaps without a word. The table is read with Python 3.11 or newer; the rest of the repository, and this tool with `--without pois`, need 3.9. Only the category codes of the 2013/14 CDs can be used, because the software has their names, groups and symbols, not the disc. `--without pois` leaves all of them out.
 
 | Part | On the disc |
 |---|---|
@@ -124,7 +177,8 @@ the extract fetched again, else the category stays empty or has gaps without a w
 Rules: a point needs a name, or its category a default one, which gets the street behind it ("CAR PARK RED HILL"). It goes to the nearest street, at most 300 m away, or to that of its address when this is at most 75 m farther away, and is written 2 m
 beside that street, not on the building. A large ground goes to the street from which a road or drive leads in. Town and district are those of the street; a house number is stored only with the street of its address. An object mapped twice
 counts once: two objects within 60 m with the same name and not of two brands, or one inside the other whose name is a part of the other's; the tool lists them. A town centre (48) needs five shops, restaurants, banks or the like within 400 m and is at least 1,200 m from the next.
-Of the car dealers only those of BMW are taken, because the software calls the category "BMW SERVICE".
+Car dealers and garages of all makes are in category 11, those for motorcycles in 59, each with its brand, as on the CDs: the map is not for one make only. Without a `brand` tag a make in the name counts, unless a road is called so ("Ford Road Garage"); "Old Ford Motors" is taken for a Ford garage, also when Old Ford is the place. **V32 calls these categories "BMW SERVICE" and "BMW MOTORCYCLE SERVICE" and lists only the brand BMW in 11** (run in the emulator,
+no claim: three entries around the car, of 52 on the test map; CHISLEHURST, where none is of BMW, does not offer the category). `only_brand = "BMW"` in the table leaves the others out.
 
 **Limits of a city.** All points of one name in the list of a town share one block of 16 KB, some 200 to 290 of them; the last ones of the list are left out. So do the categories and brands of one town, some 500 brands with 18 letters each; the points of the
 rarest brands are then stored without their brand. And so do the points of the smallest tile, some 580; the last ones of each category are left out. The tool names the town in each case. This was tried with made-up extracts in the builder and the checker, not in the emulator.
@@ -132,26 +186,132 @@ The checker reports a category that has less than three quarters of its objects 
 
 With points of interest, a road that is far from all others and came into the extract only as a part of a park, a site or a historic route is left out and counted; other roads never are.
 
-The test map has 1,874 points in 36 categories. In the same box, CD 21462 has 1,573. Numbers are CD 21462 / this map:
+The test map has 1,926 points in 37 categories. In the same box, CD 21462 has 1,573. Numbers are CD 21462 / this map:
 
 | | Categories |
 |---|---|
 | As many or more | restaurants 345 / 512, shopping 67 / 191, parks 26 / 137, churches 68 / 109, entertainment 71 / 101, sports centres 31 / 69, parking 30 / 52, business addresses 25 / 41, monuments 3 / 36, community centres 6 / 31, post offices 12 / 21, city centres 16 / 21, libraries 11 / 16, railway stations 15 / 15, golf 9 / 10, theatres 4 / 5, hospitals 2 / 4, museums 1 / 4, town halls 1 / 4, cinemas 1 / 3, law courts 1 / 2, park and ride 1 / 1 |
-| Fewer | medical assistance 363 / 172, colleges and schools 149 / 146, cash dispensers 90 / 45, BMW service 78 / 3 (the CD files other makes there too), chemists 54 / 53, banks 30 / 21, petrol 27 / 24, hotels 19 / 11, car rental 7 / 4, places of interest 5 / 4, police 5 / 2 |
-| Only here | convention centres 0 / 2, bus stations 0 / 1, tourist information 0 / 1 |
+| Fewer | medical assistance 363 / 172, colleges and schools 149 / 146, cash dispensers 90 / 45, BMW service 78 / 52 (all makes), chemists 54 / 53, banks 30 / 21, petrol 27 / 24, hotels 19 / 11, car rental 7 / 4, places of interest 5 / 4, police 5 / 2 |
+| Only here | BMW motorcycle service 0 / 3, convention centres 0 / 2, bus stations 0 / 1, tourist information 0 / 1 |
 
 The counts say nothing about quality: OSM lists cafes and corner shops that the CD leaves out, and the CD has a telephone number for 88 % of its points.
 
 **Speed cameras are left out.** The software has no such category. OSM's cameras could be filed under 28, the switch is in the table (`on = false`), but V32 calls that category "MILITARY BASE", shows a tank on the map and
 only after that list was opened, and says nothing when the car passes such a point (FW-0112, run in the emulator). OSM also knows only a part of the cameras: 14 in this extract.
 
+### 3.3 Pedestrian streets
+
+How the official discs store them, measured under the 29.4 km of `highway=pedestrian` lines of today's OSM in nine places (Bromley, Eltham, the rest of the test map, Lewisham with Catford, Greenwich with Woolwich,
+Swanley, Norwich, Reading, Leeds):
+
+| | CD 21462 | DVD 21729 |
+|---|---|---|
+| on the disc at all | 74 % | 80 % |
+| class 6, closed in both directions, the commonest form: subtype 5 (`+0x10` = `0x56`) with speed byte `0x82` | 27 % | 34 % |
+| the same with subtype 6 (`0x66`), speed byte `0x82` | 13 % | 12 % |
+| subtype 6, speed byte `0x85`, such as the High Street of Bromley | 2 % | 3 % |
+
+The rest of what is there are mostly ordinary or private streets that cars may use. Under a pedestrian street that has the same name on CD 21462, 3.8 of 6.7 km are subtype 6 and the rest 5; where OSM has no name nearly all is 5. Named ones are in the lists of
+streets: every run of such a street in six of the places has its link in `0x0E` (467 runs). House numbers are on 68 % of the km of subtype 6 with `0x82`, and on 9 % of those of subtype 5.
+
+What the software does with them, run in the emulator on CD 21462, no claim; "open" is the same disc with the pedestrian part of Bromley's High Street patched to an ordinary street of class 4:
+
+| | As on the CD | Open |
+|---|---|---|
+| On the map | a thin grey line at 100 to 500 m, nothing from 1 km up; subtypes 5 and 6 look the same | brown, as a local street |
+| From 51.40055,0.01690 to HIGH STREET 240, at the other end of the pedestrian part | 1.7 km around it | 0.9 km through it |
+| The same with only the direction bits open, or only the class changed to 4 | 1.7 km | |
+| To HIGH STREET 120, in the pedestrian part | 5.2 km, the route is drawn into the street up to the house | 5.2 km |
+
+So this map has them as class 6, closed in both directions, speed byte `0x82`, form 12, with subtype 6 where they have a name and 5 where they have none (`WALKWAYS` in `graph.py`, where another kind of way, such as footways, would be one more row).
+
+- They are added when all decisions about the roads for cars are made, so the class of a road, private streets, barriers and turn restrictions do not depend on them. A road for cars is cut where one joins it, no more; the checker compares which streets for cars
+  hang together with the input.
+- Tags about cars do not matter: also where deliveries or residents may drive in, no route leads through. Private ones are left out (6 around Kidbrooke), and those that join no road of the map: 2 of 11 on the test map, 16 of 107 around Kidbrooke.
+- Squares (`area=yes`) are left out, 28 on the test map and 71 around Kidbrooke; the tool counts what it leaves out. The discs have no form for them; what lies under their outlines there are the streets and paths along and across them.
+- The centre of a town, and its ring on the map, stands on one only where there is no other street. On CD 21462 that is so for 15 of 26,692 rings, all on small islands such as Sark and the Isles of Scilly.
+
+On the test map they are 0.6 km, around Kidbrooke 6.9 km, at junction 3 of the M25 0.5 km. Run in the emulator, a route from 51.4115,0.0700 to HIGH STREET 120 in BROMLEY has 5.3 km and one to HALIFAX 5.4 km (CD 21462: 5.2 and 5.4 km), both end in the pedestrian part, and on a drive there
+the software says the same words as with that CD. The way to number 240 stays 1.7 km.
+
+### 3.4 The ground
+
+`osm/ground.py` makes the six scale layers, `osm/greens.py` chooses the parks. Roads are lines of `0x16` too, and the software draws those of class 0 and 1 from there even at 100 to 500 m, and not from the street tiles (FW-0116). So the roundabouts of these classes have to be in `0x16`;
+without them junction 3 of the M25 and the Yorkshire Grey junction in Eltham had no ring. Roundabouts of the other classes are only in the street tiles. Every other road of class 0 to 2 is a line of `0x16` and `0x15`, also one without a road number: on CD 21462 about a third of the
+lines of the kind "other road" on `0x15` have none. Without these the A222 had a gap south of Sidcup at 2 and 5 km.
+
+An estate or a hospital is a "site"; one that is also tagged as built-up land of the same shape is written as a site only, because the software drew the town on top of it.
+
+**Smallest areas.** Each area is measured by itself, with two exceptions: estates and other sites at most 10 m apart are measured together against the 10,000 m² of the table, and on the far layers a river or lake that OSM has in pieces counts as one water. The tool prints how many sites and waters are left out. The far layers have limits near the smallest area on the official discs (counted on CD 21462 and DVD 21729, 50.8 to 53.6 N, 3 W to 1.2 E; the table is in `ground.py`; GEO-0049 has the smallest green areas and sites of the whole discs, which are 1.55 km² and more for green on `0x15`, 1.98 on `0x1C`):
+
+| Layer | Scales | Green | Water | Built-up | Sites |
+|---|---|---|---|---|---|
+| `0x16` | up to 1 km | see below | 300 m² (`--pond`) | 5,000 m² | 2,500 m², 10,000 in built-up land |
+| `0x15` | 2, 5 km | 1.66 km² | 0.17 | 0.23 | 0.38 |
+| `0x1C` | 10 km | 2.3 km² | 1.8 | 1.2 | 1.9 |
+
+So the map of Chislehurst has no green at 2 km, as on both discs. On `0x15` and `0x1C` built-up land covers a park or wood that is left out for its size and lies in or beside it, as on the discs: one of at least 15,000 m² (25,000 on `0x1C`) whose outline is for half its length
+within 100 m of a built-up area at least 30 times as large; enclosed fields smaller than the smallest green of the layer go too. Compared with CD 21462, 91 % of the box of the test map then has the same kind of ground on `0x15` (76 % without this rule); at the M25 it is 84 % (87 %), because the small towns there come out larger.
+
+**Green areas on `0x16`.** OSM maps every clump of trees; the discs have few small areas, and those stand alone. Which ones cannot be told from the tags, so the rules give about as many, not the same ones:
+
+- wood, park, nature reserve, common, village green, meadow and heath are green; gardens and grass only with a name. A name counts from 20,000 m² (`NAMED_FROM`), for the text on the map and for the rules that follow;
+- areas without such a name that are at most 10 m apart are one area; strips, bays and holes narrower than 15 m or smaller than 5,000 m² go;
+- then the smallest size: 300 m² for parks, commons and village greens, 1,000 m² for woods in town and for named grass, 2,500 m² for woods elsewhere, 5,000 m² inside a golf course or another ground;
+- a small area must be 40 m from every larger one; a park must only not touch it, and one inside a golf course or ground is exempt;
+- **an area of 10,000 m² or more in OSM is always drawn.** It is measured before its strips are cut;
+- woods and meadows without a name along a motorway and inside its junctions are left out below 10,000 m².
+
+`--small-parks few` draws nothing under 2,500 m², `all` everything from 500 m² (parks from 300) wherever it lies. `--meadows named` leaves meadows and heaths without a name grey. Green areas on `0x16` in the boxes of 3.1, by m²; "before" is the map before these rules:
+
+| Area | | under 1,000 | 2,500 | 5,000 | 10,000 | 50,000 | more | all |
+|---|---|---|---|---|---|---|---|---|
+| Chislehurst | CD 21462 | 11 | 29 | 36 | 28 | 49 | 55 | 208 |
+| | DVD 21729 | 9 | 28 | 35 | 28 | 49 | 57 | 206 |
+| | before | 114 | 157 | 106 | 113 | 185 | 78 | 753 |
+| | this map | 11 | 31 | 36 | 44 | 83 | 77 | 282 |
+| Kidbrooke | CD 21462 | 2 | 14 | 12 | 6 | 8 | 11 | 53 |
+| | DVD 21729 | 1 | 14 | 12 | 5 | 8 | 12 | 52 |
+| | before | 45 | 40 | 24 | 20 | 20 | 14 | 163 |
+| | this map | 4 | 9 | 9 | 10 | 13 | 15 | 60 |
+| M25 junction 3 | both discs | | | | | | | 0 |
+| | before | 11 | 19 | 38 | 46 | 54 | 20 | 188 |
+| | this map | | 5 | 5 | 8 | 17 | 19 | 54 |
+
+What remains at the M25 are the woods and meadows in the fields around the junction, which the discs do not have at all, and two pieces of roadside planting of about 14,000 m².
+
+### 3.5 Fewer points
+
+OSM has a point every 10 m of road, the discs one every 30 to 38 m. Three options say by how many metres a line can move for having fewer; 0 switches each off:
+
+| Option | Default | What it is about |
+|---|---|---|
+| `--road-tolerance` | 2 m, roundabouts at most 1 m | the shape of the streets (`osm/thin.py`). 0: every point of OSM |
+| `--area-tolerance` | 10 m, more on the far layers | outlines of areas. 0: the thinning by grid steps of the first maps |
+| `--outline-tolerance` | that of areas | the same for parks, woods and meadows |
+
+What does not move: junctions, points on tile edges, the cuts at house numbers, and with them turn bans and closed passages. Length and direction bytes of a street are those of the full line, and the coarse level `0x03` is made from it. A point of interest stays on its side of the road,
+no two roads cross that did not, a river crosses the same streets as before, and on `0x16` the bank of a water does not move over a street beside it. Where that would break, the piece is thinned less. Built with tolerance 0 and 2, the test map had the same segments, nodes, bans, house numbers, points of interest and lengths (compared record by record).
+
+| Test map | CD 21462 | DVD 21729 | before | this map |
+|---|---|---|---|---|
+| shape points per km of road | 6.9 | 10.0 | 33.8 | 7.8 |
+| median distance between points | 37.7 m | 29.9 m | 10.5 m | 26.4 m |
+| shape points per km of roundabout | 38 | 43 | 176 | 62 |
+| image, bytes | | | 2,056,192 | 1,859,584 |
+
+Around Kidbrooke it is 7.4 points per km (37.5 before), at the M25 8.5 (29.8). The checker takes `--road-tolerance` and `--area-tolerance`, follows every segment along its road in OSM and reports a point that lies farther away. Of the large areas it also follows the outlines in OSM and reports when more than 3 % of them have moved by more than the tolerance.
+
+**The look of the first maps** comes back with `--road-tolerance 0 --old-ground`. The checker has no option for `--old-ground`: it reports faults for all that the rules of 3.4 changed. For the made-up maps of section 4.1 this gives the bytes of before (`tests/test_osm_disc_check.py`). For a map from OSM it does not quite: slip roads and the reading of speed limits (3.1) have no such option, from 1 km up roads of class 3 come back only where there is ground,
+pedestrian streets go with `--without pedestrian`, and the garages of all makes with a changed table (`only_brand = "BMW"`).
+
 ## 4. What the software does with it
 
 ### 4.1 Claims
 
 The checks build discs of their own from made-up maps in the North Sea with the same code and donor (`evidence/checks/osm_disc.py`; FW-0089 mostly uses original
-discs). FW-0090 to FW-0095 are about 13 roads and nothing else, FW-0096 to FW-0113 about the maps of `evidence/checks/invented_map.py`: one with ground, two towns, house
-numbers and a street for every rule about driving, the same with points of interest and a slow road, and two long ones. For a rule the check compares the length of the route with that on the same map without the rule.
+discs). FW-0090 to FW-0095 are about 13 roads and nothing else, FW-0096 to FW-0116 about the maps of `evidence/checks/invented_map.py`: one with ground, two towns, house
+numbers and a street for every rule about driving, the same with points of interest and a slow road, two long ones, and one road whose class is changed from disc to disc. For a rule the check compares the length of the route with that on the same map without the rule.
 
 | Fact | Claim |
 |---|---|
@@ -180,6 +340,9 @@ numbers and a street for every rule about driving, the same with points of inter
 | Unasked the map shows only the rings of category 48, from 100 to 500 m; the symbols of a category come after its list was opened. **When there are rings and 48 is not listed in `0x07`, no symbol of any category is drawn from 100 to 500 m** | FW-0111 |
 | Category 28 is "MILITARY BASE", not speed cameras: a symbol only after its list was opened, no words on the way past | FW-0112 |
 | Road class 5 is planned around: 3.4 instead of 2.1 km | FW-0113 |
+| The colour and width of a road at 100 to 500 m follow its class (3.1) | FW-0114 |
+| At 1, 2 and 5 km the roads are the lines of `0x16` and `0x15`, in the look of their category; the class of the street does not matter | FW-0115 |
+| **Roads and roundabouts of class 0 and 1 are missing at 100 to 500 m when `0x16` has no line for them**; class 2 and lower come from the street tiles | FW-0116 |
 
 `evidence run --only FW-0089` runs one of them (`evidence/README.md`); the commands are in `evidence/claims/firmware.toml`. When a map gets new
 block types, `evidence/checks/osm_disc.py` ends with an error (code 3) until its `TYPES`, `expected_types` and the claims fit again.
@@ -188,8 +351,8 @@ block types, `evidence/checks/osm_disc.py` ends with an error (code 3) until its
 
 `IMG` is the test map, `ROUTE` is `tools/unit_emulator/drive_route.py IMG --country "UNITED KINGDOM"`. The commands need what the
 [README of the emulator](../../tools/unit_emulator/README.md) lists. **Always give `--pos`:** the default position lies outside this map. No run had a processor exception.
-**Repeated on the map as it is today**, with class 5 and points of interest: accepted and drawn, OLD FARM AVENUE 222, FARRINGTON PLACE, BARHAM ROAD, HAINAULT STREET and HAYES GARDEN, all with the same distances. HIGH STREET in all four places, SIDCUP without
-a street, HADLOW ROAD, ALBYFIELD and number 999 were repeated on the map before its last change, which touched points of interest only. All other rows, the discs built with `--without`, the small tiles and the comparison without `0x03` are from the map before class 5 and the points.
+**Repeated on the map as it is today**, with the same results: accepted and drawn, also with the car outside; OLD FARM AVENUE 222 and 999, FARRINGTON PLACE, BARHAM ROAD, HAINAULT STREET, HAYES GARDEN, HADLOW ROAD, ALBYFIELD, SIDCUP without a street, and HIGH STREET in all four places. Of eighteen trips that
+were run on the map before and after the rules of 3.1 to 3.5, two changed: MERLIN ROAD NORTH in WELLING from 7.4 to 7.7 km, and HIGH STREET 120 in BROMLEY, now in the pedestrian part, from 5.7 to 5.3. All other rows, the discs built with `--without`, the small tiles and the comparison without `0x03` are from older states of the map.
 The extract is not in the repository, so none of this is a check; where a claim of 4.1 says the same about a made-up map, that is the proof.
 
 | Seen | Command |
@@ -207,6 +370,7 @@ The extract is not in the repository, so none of this is a check; where a claim 
 | Closed gate in Reventlow Road: 0.6 km to HAINAULT STREET, 0.3 km with `--without barriers` | `ROUTE --pos 51.4398,0.0722 --town LONDON --street "HAINAULT STREET"` |
 | Private streets are no way through: 2.4 km to ALBYFIELD, 1.5 km with `--without barriers`. They can be reached: a drive ended in QUEENBOROUGH GARDENS. Five drives to CAMDEN CLOSE did not get to the end of their track: the simulated car circled at a sharp bend of it, so they say nothing about that street; the route to it is shown | `ROUTE --pos 51.40404,0.04317 --town BROMLEY --street ALBYFIELD` |
 | Long routes: 26 trips over 5 to 12 km in a straight line all get a route; the longest is 17 km, from the north-east corner to HAYES GARDEN | `ROUTE --pos 51.45718,0.13602 --town BROMLEY --street "HAYES GARDEN"` |
+| Roundabouts of class 0 and 1 on the two other maps: a drive of 3.7 km from the A20 over junction 3 of the M25 to ST GEORGES ROAD in SWANLEY, and one of 1.6 km over the Yorkshire Grey roundabout to YOLANDE GARDENS in LONDON, both to the end. The road line names SWANLEY INTERCHA(NGE) and YORKSHIRE GREY RO(UNDABOUT) on the way; the ring of the junction is drawn from 100 m to 1 km | `tools/unit_emulator/drive_route.py M25.iso --country "UNITED KINGDOM" --town SWANLEY --street "ST GEORGES ROAD" --track FILE --streets --speech --speed 50`; the other alike |
 | Drive over 11 km with the voice into THE OAKS: the road line names the streets of the way and THE OAKS at the end, roundabouts are drawn, 16 announcements were given. What they say was not checked | `ROUTE --town BROMLEY --street "THE OAKS" --speech --streets --speed 50 --track FILE --expect result=driven --expect traps=0` |
 
 The full map in street tiles of a quarter of the usual size (65,536 x 32,768 CARIN units), as a map with dense streets gets them, is accepted and drawn too;
@@ -221,12 +385,11 @@ of four copies of the area side by side, trips of 22 to 39 km got a route line a
 What the software does with points of interest in general is FW-0107 to FW-0112 (4.1), on a made-up map. This is what was seen on the map of Chislehurst.
 
 `POI` is `tools/unit_emulator/poi_route.py IMG --pos 51.417,0.075`. In the unit's menus: Destination input, Information, General Destinations, then "Info on location" (nearest to the car), "Info on destination" (by town) or
-"Country information". No run had a processor exception. The petrol stations with the route to HARVEST ENERGY, QUEEN MARY'S HOSPITAL and the drive of 1.8 km were repeated on the map as it is today; the other rows are from the map before its last change,
-which moved 21 points to a nearer street, separated two pharmacies and took 42 house numbers of other streets away.
+"Country information". No run had a processor exception. The offered categories, the list of petrol stations with the route to HARVEST ENERGY, QUEEN MARY'S HOSPITAL and the BMW service were repeated on the map as it is today; the other rows are from older states of the map.
 
 | Seen | Command |
 |---|---|
-| Around the car 7 groups with 38 entries are offered: the 36 categories, two of them in two groups. In SIDCUP and CHISLEHURST 7 groups with fewer categories, for the country one group with three | `POI`; `POI --from destination --town SIDCUP --country "UNITED KINGDOM"`; `POI --from country --town CHISLEHURST --country "UNITED KINGDOM"` |
+| Around the car 7 groups with 39 entries are offered: the 37 categories, two of them in two groups. In SIDCUP and CHISLEHURST 7 groups with fewer categories, for the country one group with three | `POI`; `POI --from destination --town SIDCUP --country "UNITED KINGDOM"`; `POI --from country --town CHISLEHURST --country "UNITED KINGDOM"` |
 | The nearest petrol stations come in the order of distance: BP 1.1 km, HARVEST ENERGY 1.7, SHELL 2.2 | `POI --category "PETROL STATIONS" --list 5` |
 | Routes: petrol 3.9 km, car park 1.3, station 5.3, BMW service 5.1 | `POI --category "PETROL STATIONS" --pick "HARVEST ENERGY" --route`; the others alike |
 | By town 3.2 km to QUEEN MARY'S HOSPITAL; by the speller 6.4 km to NANDO'S in BROMLEY; from the country list 5.4 km to ELTHAM PALACE | `POI --from destination --town BROMLEY --country "UNITED KINGDOM" --category RESTAURANTS --spell --pick "NANDO'S" --route` |
@@ -242,17 +405,21 @@ which moved 21 points to a nearer street, separated two pharmacies and took 42 h
 
 - **Outside the map there is nothing.** At 5 km the whole map is a patch in an empty country, from 10 km up a speck with the A20. The map square reaches 5.2 km beyond
   the roads, and some place names (GREENWICH, KESTON, HALSTEAD) stand there on bare ground.
-- The ground is more broken up than on CD 21462: at 1 and 2 km grey gaps between the areas where that CD has solid built-up land. South-east of
-  Chislehurst station several parallel tracks remain. Labels are cut off at the edge of the picture or stand under the car symbol, as on that CD; some shields and street names that it shows are absent.
+- The ground is more broken up than on CD 21462: at 1 km grey gaps between the areas where that CD has solid built-up land; at 2 km few are left. Around small towns in the country the built-up
+  land at 2 to 10 km is larger than on that CD. South-east of Chislehurst station several parallel tracks remain. Labels are cut off at the edge of the picture or stand under the car symbol, as on that CD; some shields and street names that it shows are absent.
+- Farmland and other open ground inside the town is grey from 100 to 500 m, such as the fields at Kemnal, Hawkwood and Frognal; both discs give it the colour of the town.
+- A few green areas that lie beside a larger one or are narrow are lost with the rules of 3.4, such as those at 51.40866,0.04846 (8,342 m²), 51.43384,0.10604 (6,416) and 51.40852,0.01164 (3,657).
+- Shopping centres are no ground of their own; on both discs The Glades in Bromley and Leegate in Lee are.
 - 25 streets are not joined to the rest; 24 of them lie at the edge of the box. The unit lists them and calculates a route (FW-0095), but no road of this map
   leads to them. Where such a route ends was not looked at.
 - House numbers: two entries of three offer junctions only. There are no letters ("12A").
 - Points of interest: names, categories and gaps are those of OSM. It tags a medical centre with dialysis beds as a hospital and an independent garage as a BMW dealer; a large ground has one position, at a street beside it; most points have no telephone number.
-- **A point of interest stands at a street of this map, and that can be far from the place.** Measured from the 1,853 points on the disc to the outlines of their objects: half are within 11 m, 8 % (155) are farther than 56 m, 4 % (68) farther than 100 m, 16 farther than 200 m, the worst
-  693 m, TREE CENTRE, tagged as a college, at the end of a long drive. The main case are **pedestrian streets, which are not on the map**: Bromley's High Street is one, and 15 points share the spot where the part of it for cars ends (Halifax 108 m from its place,
-  Superdrug 153 m). CD 21462 has that street as a road. Sites with private roads, such as a university campus, are the other case. A route ends at that spot too.
+- **A point of interest stands at a street of this map, and that can be far from the place.** Measured from 1,905 points on the disc to the outlines of their objects: half are within 11 m, 7 % (138) are farther than 56 m, 4 % (67) farther than 100 m, 16 farther than 200 m, the worst
+  694 m, TREE CENTRE, tagged as a college, at the end of a long drive. Shops inside a shopping centre are one case: the Superdrug of Bromley stands in one, 121 m from the High Street of its address. Sites with private roads, such as a university campus, are the other. A route ends at that spot too.
+  Without pedestrian streets it would be 157, 68 and 16 points; in the middle of Bromley 35 instead of 18 are then farther than 56 m, and 15 share one spot (Halifax 108 m from its place, now 18 m).
+- Footways and paths are not on the map. The official discs have many of them, drawn like pedestrian streets.
 - Different places can look the same in a list: 14 entries have the name, category, town and street of another one, such as two TESCO in Edgington Way or two SHELL in Sidcup Road. The lists by town show nothing else to tell them apart; the list around the car shows the distance.
-- The ring of Chislehurst stands at the OSM place node on the common, not on the High Street as on CD 21462, and that of Bromley on the dual carriageway beside the pedestrian High Street. Not every category was opened, and no symbol was watched while driving. There are no speed cameras (3.2).
+- The ring of Chislehurst stands at the OSM place node on the common, not on the High Street as on CD 21462, and that of Bromley on the dual carriageway beside the pedestrian High Street. Those of New Eltham and Kidbrooke stand on trunk roads, the A20 and the A2. Not every category was opened, and no symbol was watched while driving. There are no speed cameras (3.2).
 - Restrictions for certain hours, signposts, lanes and traffic message references. **So a route may still contain a turn that is forbidden at that hour.**
 - Of the 60 bans about ten were seen to change a route, among them bans over a road in between. The others are on the disc, as the checker says, and were not tried one by one.
   **Three forbid turning back into the same road (`no_u_turn` with one way as `from` and `to`). Two of these were tried and changed neither route nor arrow.** The car stood on that
