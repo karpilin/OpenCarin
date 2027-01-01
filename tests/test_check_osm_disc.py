@@ -857,9 +857,34 @@ SOUND = {
     "two roads under 1 m apart at a sharp fork": (
         {1: (1930, 441), 2: (2055.1, 434.6), 3: (1730, 471.2), 5: (2055.4, 435.4), 6: (2253, 384.5), 7: (2253, 464.5)},
         [(k, line, PRIMARY) for k, line in enumerate([[1, 2], [1, 5], [3, 1], [2, 6], [5, 7]], 1)]),
+    "a point that rounding takes over a tile edge": (                                        # point 3, to x = 2049, and the road is cut before it
+        {1: (1976.7, 240.1), 2: (2043.8, 227.4), 3: (2047.8, 225.1), 4: (2051.1, 219.8), 5: (1900, 500), 6: (2200, 500)},
+        [(1, [1, 2], {**PRIMARY, "name": "West Court"}), (2, [5, 1], {**PRIMARY, "name": "West"}), (3, [4, 6], {**PRIMARY, "name": "East"}),
+         (4, [2, 3, 4], {**PRIMARY, "name": "Long Court"})]),
+    "the one-way arms of a street with two points in common": (                              # 6 and 8 are one point of the grid
+        {1: (501.3, 456.6), 5: (496.3, 439), 6: (497.3, 436.1), 7: (498.9, 433.8), 8: (496.6, 436), 9: (493, 438), 12: (475.8, 443.8), 13: (543.4, 386)},
+        [(k, line, {**PRIMARY, "name": name, "oneway": oneway}) for k, (line, name, oneway) in enumerate(
+            (([1, 5, 6, 7], "Long Road", "yes"), ([7, 8, 9, 12], "Long Road", "yes"), ([7, 13], "Long Road", "no"), ([1, 12], "North", "no")), 1)]),
+    "a service road that joins two streets and has a line shorter than a grid step": (
+        {1: (100, 500), 2: (281.2, 484.7), 3: (283.6, 485.6), 4: (284.4, 485.7), 5: (289.7, 486.3), 6: (500, 486), 7: (500, 800), 8: (100, 800)},
+        [(1, [1, 2], {**PRIMARY, "name": "Car Park"}), (2, [2, 3, 4, 5], {"highway": "service"}), (3, [5, 6], {**PRIMARY, "name": "East"}),
+         (4, [6, 7], {**PRIMARY, "name": "East"}), (5, [1, 8], {**PRIMARY, "name": "Car Park"})]),
+    "a service road that starts with a line shorter than a grid step at the end of another": (
+        {1: (100, 500), 2: (300, 500), 3: (400, 500), 4: (400.3, 500.1), 5: (500, 500), 6: (700, 500)},
+        [(1, [1, 2], {**PRIMARY, "name": "West"}), (2, [2, 3], {"highway": "service"}), (3, [3, 4, 5], {"highway": "service"}), (4, [5, 6], {**PRIMARY, "name": "East"})]),
     "two ways over the same two nodes": ({1: (1830, 483), 2: (2508, 723.2), 3: (1630, 432.2), 4: (2598, 725.1)},
                                          [(k, line, PRIMARY) for k, line in enumerate([[1, 2], [1, 2], [3, 1], [2, 4]], 1)]),
 }
+
+
+def test_a_winding_street_with_many_points_gets_longer_on_the_grid(tmp_path, constants):
+    """1.8 km with a point every 3 m: 18 m more, and nothing is wrong."""
+    nodes = {i: (200 + 2.6 * i, 300 + 30 * sin(i / 9)) for i in range(1, 501)}
+    path, osm = built_image(tmp_path, elements(nodes, [(1, list(nodes), {"highway": "residential", "name": "Long Road"})]), constants)
+    faults = lambda: [f.text for f in check_image(path, read_osm(osm)).faults if "'long road'" in f.text]
+    assert faults() == []
+    osm.write_text(json.dumps({"elements": elements(nodes, [(1, list(nodes)[:470], {"highway": "residential", "name": "Long Road"})])}), encoding="utf-8")
+    assert any("m on the disc" in text for text in faults())                              # 100 m more than in the input
 
 
 @pytest.mark.parametrize("name", SOUND)
@@ -1033,6 +1058,48 @@ def test_a_main_road_with_a_gap_at_2_km(tmp_path, full_data, full_osm, constants
         re.search(r"\('a3'\) is a road of class 2 without a line of layer 0x15 at", f.text) for f in faults)
 
 
+def test_a_narrow_arm_of_a_water_may_go_with_the_tolerance(tmp_path, constants):
+    """Its outline moves by less than the tolerance, and that is more than the arm is wide. Without the larger water it is drawn."""
+    pytest.importorskip("shapely")
+    points = [(400, 700), (600, 700), (600, 836), (600, 839), (600, 850), (400, 850), (747, 833.8), (747, 835.3)]
+    nodes = [{"type": "node", "id": 100 + k, "lon": lonlat(p)[0], "lat": lonlat(p)[1]} for k, p in enumerate(points)]
+    arm = [{"type": "way", "id": 91, "nodes": [102, 106, 107, 103, 102], "tags": {"natural": "water"}}]
+    pool = [{"type": "way", "id": 90, "nodes": [100, 101, 102, 103, 104, 105, 100], "tags": {"natural": "water"}}]
+    extract = elements({1: (100, 500), 2: (1100, 500)}, [(1, [1, 2], {"highway": "residential", "name": "Long Road"})]) + nodes
+    path, osm = built_image(tmp_path, extract + pool + arm, constants)
+    report = check_image(path, read_osm(osm))
+    assert not report.faults and "narrow arms of larger areas of the input that are not drawn: 1" in report.facts
+    path, osm = built_image(tmp_path, extract + arm, constants)
+    report = check_image(path, read_osm(osm))
+    assert not report.faults and not any("narrow arms" in fact for fact in report.facts)
+
+
+@pytest.mark.parametrize("corners, drawn", [(((600.8, 703.8), (617, 705.9), (620.7, 719.3), (596.6, 719)), False),
+                                            (((600.8, 703.8), (617, 705.9), (620.7, 720.3), (596.6, 720)), True)], ids=["299 m2", "319 m2"])
+def test_a_pond_of_nearly_the_least_size(tmp_path, constants, corners, drawn):
+    """In rows of 2.6 m the first has 320 m2, and the builder draws none under 300."""
+    pytest.importorskip("shapely")
+    extract = elements({1: (100, 500), 2: (1100, 500)}, [(1, [1, 2], {"highway": "residential", "name": "Long Road"})])
+    for i, line, tags in ((100, corners, {"natural": "water"}), (200, ((200, 200), (900, 200), (900, 400), (200, 400)), {"leisure": "park"})):
+        extract += [{"type": "node", "id": i + k, "lon": lonlat(p)[0], "lat": lonlat(p)[1]} for k, p in enumerate(line)]
+        extract.append({"type": "way", "id": i, "nodes": [i, i + 1, i + 2, i + 3, i], "tags": tags})
+    path, osm = built_image(tmp_path, extract, constants)
+    report = check_image(path, read_osm(osm))
+    assert not report.faults and any(f"on the map: 1 wood or park{', 1 water' if drawn else ''}" == fact[-len(f"on the map: 1 wood or park{', 1 water' if drawn else ''}"):]
+                                     for fact in report.facts), report.facts
+
+
+@pytest.mark.parametrize("over, faults", [(0, 0), (20, 0), (200, 1)])
+def test_the_line_of_a_main_road_where_the_road_leaves_the_tiles(over, faults):
+    """The road goes out of the tile at its upper edge, its line on the map runs on a little lower, and for `over` steps on the tile."""
+    step = lambda x, y: (64 * x, 64 * y)
+    road = SimpleNamespace(points=(step(10, 900), step(1000, 1023)), road_class=1, junction=0)
+    disc = SimpleNamespace(tiles={1: SimpleNamespace(segments=[road])}, index=checker.TileIndex({1: SimpleNamespace(box=(*step(0, 0), *step(2048, 1024)))}),
+                           road_lines={checker.CLOSE: [], checker.NEXT: [(0x69, [step(10, 900), step(1000 + over, 1020)])]}, of_type=lambda layer: [], r=checker.Report())
+    checker.Disc._main_road_lines(disc)
+    assert len(disc.r.faults) == faults
+
+
 def test_rows():
     def square(x, y, n):
         corners = [(x, y), (x + n, y), (x + n, y + n), (x, y + n)]
@@ -1110,6 +1177,66 @@ def test_a_full_street_record_is_no_fault(tmp_path, full_data, constants, monkey
     monkeypatch.setattr(checker.Disc, "_full", lambda *a: True)
     report = check_image(path)
     assert not report.faults and any("have no link, its record is full" in fact for fact in report.facts)
+
+
+def numbered_node(i, number, at, street=None):
+    tags = {"addr:housenumber": str(number), **({"addr:street": street} if street else {})}
+    return {"type": "node", "id": i, "lon": lonlat(at)[0], "lat": lonlat(at)[1], "tags": tags}
+
+
+def test_numbers_between_two_houses_whose_street_only_a_relation_tells(tmp_path, constants):
+    extract = elements({1: (100, 500), 2: (1100, 500)}, [(1, [1, 2], {"highway": "residential", "name": "Long Road"})])
+    extract += [numbered_node(3, 1, (110, 510)), numbered_node(4, 51, (1090, 510)), {"type": "way", "id": 5, "nodes": [3, 4], "tags": {"addr:interpolation": "odd"}},
+                {"type": "relation", "id": 6, "tags": {"type": "associatedStreet", "name": "Long Road"},
+                 "members": [{"type": "node", "ref": i, "role": "house"} for i in (3, 4)]}]
+    path, osm = built_image(tmp_path, extract, constants)
+    report = check_image(path, read_osm(osm))
+    assert not report.faults and any("house numbers: 1 blocks 0x04, 8 segments" in fact or "house numbers: 1 blocks 0x04, 9 segments" in fact for fact in report.facts), report.facts
+
+
+@pytest.mark.parametrize("third, stray", [(149.8, True), (150.3, True), (152.0, False)])
+def test_a_neighbour_at_the_very_end_of_the_reach(third, stray):
+    """Builder and checker measure at two latitudes, so one can see a third neighbour where the other sees only two."""
+    extract = checker.Extract.__new__(checker.Extract)
+    houses = [(SimpleNamespace(numbers=(n,)), (x, 0.0)) for n, x in ((10, 0.0), (114, 90.0), (118, 110.0), (126, third))]
+    assert extract._stray(10, (0.0, 0.0), houses) == stray
+
+
+def test_houses_that_do_not_say_which_way_the_numbers_run(tmp_path, constants):
+    """Around the end of a street the numbers say on which side a house is, and its place does not. And where most numbers of a row were counted out
+    between two houses, the few others say nothing."""
+    close = elements({1: (100, 400), 2: (700, 400), 3: (700, 405), 4: (676, 403)},
+                     [(1, [1, 2], {"highway": "residential", "name": "Long Road"}), (2, [2, 3, 4], {"highway": "residential", "name": "Short Close"})])
+    close += [numbered_node(50 + k, 26 + k, at, "Short Close") for k, at in enumerate(((679, 397), (664, 401), (671, 401), (709, 405), (661, 411)))]
+    row = elements({1: (100, 500), 2: (300, 500), 3: (500, 500), 4: (700, 500), 5: (300, 700), 6: (500, 700)},
+                   [(1, [1, 2, 3, 4], {"highway": "residential", "name": "Long Road"}), (2, [2, 5], {"highway": "residential", "name": "Side Road"}),
+                    (3, [3, 6], {"highway": "residential", "name": "Side Road"})])
+    row += [numbered_node(50 + k, n, at, "Long Road") for k, (n, at) in enumerate(((2, (110, 490)), (32, (690, 490)), (18, (444, 474)), (14, (459, 485))))]
+    row.append({"type": "way", "id": 60, "nodes": [50, 51], "tags": {"addr:interpolation": "even"}})
+    for extract in (close, row):
+        path, osm = built_image(tmp_path, extract, constants)
+        assert check_image(path, read_osm(osm)).faults == []
+
+
+def test_an_open_gate_beside_a_bollard_that_is_the_same_point_of_the_disc(tmp_path, constants):
+    nodes = {1: (100, 500), 2: (300, 500), 3: (300.4, 500.2), 4: (500, 500), 5: (300, 900)}
+    extract = elements(nodes, [(1, [1, 2, 3, 4], {"highway": "residential", "name": "Long Road"}), (2, [1, 5, 4], {"highway": "residential", "name": "Other"})])
+
+    def faults(gate, post):
+        for e in extract:
+            if e["type"] == "node":
+                e["tags"] = {2: gate, 3: post}.get(e["id"], {})
+        path, osm = built_image(tmp_path, extract, constants)
+        return path, osm, [f.kind for f in check_image(path, read_osm(osm)).faults]
+
+    path, osm, found = faults({"barrier": "lift_gate", "access": "yes"}, {"barrier": "bollard"})
+    assert found == []
+    osm.write_text(osm.read_text(encoding="utf-8").replace('"bollard"', '"kerb"'), encoding="utf-8")      # without the bollard it is a fault
+    assert {f.kind for f in check_image(path, read_osm(osm)).faults} == {"barriers"}
+
+
+def test_a_cash_machine_that_says_so_twice():
+    assert point_categories({"amenity": "atm", "atm": "yes"}) == {30} and point_categories({"shop": "books", "atm": "yes"}) == set()
 
 
 def test_finds_numbers_that_run_the_wrong_way(tmp_path, full, full_osm):
@@ -1385,6 +1512,24 @@ def test_passes_with_points_of_interest(tmp_path, with_sights, sights_osm, capsy
     assert "12: 3 of 3, 14: 1 of 1, 37: 1 of 1, 48: 1, 57: 3 of 3" in out
 
 
+def test_a_point_at_the_far_end_of_a_long_drive(tmp_path, full_data, constants):
+    """A car park 800 m from its street, where the drive to it begins. Without that drive, or with one to another street, it is a fault."""
+    path, osm = tmp_path / "map.iso", tmp_path / "map.json"
+    path.write_bytes(image_with(full_data, constants, [(32, 14, "deep wood", (500, 84), {}, {})]))
+    places = {300: (400, -540), 301: (420, -540), 302: (420, -520), 303: (400, -520)}
+
+    def kinds(drive):
+        nodes = [{"type": "node", "id": i, "lon": lonlat(p)[0], "lat": lonlat(p)[1]} for i, p in places.items()]
+        ways = [{"type": "way", "id": 300, "nodes": [300, 301, 302, 303, 300], "tags": {"amenity": "parking", "name": "Deep Wood"}}]
+        ways += [{"type": "way", "id": 301, "nodes": drive, "tags": {"highway": "service", "service": "driveway"}}] if drive else []
+        osm.write_text(json.dumps({"elements": full_elements() + nodes + ways}), encoding="utf-8")
+        report = check_image(path, read_osm(osm), partial=True)
+        return {f.kind for f in report.faults}, any("more than 750 m from their object, where its drive meets the street: 1" in fact for fact in report.facts)
+
+    assert kinds([303, 24]) == (set(), True)                                             # 24 is on Mill Lane
+    assert kinds(None) == kinds([303, 31]) == ({"points of the input"}, False)
+
+
 def test_roads_far_away_may_be_missing_when_a_historic_route_brought_them(tmp_path, full, full_osm):
     """The disc has none of them. Without that relation, or with one of another kind, their absence is a fault."""
     path = tmp_path / "map.iso"
@@ -1582,3 +1727,32 @@ def test_tasks_shared_out_keep_their_order():
         assert checker.all_of(tasks, 4, first=(8, 2)) == [i * i for i in range(9)]
         with pytest.raises(ZeroDivisionError):
             checker.all_of([*tasks, lambda: 1 // 0], 2)
+
+
+def test_the_quick_ways_of_the_checker_find_what_looking_at_everything_finds():
+    r = random.Random(5)
+    for _ in range(60):
+        cell = checker.LeastSteps.CELL
+        lines = [tuple((r.randrange(-20, 21) * cell / 2, r.randrange(-20, 21) * cell / 2) for _ in range(2)) for _ in range(r.choice((3, 40)))]
+        index = checker.LeastSteps(lines)
+        for p in [(r.randrange(-90, 91) * cell / 8, r.randrange(-90, 91) * cell / 8) for _ in range(20)]:
+            assert index.of(p) == min(checker.steps_to_line(p, a, b) for a, b in lines)
+
+    def joined(lines, a, b):
+        seen, todo = {a}, [a]
+        while todo:
+            here = todo.pop()
+            more = {q for ends in lines for p, q in (ends, ends[::-1]) if p == here} - seen
+            seen |= more
+            todo += more
+        return b in seen
+
+    for _ in range(300):
+        lines = {i: (r.randrange(8), r.randrange(8)) for i in range(r.randrange(1, 14))}
+        assert checker.only_ways(lines) == {i for i, (a, b) in lines.items() if a != b and not joined([ends for k, ends in lines.items() if k != i], a, b)}
+
+
+def test_the_facts_about_the_classes_are_told(tmp_path, full, full_osm):
+    path = tmp_path / "map.iso"
+    path.write_bytes(full)
+    assert any(fact.startswith("tertiary roads of the input by the rule 'all'") for fact in check_image(path, read_osm(full_osm)).facts)
