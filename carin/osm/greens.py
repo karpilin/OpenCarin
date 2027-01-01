@@ -6,7 +6,7 @@ OpenStreetMap has every clump of trees as an area of its own. The CDs have few s
 of OpenStreetMap are mostly crumbs of a larger wood beside them. Which small ones the CDs have cannot be told from the tags, so
 these rules give about as many as they have, not the same ones. In this order:
 
-  kinds        wood, forest, park, nature reserve, common, village green, meadow and heath. Gardens and grass only with a name and
+  kinds        wood, forest, park, nature reserve, common, village green, meadow and heath. Gardens and grass, when no other tag makes them green, only with a name and
                not on the land of a school. Meadow and heath without a name can be switched off (`meadows`)
   verges       woods and meadows without a name along a motorway and inside its junctions are left out below ALWAYS
   names        a name counts from NAMED_FROM (`carin.osm.ground`) on, for the text on the map and for what follows. A named area that
@@ -37,6 +37,7 @@ from .shapes import Large, closed, parts, plain
 PUBLIC = (("leisure", "park"), ("leisure", "common"), ("landuse", "village_green"))
 WITH_A_NAME = (("leisure", "garden"), ("landuse", "grass"))           # green only with a name, and then public
 MEADOWS = (("landuse", "meadow"), ("natural", "heath"))
+OTHERS = (("natural", "wood"), ("landuse", "forest"), ("leisure", "nature_reserve"), ("boundary", "national_park"))
 SCHOOLS = (("amenity", "school"), ("amenity", "college"), ("amenity", "kindergarten"), ("landuse", "education"))
 
 # square metres
@@ -83,6 +84,11 @@ class Around(NamedTuple):
 
 def is_a(tags: Tags, kinds: Sequence[Tuple[str, str]]) -> bool:
     return any(tags.get(key) == value for key, value in kinds)
+
+
+def _is_grass(tags: Tags) -> bool:
+    """Grass or a garden, and by no other tag a green area as well: a common is one without a name too, whatever grows there."""
+    return is_a(tags, WITH_A_NAME) and not is_a(tags, (*PUBLIC, *MEADOWS, *OTHERS))
 
 
 def _covered(shape: BaseGeometry, by: Sequence[BaseGeometry], tree: STRtree) -> bool:
@@ -139,9 +145,9 @@ def _candidates(greens: Sequence[Patch], around: Around, limits: Limits, meadows
             continue
         if is_a(g.tags, MEADOWS) and not named and not meadows:
             reason = "a meadow without a name"
-        elif is_a(g.tags, WITH_A_NAME) and not named:
+        elif _is_grass(g.tags) and not named:
             reason = "grass or a garden without a name"
-        elif is_a(g.tags, WITH_A_NAME) and _covered(g.shape, around.schools, schools):
+        elif _is_grass(g.tags) and _covered(g.shape, around.schools, schools):
             reason = "on the land of a school"
         elif not (limits.verges or named or is_a(g.tags, PUBLIC) or g.shape.area >= ALWAYS) and (
                 motorways.has_most(g.shape)):
@@ -197,7 +203,7 @@ def choose_greens(greens: Sequence[Patch], around: Around, limits: Limits = LIMI
     kept: Set[int] = set()
     for i, g in enumerate(pieces):
         size, public, reason = g.shape.area, _public(g), None
-        if is_a(g.tags, WITH_A_NAME) and _covered(g.shape, small, islands):
+        if _is_grass(g.tags) and _covered(g.shape, small, islands):
             reason = "a traffic island"
         elif size < ALWAYS and i not in stay:
             in_site = _covered(g.shape, around.sites, sites)

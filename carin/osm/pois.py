@@ -10,7 +10,7 @@
 The rules, with the counts of CD 21462 where they come from it:
 
   category   by the tags alone, as the table says; an object can be in several.
-  position   2 m beside the street, on the side of the object. The CD has every one of its POIs so, even hospitals and parks: the
+  position   2 m beside the street, on the side of the object, or of its largest part where the middle is far from all of them. The CD has every one of its POIs so, even hospitals and parks: the
              software leads to the street and tells the side.
   street     of a small object: the one its address names, when that is hardly farther away than the nearest one; else, when it stands
              on a drive or in a car park, the street on which that comes out; else the nearest one. A private street, a road without a
@@ -317,6 +317,9 @@ class _Shape:
         self._outlines: Optional[List[Outline]] = None
         xs, ys = zip(*(p for points, _ in self.lines for p in points)) if self.lines else ((self.at[0],), (self.at[1],))
         self.box = min(xs), min(ys), max(xs), max(ys)
+        if len(self.rings) > 1 and self.distance(self.at) > SAME_PLACE:       # a school in several places, say: none of them is in the middle
+            xs, ys = zip(*max(self.rings, key=lambda ring: abs(signed_area(ring))))
+            self.at = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
         self.size = sum(abs(signed_area(r)) for r in self.rings) or (self.box[2] - self.box[0]) * (self.box[3] - self.box[1]) / 2
 
     def holds(self, p: XY) -> bool:

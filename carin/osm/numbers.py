@@ -8,7 +8,7 @@ The disc has, for each segment, a number at its start and at its end on the left
 a single house; a letter behind a number has no field. `lines` are any polylines with a street name: pieces of the road
 graph, or the pieces of a tile, so that the ranges are made for what is written. An address goes to the nearest line of the
 street it names. Between the houses nothing is filled in: run in the emulator, the V32 software takes a number that is there
-instead of one that is not.
+instead of one that is not. Only what OSM counts out itself, with `addr:interpolation`, is (`interpolated`).
 """
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ class Address(NamedTuple):
     lat: float
     text: str = ""                     # as in OSM: "12a", "12-16"
     osm: str = ""                      # "n123", "w123", "r123"
+    between: bool = False              # of no house: counted out between two of them (`interpolated`)
 
 
 class Numbers(NamedTuple):
@@ -92,7 +93,7 @@ def interpolated(osm: str, rule: str, first: Address, last: Address, points: Seq
         for (a, b), length in zip(zip(points, points[1:]), lengths):
             if left <= length and length:
                 f = left / length
-                out.append(Address(first.street, n, a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1]), str(n), osm))
+                out.append(Address(first.street, n, a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1]), str(n), osm, True))
                 break
             left -= length
     return out
@@ -124,7 +125,8 @@ def nearest_on(p: XY, points: Sequence[XY]) -> Tuple[float, float, bool]:
 
 def without_strays(points: Sequence[Tuple[XY, Address]]) -> List[Tuple[XY, Address]]:
     """The addresses of one street without those whose number is far from the numbers of their neighbours of the same parity:
-    slips of the mapper, which would stretch the range of a segment."""
+    slips of the mapper, which would stretch the range of a segment. A house stays when its number fits the other houses, also where
+    the numbers counted out between two houses are nearer and do not fit: such a row is no witness against the houses of a corner."""
     keep = []
     side = STRAY_REACH + 1                                            # of a square: no neighbour is farther away than the next one
     squares: Dict[Tuple[float, float, int], List[Tuple[XY, Address]]] = defaultdict(list)
@@ -132,15 +134,20 @@ def without_strays(points: Sequence[Tuple[XY, Address]]) -> List[Tuple[XY, Addre
         squares[q[0] // side, q[1] // side, b.number % 2].append((q, b))
     for p, a in points:
         i, j, parity = p[0] // side, p[1] // side, a.number % 2
-        near = sorted([(d, b.number) for x in (i - 1, i, i + 1) for y in (j - 1, j, j + 1) for q, b in squares.get((x, y, parity), ())
+        near = sorted([(d, b.number, b.between) for x in (i - 1, i, i + 1) for y in (j - 1, j, j + 1) for q, b in squares.get((x, y, parity), ())
                        if b is not a for d in [math.dist(p, q)] if d <= STRAY_REACH])
-        numbers = [n for _, n in near[:STRAY_NEIGHBOURS]]
-        if len(numbers) >= 3:
-            middle = median(numbers)
-            if abs(a.number - middle) > 3 * median(abs(n - middle) for n in numbers) + 20:
-                continue
+        if _stray(a.number, near) and (a.between or _stray(a.number, [n for n in near if not n[2]])):
+            continue
         keep.append((p, a))
     return keep
+
+
+def _stray(number: int, near: Sequence[Tuple[float, int, bool]]) -> bool:
+    numbers = [n for _, n, _ in near[:STRAY_NEIGHBOURS]]
+    if len(numbers) < 3:
+        return False
+    middle = median(numbers)
+    return abs(number - middle) > 3 * median(abs(n - middle) for n in numbers) + 20
 
 
 def road_lines(roads: Iterable[Road], plane: Plane) -> List[Tuple[Optional[str], List[XY]]]:

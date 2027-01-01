@@ -1,8 +1,11 @@
 """House numbers on street lines, on made-up addresses (no disc, no OSM data). Positions are metres."""
+import math
+import random
+
 import pytest
 
 from carin.osm.graph import Plane, Road
-from carin.osm.numbers import (MIXED, NO_NUMBERS, NONE, ONE_PARITY, Address, Numbers, interpolated, locate, nearest_on, number_ranges,
+from carin.osm.numbers import (STRAY_REACH, _Lines, _stray, without_strays, MIXED, NO_NUMBERS, NONE, ONE_PARITY, Address, Numbers, interpolated, locate, nearest_on, number_ranges,
                                numbered, parse_number, road_lines, spelling)
 
 SAME = lambda p: p                     # the addresses below are in metres already
@@ -24,6 +27,7 @@ def test_an_object_with_two_numbers_is_two_addresses():
 
 
 def test_interpolation_follows_the_line_in_both_directions():
+    assert all(a.between for a in interpolated("w1", "all", house(1, 0, 0), house(4, 0, 0), [(0.0, 0.0), (0.003, 0.0)], Plane(0)))
     plane, line = Plane(0), [(0.0, 0.0), (0.003, 0.0), (0.003, 0.001)]
     at = lambda *a: [(x.number, round(x.lon, 6), round(x.lat, 6)) for x in interpolated("w1", *a, line, plane)]
     assert at("odd", house(1, 0, 0), house(9, 0, 0)) == [(3, 0.001, 0), (5, 0.002, 0), (7, 0.003, 0)]
@@ -83,7 +87,42 @@ def test_how_far_a_number_may_be_from_its_neighbours(number, stays):
     assert (number in {f.address.number for f in located}) == stays
 
 
+def test_numbers_counted_out_between_two_houses_do_not_outvote_the_houses():
+    """The houses 1 to 11 begin where the row 61 to 91 ends, of which only the ends are mapped."""
+    first, last = house(91, 5, 10), house(61, 155, 10)
+    row = [house(n, 5 + 5 * (91 - n), 10)._replace(between=True) for n in range(63, 91, 2)]
+    low = [house(n, 3, -15 * n) for n in range(1, 12, 2)]                # 30 m apart, so the counted ones are nearer
+    streets = [("High Street", [(0, 0), (160, 0)]), ("High Street", [(0, 0), (0, -180)])]
+    located, notes = locate([first, last, *row, *low], streets, SAME)
+    assert {n for n in range(1, 12, 2)} <= {f.address.number for f in located} and notes == {"used": 22}
+    stray = house(901, 80, 10)
+    assert locate([first, last, *row, *low, stray], streets, SAME)[1] == {"used": 22, "number far from its neighbours": 1}
+
+
 def test_roads_that_take_no_address():
     road = lambda **k: Road(1, 1, 2, ((0.0, 0.0), (0.001, 0.0)), **{"highway": "residential", "name": "High Street", **k})
     names = [n for n, _ in road_lines([road(), road(roundabout=True), road(highway="service", name=None)], Plane(0))]
     assert names == ["High Street", None, None]
+
+
+def test_houses_and_lines_by_squares_are_those_that_looking_at_all_finds():
+    """On coarse points, many of them on the border of a square or just as far away as the reach."""
+    r = random.Random(3)
+    for _ in range(300):
+        step = r.choice((1, 50, STRAY_REACH, STRAY_REACH + 1, STRAY_REACH / 2))
+        points = [((r.randrange(-5, 6) * step, r.randrange(-5, 6) * step), house(r.choice((1, 2, 3, 99, 100, 101, r.randrange(300))), 0, 0)._replace(
+            osm=f"n{i}", between=r.random() < 0.3)) for i in range(r.randrange(40))]
+        kept = []
+        for p, a in points:
+            near = sorted((math.dist(p, q), b.number, b.between) for q, b in points if b is not a and (a.number - b.number) % 2 == 0 and math.dist(p, q) <= STRAY_REACH)
+            if not (_stray(a.number, near) and (a.between or _stray(a.number, [n for n in near if not n[2]]))):
+                kept.append((p, a))
+        assert without_strays(points) == kept
+    for _ in range(100):
+        lines, reach, step = _Lines(), 100.0, r.choice((100, 250, 500))
+        for i in range(30):
+            (x0, x1), (y0, y1) = (sorted(r.randrange(-6, 7) * step for _ in range(2)) for _ in range(2))
+            lines.all.append((i, (), (x0, y0, x1, y1)))
+        for p in [(r.randrange(-14, 15) * step / 2, r.randrange(-14, 15) * step / 2) for _ in range(20)]:
+            wanted = {i for i, _, (x0, y0, x1, y1) in lines.all if math.hypot(max(x0 - p[0], 0, p[0] - x1), max(y0 - p[1], 0, p[1] - y1)) <= reach}
+            assert wanted <= {i for i, *_ in lines.near(p, reach)}

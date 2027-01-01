@@ -1,6 +1,8 @@
 """Points of interest from OpenStreetMap, on made-up streets and objects (no disc, no OSM data). One step of x or y is 1 m."""
 import math
+import random
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -8,7 +10,7 @@ import pytest
 from carin.osm.extract import read_extract
 from carin.osm.graph import Filed, Plane, Road
 from carin.osm.numbers import nearest_on
-from carin.osm.pois import (SPEED_CAMERAS, TABLE, TownCentres, _Place, _Streets, house_number, phone_number, poi_categories, poi_text,
+from carin.osm.pois import (REACH, SPEED_CAMERAS, TABLE, TagRule, TownCentres, _Place, _Streets, house_number, phone_number, poi_categories, poi_text,
                             postcode_sector, read_poi_table, town_centres)
 from carin.osm.places import PlacePoint
 from carin.parser.iso import to_carin, to_wgs84
@@ -392,6 +394,16 @@ def test_national_importance(table):
     assert {k[0] for k, (p, _, _) in found.items() if p.national} == {"n30", "n32", "n33"} and len(found) == 6
 
 
+def test_a_school_in_several_places_lies_at_the_largest_of_them(table):
+    """Not in the middle between them, which is at North Street."""
+    sites = [*ground(50, box(20, 10, 30, 30)), *ground(51, box(300, 570, 20, 20))]
+    school = {"type": "relation", "id": 60, "members": [{"type": "way", "ref": i, "role": "outer"} for i in (50, 51)],
+              "tags": {"type": "multipolygon", "amenity": "school", "name": "Two Sites"}}
+    found = read(table, *sites, school)[0]
+    (poi, street, _), = found.values()
+    assert street == "South Street" and PLANE(to_wgs84(poi.x, poi.y))[0] == pytest.approx(35, abs=2)
+
+
 def test_a_wood_must_be_large_and_a_relation_a_ground(table):
     big, small = box(20, 20, 300, 200), box(20, 20, 30, 30)
     assert ("w50", 39) in read(table, *ground(50, big, natural="wood", name="Wood"))[0]
@@ -443,3 +455,28 @@ def test_a_town_gets_its_ring_from_the_extract(table):
     shops = [node(30 + i, 150 + 20 * i, 5, shop="supermarket", name=f"Shop {chr(65 + i)}") for i in range(5)]
     town = node(40, 200, 20, place="town", name="Testham")
     assert ("n40", 48) in read(table, town, *shops)[0] and ("n40", 48) not in read(table, town, *shops[1:])[0]
+
+
+def test_the_nearest_street_is_that_of_a_look_at_all_of_them():
+    """A private or nameless road counts as farther away than it is, so the first one that is found need not be the nearest."""
+    r = random.Random(11)
+    where, seen = (lambda: (r.randrange(-8, 9) * 50.0, r.randrange(-8, 9) * 50.0)), set()
+    for _ in range(150):
+        ends = [(where(), where()) for _ in range(12)]
+        roads = [Road(i, 2 * i, 2 * i + 1, tuple(lonlat(*p) for p in line), r.choice(("residential", "residential", "trunk", "motorway")), r.choice((None, "High Street")),
+                      restricted=r.random() < 0.3) for i, line in enumerate(ends) if line[0] != line[1]]
+        streets = _Streets(roads, {}, {}, PLANE)
+        for p in [PLANE(lonlat(*where())) for _ in range(15)]:
+            for among in (None, set(range(0, 12, 2))):
+                found, plain = streets.nearest(p, among), streets._nearest(p, among, REACH, False, 2 * REACH)
+                assert found == (plain and plain[1])
+                seen.add(found is None or roads[found.road].restricted)
+    assert seen == {True, False}
+
+
+def test_a_rule_for_any_value_of_a_key(table):
+    """The table that comes with the tool has none, but an edited one can."""
+    first, *others = table.categories
+    mine = replace(table, categories=(replace(first, tags=(*first.tags, TagRule("craft"))), *others))
+    tags = {"craft": "something new", "name": "A"}
+    assert list(poi_categories(tags, mine)) == [first.code] and not poi_categories(tags, table) and not poi_categories({**tags, "craft": "no"}, mine)

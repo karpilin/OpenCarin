@@ -55,6 +55,11 @@ def test_grass_and_gardens_need_a_name():
     assert sizes([patch(square(1500), GRASS, "Nut Green")]) == [1500] and sizes([patch(square(900), GRASS, "Nut Green")]) == []
 
 
+def test_a_common_or_a_meadow_that_is_grass_or_a_garden_as_well_needs_no_name():
+    for tags in ({**GRASS, "leisure": "common"}, {**GARDEN, **MEADOW}, {**GRASS, **WOOD}):
+        assert sizes([patch(square(12_000), tags)]) == [12_000] == sizes([patch(square(12_000), tags)], TOWN._replace(schools=(box(0, 0, 150, 150),)))
+
+
 def test_named_grass_on_a_traffic_island_or_a_school_is_no_green():
     green = [patch(square(1500, 10, 10), GRASS, "Nut Green")]
     assert why(green, TOWN._replace(islands=(box(0, 0, 80, 80),))) == {"a traffic island": 1}
