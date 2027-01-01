@@ -385,6 +385,52 @@ Until now it reported faults on larger maps than the test areas, 3 at 18 km and 
 
 The test areas have none of these places; their images did not change by a byte.
 
+### 3.8 A part of a map: the table of the whole
+
+`read_extract` can read a part of a map so that its roads come out as in the whole (`osm/national.py`). This is a function only: the tool has no option for it and makes every map in one piece.
+
+```python
+make_national(elements_of_the_whole, table).save(folder)
+data = read_extract(elements_of_the_part, table, national=load_national(folder))
+```
+
+A part has all its roads whole, and still some of them cannot be judged from it. The table holds the answers of the whole map:
+
+| In the table | Why a part cannot know it |
+|---|---|
+| unnamed service roads that are on the map, private ones too; roads that are no way through | both depend on which net of streets is the largest |
+| what becomes of each barrier, and the closed nodes | a gate closes when its two sides meet elsewhere, however far away |
+| what a slip road is for | that is decided at the end of a chain of slip roads |
+| the nodes where roads meet | the next junction of a road can be kilometres beyond the part |
+| pedestrian streets that hang on the map, and where they cut roads | the same two reasons |
+| town, district and region of every piece of road | the addresses of a whole postcode district vote on its town, the roads of a whole town on its region |
+| points of interest, each with its road | that of large grounds, or of a school with several sites, can lie far beyond the part |
+| places, and the town centres (category 48) | a centre must be 1.2 km from a better one, and that one from the next |
+| roads left out as far from all others | a part does not see what is far |
+| the latitude by which distances are measured | it is that of the first road |
+
+The table is made by the same rules as any map, in one process, and a map that is given its own table is the same byte for byte (the three test areas, a box of one of them, and Kent). The tertiary rule and the turn restrictions are worked out for the part itself. House numbers and the ground are not in the table: they need
+a margin around the part, 2,000 m in the runs below. The part has to be read with the same options as the whole, and a road that the table does not have, or has in other pieces, is an error.
+
+A point of interest is in every part that has its road, and in no other way: a part that searched the road itself and lacked the right one would take another, and that road would keep shape points beside the object (section 3.5), so the street tile would be another one too. What the reports say about points of interest left out is about the whole map.
+
+**Kent** (11,678 km of roads; PBF, box 0.03,50.91,1.45,51.49): the table takes 78 s and 1,324 MB to make and 9.3 MB in files, for 177,145 pieces of road and 15,842 points of interest. Four parts of 2^20 units (21 x 13 km) that meet at 51.271,0.505 were read from the same file, each with a margin, and their street tiles compared with those of Kent in one piece, before links between tiles are set.
+Of 485 tiles the same byte for byte:
+
+| Margin | With the table | Without |
+|---|---|---|
+| 2,000 m | 485 | 405 |
+| 1,000 m | 485 | 362 |
+| 300 m | 485 | 308 |
+| 0 | 482 | 295 |
+
+From 300 m on the house numbers, turn restrictions and closed barriers are the same as well. Without a margin houses and a road just beyond the edge are missing; two more tiles then have the same bytes and other house numbers, which are in a block of their own. The 4,947 points of interest are the same with every margin.
+
+Two denser places were tried the same way. Four parts of 2^20 units in Birmingham and four of 2^19 at the Thames in London, with 2,000 m, have all 512 and all 256 street tiles as in one piece, house numbers included. With 300 m
+it is 510 and 247: the others have other house numbers. So that margin is enough for Kent and not for every place. The points of interest are the same with both.
+
+Not done: joining parts to one image, and the ground of a part, which is not that of the whole at any margin tried.
+
 ## 4. What the software does with it
 
 ### 4.1 Claims

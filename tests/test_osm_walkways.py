@@ -45,6 +45,12 @@ def test_a_road_is_cut_where_a_pedestrian_street_joins_it():
     assert not any(walk.leaves(n) or walk.arrives(n) for n in (2, 5))
 
 
+def test_a_road_is_not_cut_where_a_pedestrian_street_only_has_a_node_at_the_same_place():
+    there = {**NODES, 4: NODES[2]}
+    data = read_extract(elements(there, [(1, [1, 2, 3], ROAD[2]), (2, [1, 4], {"highway": "pedestrian", "name": "Side Walk"})]))
+    assert [(r.way, r.start, r.end) for r in data.graph.roads] == [(1, 1, 3), (2, 1, 4)]
+
+
 def test_without_them_the_map_is_as_it_was():
     data = read(ROAD, *WALKS, ISLAND, SQUARE, pedestrian=False)
     assert data == read(ROAD) and not data.notes
