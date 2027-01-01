@@ -46,7 +46,10 @@ def test_options():
     base = ["x.json", "--donor", "d.img", "--out", "o.iso"]
     a = tool.parse_args(base + ["--box=-0.1,51.4,0.1,51.5", "--without", "ground", "--without", "numbers", "--centre", "51.4,0.07"])
     assert a.box == (-0.1, 51.4, 0.1, 51.5) and a.without == ["ground", "numbers"] and a.centre == (51.4, 0.07)
-    for wrong in (["--box", "0.1,51.4,0,51.5"], ["--without", "roads"], ["--centre", "91,0"], ["--country-code", "xx"]):
+    assert a.tertiary == "all" and tool.parse_args(base + ["--tertiary", "numbered"]).tertiary == "numbered"
+    assert (a.area_tolerance, a.outline_tolerance, a.small_parks, a.meadows, a.pond, a.old_ground) == (10, None, "usual", "all", 300, False)
+    assert a.road_tolerance == 2 and tool.parse_args(base + ["--road-tolerance", "0"]).road_tolerance == 0
+    for wrong in (["--road-tolerance", "-1"], ["--pond", "-1"], ["--area-tolerance", "nan"], ["--small-parks", "none"], ["--meadows", "few"], ["--tertiary", "some"], ["--box", "0.1,51.4,0,51.5"], ["--without", "roads"], ["--centre", "91,0"], ["--country-code", "xx"]):
         with pytest.raises(SystemExit):
             tool.parse_args(base + wrong)
     with pytest.raises(argparse.ArgumentTypeError):
@@ -60,7 +63,8 @@ def test_without_a_feature_the_rest_stays(extract):
     left = {"towns": lambda d: d.centres or any(r.filed for r in d.graph.roads), "numbers": lambda d: d.addresses,
             "restrictions": lambda d: d.rules, "barriers": lambda d: d.closed or d.barriers, "ground": lambda d: d.ground,
             "pois": lambda d: d.pois.pois or d.pois.left_out}
-    assert {*left, "coarse"} == set(tool.FEATURES) and tool.leave_out(data, ("coarse",)) == data             # that one is no input
+    assert {*left, "coarse", "pedestrian"} == set(tool.FEATURES)
+    assert tool.leave_out(data, ("coarse", "pedestrian")) == data                  # one is no input, the other is for `read_extract`
     for feature in left:
         less = tool.leave_out(data, [feature])
         assert {name for name, has in left.items() if not has(less)} == {feature}
@@ -104,6 +108,68 @@ def test_the_tool_says_what_it_built(extract, tmp_path, monkeypatch, capsys):
     assert "ground: " not in said and "/CARINDB: " in said and "note: no coarse road level 0x03" in said
 
 
+def test_pedestrian_streets(extract, tmp_path, monkeypatch, capsys):
+    walk = {"type": "way", "id": 75, "nodes": [7, 11], "tags": {"highway": "pedestrian", "name": "Market Row"}}
+
+    def said(elements_, *options):
+        code, lines, _ = run(tmp_path, monkeypatch, capsys, elements_, "--without", "ground", "--without", "pois", *options)
+        assert code == 0
+        return [line for line in lines if "edestrian streets" in line], lines[-1].rpartition(" ")[2]
+
+    (line,), digest = said([*extract, walk])
+    assert re.fullmatch(r"pedestrian streets: 0\.8 km in \d segments, 1 names; no route leads through one", line)
+    without, plain = said([*extract, walk], "--without", "pedestrian"), said(extract)
+    assert without == plain == ([], plain[1]) and digest != plain[1]
+
+
+def test_the_tolerance_for_roads(extract, tmp_path, monkeypatch, capsys):
+    middle = [node(90 + i, (100 + 180 * i, 101 + i)) for i in range(1, 10)]                # nine points on the first line of Zebra Road
+    bent = [dict(e, nodes=[1, *range(91, 100), *e["nodes"][1:]]) if (e["type"], e["id"]) == ("way", 10) else e for e in extract] + middle
+
+    def said(*options):
+        code, lines, _ = run(tmp_path, monkeypatch, capsys, bent, "--without", "ground", "--without", "pois", *options)
+        assert code == 0
+        return next(line for line in lines if line.startswith("shape points of the roads: ")).split(",")[0].split()[-3::2]
+
+    (few, whole), (every, same) = said(), said("--road-tolerance", "0")
+    assert every == same == whole and int(whole) - int(few) == 9
+
+
+def test_the_options_for_parks_and_ponds(extract, tmp_path, monkeypatch, capsys):
+    pytest.importorskip("shapely")
+    corners = {90: (1200, 900), 91: (1220, 900), 92: (1220, 912), 93: (1200, 912)}                 # 16 m by 16 m
+    small = [node(i, xy) for i, xy in corners.items()] + [{"type": "way", "id": 95, "nodes": [*corners, 90], "tags": {"natural": "wood"}}]
+
+    def said(*options):
+        code, lines, _ = run(tmp_path, monkeypatch, capsys, extract + small, "--without", "pois", *options)
+        assert code == 0
+        return [line.partition("; ")[0] for line in lines if line.startswith("green areas")]
+
+    assert said() == ["green areas at 1 km and closer: 1", "green areas not drawn: 1 too small"] and said("--old-ground") == []
+    rules = []
+    monkeypatch.setattr(tool, "build_map", lambda *_, ground_rules, **__: rules.append(ground_rules) or sys.exit(0))
+    with pytest.raises(SystemExit):
+        said("--area-tolerance", "5", "--outline-tolerance", "0", "--small-parks", "few", "--meadows", "named", "--pond", "600")
+    r, = rules
+    assert (r.area_tolerance, r.outline_tolerance, r.small_parks, r.meadows, r.pond, r.old) == (5, 0, "few", False, 600, False)
+
+
+@needs_table
+def test_the_tool_says_which_tertiary_roads_are_main_roads(extract, tmp_path, monkeypatch, capsys):
+    """Apple Lane, 0.8 km, is the one tertiary road of the network, without a number."""
+    def said(found, *options):
+        code, lines, _ = run(tmp_path, monkeypatch, capsys, found, "--without", "ground", "--without", "pois", *options)
+        assert code == 0
+        return [line for line in lines if "tertiary" in line]
+
+    minor, main = "0.0 km are main roads, 0.8 km local streets, 0.0 km private or gated", "0.8 km are main roads, 0.0 km local streets, 0.0 km private or gated"
+    assert said(extract) == [f"tertiary roads, by the rule 'all': {main}"]
+    assert said(extract, "--tertiary", "numbered") == [f"tertiary roads, by the rule 'numbered': {minor}"]
+    numbered = [dict(e, tags={**e["tags"], "ref": "C12"}) if (e["type"], e["id"]) == ("way", 13) else e for e in extract]
+    assert said(numbered, "--tertiary", "numbered") == [f"tertiary roads, by the rule 'numbered': {main}"]
+    assert said([e for e in extract if e["id"] != 13]) == []
+
+
 def test_the_tool_tells_what_it_changed(extract, tmp_path, monkeypatch, capsys):
     from carin.osm import streets
     from carin.serializer import search
@@ -133,7 +199,6 @@ def test_a_map_of_roads_only(tmp_path, monkeypatch, capsys):
 
 @needs_table
 def test_the_tool_says_which_points_of_interest_it_took(extract, tmp_path, monkeypatch, capsys):
-    from carin.serializer import poi
     more = extract + [node(90, (1000, 480), amenity="pub", name="Bell", brand="Inns"), node(91, (1010, 480), amenity="pub", name="Bell"),
                       node(92, (1200, 480), amenity="fuel", name="Oil", brand="Oil"), node(93, (1300, 480), amenity="fuel", name="Gas", brand="Gas")]
     code, lines, _ = run(tmp_path, monkeypatch, capsys, more, "--without", "ground")

@@ -4,6 +4,7 @@ import json
 import re
 import struct
 from dataclasses import replace
+from math import pi, sin
 
 import pytest
 
@@ -17,13 +18,12 @@ from carin.osm.rules import Ban
 from carin.parser.cf1.tile00 import Tile00
 from carin.parser.iso import IsoImage, to_carin
 from carin.serializer.database import AREA_LAYERS, FRONT_IDS, NO_LEVEL, SECTOR, CountryRecord, DonorConstants
-from carin.serializer.scale_layer import BUILT_UP, GREEN, MAIN_ROAD, RAILWAY, SHIFTS, Area, Line, build_scale_layer
+from carin.serializer.scale_layer import BUILT_UP, GREEN, MAIN_ROAD, RAILWAY, SHIFTS, SITE, Area, Line, build_scale_layer
 from tests.osm_fixture import GRID, NODES, PLACE, TABLE, WAYS, elements, lonlat
 from tests.poi_fixture import poi_on, with_poi_blocks
 from tools.verify import check_osm_disc as checker
-from tools.verify.check_osm_disc import (barrier_of, check_image, house_numbers, main, metres, point_categories, point_letters, range_of, read_graph,
-                                         read_osm, read_roads,
-                                         road_numbers, slow_street, spelling, who_may_pass)
+from tools.verify.check_osm_disc import (barrier_of, check_image, house_numbers, main, metres, point_categories, point_letters, range_of, read_graph, read_osm,
+                                         read_roads, road_numbers, signed_limit, slow, spelling, who_may_pass)
 
 TABLE_AT, MAP_AT = 0xA6, 0x21C
 MAP_TYPES = (0x00, 0x16, 0x06, 0x07, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x12, 0x13, 0x04, 0x14, 0x15, 0x1C, 0x1D, 0x1E, 0x03)
@@ -254,6 +254,75 @@ def test_passes_on_awkward_input(tmp_path, constants, osm, nodes, ways):
     assert check_image(path, read_osm(osm)).faults == []
 
 
+def bent(points, start=100):
+    """Nodes of a road that bends and has 20 points, a few steps apart, and the way over them; the junctions 1 and 2 are its ends."""
+    ids = [1, *range(start, start + len(points) - 2), 2]
+    return dict(zip(ids, points)), [(1, ids, {"highway": "residential", "name": "Bend Road", "oneway": "yes"}),
+                                    (2, [1, 3], {"highway": "primary", "name": "Main Street"}), (3, [2, 4], {"highway": "primary", "name": "Main Street"})]
+
+
+ENDS = {3: (100, 700), 4: (2400, 700)}
+BENDS = [(1900 + 12 * i, 100 + (0, 1, 2, 1)[i % 4] + round(8 * sin(pi * i / 20))) for i in range(21)]     # 1 m to and fro on a bend of 10 m
+
+
+@pytest.fixture()
+def thinner(tmp_path, constants):
+    """Builds the road for a tolerance and checks it against its input, or against another one."""
+    def check(tolerance, points=BENDS, against=BENDS, change=None, **options):
+        nodes, ways = bent(points)
+        data = build_database(build_graph(elements({**nodes, **ENDS}, ways)), constants, PLACE, grid=GRID, road_tolerance=tolerance, coarse_level=True).data
+        c = Copy(tmp_path, build_image(data, constants, "Testham", 54321))
+        if change:
+            change(c)
+        options = {"road_tolerance": 2, **options}
+        nodes, ways = bent(against)
+        (tmp_path / "bend.json").write_text(json.dumps({"elements": elements({**nodes, **ENDS}, ways)}), encoding="utf-8")
+        return c.check(read_osm(tmp_path / "bend.json"), **options)
+    return check
+
+
+def test_passes_with_fewer_points_within_the_tolerance(thinner):
+    report = thinner(2)
+    left_out = next(int(m[1]) for m in (re.match(r"shapes of the roads: (\d+) points", fact) for fact in report.facts) if m)
+    assert not report.faults and left_out > 8
+    assert not thinner(0).faults and not thinner(0, road_tolerance=0).faults and not thinner(8, road_tolerance=8).faults
+    assert "geometry" in {f.kind for f in thinner(2, road_tolerance=0).faults}           # then every point has to be there
+
+
+def test_finds_a_road_that_moved_by_more_than_the_tolerance(thinner):
+    found = lambda report: {f.kind: f.text for f in report.faults}
+    assert "m from its line" in found(thinner(8))["road shapes"]
+    moved = [(x, y + 4 * (i == 10)) for i, (x, y) in enumerate(BENDS)]                    # 5 m
+    assert "road shapes" in found(thinner(2, moved)) and "road shapes" in found(thinner(2, BENDS, moved))
+    wide = [(x, y + 4 * (0 < i < 20)) for i, (x, y) in enumerate(BENDS)]                  # all of it, but not its ends
+    assert "road shapes" in found(thinner(2, wide))
+
+
+def bend_edited(change):
+    def damage(c):
+        at, t = c.tile()
+        change(next(s for s in t.segs if s.raw[0x10] & 15 == 4))
+        c.put(at, t)
+    return damage
+
+
+def test_finds_a_length_or_direction_of_the_thinned_line(thinner):
+    found = lambda change: {f.kind: f.text for f in thinner(2, change=bend_edited(change)).faults}
+    assert "the road of the input has" in found(lambda s: s.set16(0x0C, s.u16(0x0C) + 5))["segment length"]
+    assert "its road with" in found(lambda s: s.raw.__setitem__(0x0E, (s.raw[0x0E] + 20) % 256))["bearings"]
+
+
+def test_the_two_sides_of_a_road_that_parts_are_told_apart(tmp_path, constants):
+    """Both are nearly straight, 1 m apart, and lead from one junction to the other: only what is left tells which is which."""
+    nodes = {1: (100, 100), 2: (500, 100), 3: (300, 101), 4: (300, 99), 5: (50, 300), 6: (600, 300)}
+    ways = [(1, [1, 3, 2], {"highway": "residential", "name": "Two Way", "oneway": "yes"}), (2, [2, 4, 1], {"highway": "residential", "name": "Two Way", "oneway": "yes"}),
+            (3, [5, 1], {"highway": "residential", "name": "West"}), (4, [2, 6], {"highway": "residential", "name": "East"})]
+    path, osm = tmp_path / "two.iso", tmp_path / "two.json"
+    osm.write_text(json.dumps({"elements": elements(nodes, ways)}), encoding="utf-8")
+    path.write_bytes(build_image(build_database(build_graph(elements(nodes, ways)), constants, PLACE, grid=GRID).data, constants, "Testham", 54321))
+    assert check_image(path, read_osm(osm)).faults == [] and check_image(path, read_roads(osm)).faults == []
+
+
 def test_reads_a_graph_file(tmp_path):
     graph = {"nodes": [{"id": i, "lon": lonlat(p)[0], "lat": lonlat(p)[1]} for i, p in NODES.items()],
              "segments": [{"from": 1, "to": 3, "shape": [lonlat(NODES[2])], "highway": "residential", "name": "Zebra Road"},
@@ -324,7 +393,7 @@ FULL_WAYS = [
     (35, [27, 28], {"highway": "residential", "name": "Far Side"}),
     (36, [10, 29], {"highway": "trunk", "name": "Fast Way", "ref": "A2", "maxspeed": "60 mph"}),
     (37, [23, 31], {"highway": "residential", "name": "Back Row"}),                          # behind a private street
-    (38, [29, 30], {"highway": "tertiary", "name": "Apple Lane"}),
+    (38, [29, 30], {"highway": "tertiary", "name": "Apple Lane", "ref": "C12"}),
     (39, [30, 32], {"highway": "residential", "name": "Slow Row", "maxspeed": "20 mph"}),
 ]
 BARRIERS = {21: {"barrier": "gate"}, 24: {"barrier": "gate"}, 25: {"barrier": "bollard"}, 9: {"barrier": "height_restrictor"}}
@@ -362,9 +431,10 @@ def full_elements(ways=FULL_WAYS):
     return out
 
 
-def ground():
+def ground(park=((200, 200), (200, 900), (1500, 900), (1500, 200)), works=(), without_a3=False):
     """All six scale layers without shapely: a town with a park, the name of the town, a road and a railway; those of 0x1D and 0x1E have
-    no lines."""
+    no lines. On the layers from 0x15 on the park and the town say that they are as large as an area there must be. `park` is what 0x16
+    has, in grid steps; `works` are the layers on which the town is an industrial area too. One line is the A3 and Fast Way behind it."""
     x0, y0, side = GRID.x0, GRID.y0, GRID.side
     out = {}
     for block_type, index in AREA_LAYERS.items():
@@ -379,19 +449,27 @@ def ground():
             size = lambda points: metres(points[:2]) * metres(points[1:3])
             areas, lines = [], []
             if n == 0:
-                town, park = ring(2, 2, 100, 60), ring(6, 7, 40, 20)
+                town, green = ring(2, 2, 100, 60), ring(6, 7, 40, 20)
                 name = to_carin(*lonlat(MORE_NODES[50]))
-                areas = [Area(BUILT_UP, None, size(town), at(50, 30), town), Area(GREEN, "long meadow", size(park), at(20, 12), park),
+                if block_type == 0x16:
+                    green = tuple((x0 + 64 * u, y0 + 64 * v) for u, v in park)
+                least = checker.SMALLEST.get(block_type, {})
+                grown = max(size(town), least.get(BUILT_UP, 0))
+                green_size = max(size(green), least.get(GREEN, 0))
+                areas = [Area(BUILT_UP, None, grown, at(50, 30), town), Area(GREEN, "long meadow", green_size, at(20, 12), green),
                          Area(BUILT_UP, "testham", 8e6, name, (tuple((v - b) // step * step + b for v, b in zip(name, box)),))]
                 if SHIFTS[block_type] < 10:
-                    lines = [Line(MAIN_ROAD, "a1", 12, (at(30, 20), at(70, 30))), Line(RAILWAY, None, 0, (at(0, 3), at(80, 3)))]
+                    road = lambda *nodes: tuple((x0 + 64 * u // step * step, y0 + 64 * v // step * step) for u, v in map(MORE_NODES.get, nodes))
+                    lines = [Line(MAIN_ROAD, "a1", 12, road(4, 5, 6)), Line(RAILWAY, None, 0, (at(0, 3), at(80, 3))),
+                             Line(MAIN_ROAD, None, 12, road(10, 29) if without_a3 else road(4, 10, 29))]
+                areas += [Area(SITE, None, grown, at(50, 30), town)] if block_type in works else []
             out[index].append((box, build_scale_layer(block_type, box, areas, lines, PLACE.country_id)))
     return out
 
 
-def image_of(data, constants, box=None):
+def image_of(data, constants, box=None, layers=None):
     built = build_database(data.graph, constants, PLACE, box=box, grid=GRID, centres=data.centres, rules=data.rules, closed=data.closed,
-                           addresses=data.addresses, area_layers=ground(), pois=data.pois.pois)
+                           addresses=data.addresses, area_layers=layers or ground(), pois=data.pois.pois)
     return build_image(built.data, constants, "Testham", 54321)
 
 
@@ -617,6 +695,8 @@ BLOCK_FAULTS = {
     "place moved": (put(">I", lambda c: scale_part(c, 0x1D, 1, 2, 20) + 8, 1), "scale layer", "has its label away from its vertex"),
     "length of a line": (put(">I", lambda c: scale_part(c, 0x16, 2) + 4, 9), "scale layer", "says 9 m, its vertices make"),
     "road number without flag": (put(">H", lambda c: scale_part(c, 0x16, 5, 2, 4) + 2, 0x0200), "scale layer", "language 0 and flag 0x10"),
+    "line beside the road": (put(">2H", lambda c: scale_part(c, 0x16, 3, 11, 4), 1300, 1400), "main road lines", "0x69 of layer 0x16 .* on no road of class 0 to 2"),
+    "small area far out": (put(">I", lambda c: scale_part(c, 0x15, 1) + 4, 900_000), "areas", "0x03 and 900000 m2 .* too small for layer 0x15, 1660000"),
     "flag of a name": (edited(0, number_flag), "names", "has names with the flags 0x08, 0x08"),
     "town with a region": (edited(0, region_in_the_index), "names", "first road of the town, not to its centre"),
     "district": (edited(0, district_lost), "names", "names 4 for its district"),
@@ -676,8 +756,11 @@ INPUT_FAULTS = {
                             "private streets", "manor drive.* has class 4, but .* only a destination"),
     "street private": (lambda d: with_roads(d, 35, restricted=True),
                        "private streets", "far side.* has class 6, but .* open to through traffic"),
-    "slow street lost": (lambda d: with_roads(d, 39, maxspeed_mph=None), "slow streets", "slow row.* has class 4, .* the limit 20 mph"),
-    "slow street too many": (lambda d: with_roads(d, 35, maxspeed_mph=20), "slow streets", "far side.* has class 5, .* the limit not known"),
+    "slow street lost": (lambda d: with_roads(d, 39, limit_kmh=None), "slow streets", "slow row.* has class 4 and not 5, .* the limit 20 mph"),
+    "slow street too many": (lambda d: with_roads(d, 35, limit_kmh=32), "slow streets", "far side.* has class 5 and not 4, .* the limit not known"),
+    "main road lost": (lambda d: with_roads(d, 38, minor=True), "road classes", "way 38 .* has class 4 and not 3, but the way is a tertiary"),
+    "main road too many": (lambda d: with_roads(d, 35, highway="tertiary"), "road classes", "far side.* has class 3 and not 4, .* a residential"),
+    "trunk road": (lambda d: with_roads(d, 36, highway="primary"), "road classes", "fast way.* has class 2 and not 1, .* a trunk"),
     "one-way lost": (lambda d: with_roads(d, 11, oneway=0), "one-way", "way 11 .* has the direction 0, the way is one-way"),
     "one-way turned": (lambda d: with_roads(d, 11, oneway=-1), "one-way", "way 11 .* the way is one-way"),
     "road number": (lambda d: with_roads(d, 12, ref="A7"), "road numbers", r"way 12 .*'a7'.*, the way \('a1',"),
@@ -694,6 +777,8 @@ INPUT_FAULTS = {
     "gate open": (lambda d: closed(d, 25), "barriers", "node 24 .*gate.* goes on at both sides, but is open"),
     "way in closed": (lambda d: closed(d, 21, 24, 25), "barriers", "node 21 .*gate.* is closed on the disc, but it is a way in"),
     "closed without a barrier": (lambda d: closed(d, 5, 24, 25), "barriers", "is closed without a barrier"),
+    "ring without its line": (lambda d: with_roads(d, 14, highway="trunk", roundabout=True), "main road lines",
+                              "'ring close'.* is a roundabout of class 1 without a line of layer 0x16"),
     "house lost": (lambda d: replace(d, addresses=tuple(a for a in d.addresses if a.number != 23)),
                    "addresses", "23 Ring Close, .* is not in its numbers"),
     "wrong number": (lambda d: renumbered(d, 7, 9), "addresses", "no house of the input has the number 9"),
@@ -716,6 +801,88 @@ def test_finds_the_difference_from_the_input(tmp_path, full_data, full_osm, cons
     path.write_bytes(image_of(change(full_data), constants))
     faults = check_image(path, read_osm(full_osm)).faults
     assert any(f.kind == kind and re.search(message, f.text) for f in faults), faults
+
+
+def test_an_estate_that_is_a_town_as_well(tmp_path, full_data, constants):
+    path = tmp_path / "map.iso"
+    path.write_bytes(image_of(full_data, constants, layers=ground(works=(0x15,))))
+    faults = check_image(path).faults
+    assert [f.kind for f in faults] == ["areas"] and "is a built-up area of the same shape as well on layer 0x15" in faults[0].text
+
+
+def water(i, side, at=(1700, 1300)):
+    """A pond, `side` by `side` metres, in the elements of an extract."""
+    u, v = round(side / 0.8), round(side / 1.3)
+    corners = [at, (at[0] + u, at[1]), (at[0] + u, at[1] + v), (at[0], at[1] + v)]
+    out = [{"type": "node", "id": i + k, "lon": lonlat(p)[0], "lat": lonlat(p)[1]} for k, p in enumerate(corners, 1)]
+    return [*out, {"type": "way", "id": i, "nodes": [i + 1, i + 2, i + 3, i + 4, i + 1], "tags": {"natural": "water"}}]
+
+
+def test_areas_that_are_not_on_the_disc_or_not_in_the_input(tmp_path, full_data, constants):
+    path, osm = tmp_path / "map.iso", tmp_path / "map.json"
+
+    def faults(park=None, extract=(), **options):
+        path.write_bytes(image_of(full_data, constants, layers=ground(park) if park else ground()))
+        osm.write_text(json.dumps({"elements": [*full_elements(), *extract]}), encoding="utf-8")
+        return [f.text for f in check_image(path, read_osm(osm), **options).faults if f.kind == "areas of the input"]
+
+    assert faults() == []
+    small = ((200, 200), (200, 900), (600, 800), (600, 300))                                      # its corners in the east are inside the park
+    lost, away = faults(small)
+    assert re.match(r"the wood or park way 90 \(Long Meadow\) .* m2, but 26 % of it is drawn", lost)
+    assert re.match("2 of 4 corners of the green areas lie more than 25 m from every outline", away)
+    assert faults(((200, 200), (200, 892), (1500, 900), (1500, 200))) == []
+    inside = ((200, 200), (228, 880), (1500, 900), (1500, 200))                                   # one corner is 23 m from the outline
+    (text,), (corner, line) = faults(inside), faults(inside, area_tolerance=5)
+    assert re.match(r"\d+ of \d+ points along the outlines of the green areas in the input lie 12 to 25 m from what is drawn", text) and "1 of 4 corners" in corner and "lie 7 to 15 m from" in line
+    assert faults(((200, 200), (212, 898), (1500, 900), (1500, 200))) == []                       # 10 m
+    assert re.match("the water way 400 .* 0 % of it is drawn", *faults(extract=water(400, 20)))
+    assert faults(extract=water(400, 15)) == [] == faults(extract=water(400, 20), pond=600)
+    meadow = water(400, 110)
+    meadow[-1]["tags"] = {"landuse": "meadow"}
+    assert re.match(r"the meadow way 400 \(no name\) .* 0 % of it is drawn", faults(extract=meadow)[0]) and faults(extract=meadow, meadows=False) == []
+
+
+def test_a_river_in_pieces_that_is_not_on_the_far_layers(tmp_path, full_data, constants):
+    """Three pieces of 0.1 km2, side by side: together they have to be at 2 km. Apart each is too small for it."""
+    path, osm = tmp_path / "map.iso", tmp_path / "map.json"
+    path.write_bytes(image_of(full_data, constants))
+
+    def faults(gap):
+        across = round(320 / 0.8)
+        pieces = [e for i in range(3) for e in water(400 + 10 * i, 320, (100 + i * (across + gap), 1300))]
+        if not gap:                                                                               # neighbours share two nodes
+            for i in (1, 2):
+                pieces[5 * i + 4]["nodes"][0] = pieces[5 * i + 4]["nodes"][4] = 400 + 10 * (i - 1) + 2
+                pieces[5 * i + 4]["nodes"][3] = 400 + 10 * (i - 1) + 3
+        osm.write_text(json.dumps({"elements": [*full_elements(), *pieces]}), encoding="utf-8")
+        return [f.text for f in check_image(path, read_osm(osm)).faults if f.kind == "areas of the input" and "layer" in f.text]
+    (text,) = faults(0)
+    assert re.match("the water way 400 and 2 more that touch it at .* has 30.... m2, but is not drawn on layer 0x15", text) and faults(20) == []
+
+
+def test_a_main_road_with_a_gap_at_2_km(tmp_path, full_data, full_osm, constants):
+    """Main Street is there in all layers but one, where a piece without a number was left out."""
+    path, layers, cut = tmp_path / "map.iso", ground(), ground(without_a3=True)
+    layers[AREA_LAYERS[0x15]] = cut[AREA_LAYERS[0x15]]
+    path.write_bytes(image_of(full_data, constants, layers=layers))
+    faults = check_image(path, read_osm(full_osm)).faults
+    assert {f.kind for f in faults} == {"main road lines"} and all(
+        re.search(r"\('a3'\) is a road of class 2 without a line of layer 0x15 at", f.text) for f in faults)
+
+
+def test_rows():
+    def square(x, y, n):
+        corners = [(x, y), (x + n, y), (x + n, y + n), (x, y + n)]
+        return list(zip(corners, corners[1:] + corners[:1]))
+
+    rows_of, joined_rows, share_in = checker.rows_of, checker.joined_rows, checker.share_in
+    area = lambda rows: sum(b - a for found in rows.values() for a, b in found) * checker.ROW
+    ring = rows_of(square(0, 0, 12_800) + square(3200, 3200, 6400))                               # a hole, whichever way it turns
+    assert area(ring) == 12_800 ** 2 - 6400 ** 2
+    both = joined_rows([rows_of(square(0, 0, 6400)), rows_of(square(3200, 0, 6400)), rows_of(square(12_800, 0, 640))])
+    assert area(both) == 9600 * 6400 + 640 ** 2
+    assert share_in(rows_of(square(6400, 0, 6400)), both) == 0.5 and share_in(ring, {}) == 0.0 == share_in({}, both)
 
 
 def built_image(tmp_path, extract, constants):
@@ -787,12 +954,133 @@ def test_finds_a_speed_of_the_other_kind_of_street(tmp_path, full, full_osm, nam
     assert {f.kind for f in faults} == {"slow streets"} and f"has the speed value {speed & 31}, the limit is" in faults[0].text
 
 
+@pytest.mark.parametrize("way, limit, message", [
+    (13, None, "has the speed value 11, the limit is 20 mph"), (13, 32, None), (38, 32, "has the speed value 5, the limit is not known")])
+def test_a_slow_tertiary_road_has_the_slow_speed(tmp_path, full_data, full_osm, constants, way, limit, message):
+    """In the input Apple Lane has 20 mph on one way and no limit on the other. Both are class 3."""
+    path, osm = tmp_path / "map.iso", read_osm(full_osm)
+    next(r for r in osm.roads if r.id == 13).tags["maxspeed"] = "20 mph"
+    data = with_roads(full_data, 13, limit_kmh=32) if way != 13 else full_data
+    path.write_bytes(image_of(with_roads(data, way, limit_kmh=limit), constants))
+    faults = [(f.kind, f.text) for f in check_image(path, osm).faults]
+    assert faults == [] if message is None else [kind for kind, _ in faults] == ["slow streets"] and f"way {way} " in faults[0][1] and message in faults[0][1]
+
+
 def test_a_slow_main_road_is_no_slow_street(tmp_path, full_data, full_osm, constants, monkeypatch):
     path = tmp_path / "map.iso"
-    path.write_bytes(image_of(with_roads(full_data, 13, highway="residential", maxspeed_mph=20), constants))
-    slow = read_osm(full_osm)
-    next(r for r in slow.roads if r.id == 13).tags["maxspeed"] = "20 mph"            # Apple Lane, tertiary
-    assert any(f.kind == "slow streets" and "a tertiary with the limit 20 mph" in f.text for f in check_image(path, slow).faults)
+    path.write_bytes(image_of(with_roads(full_data, 13, highway="residential", limit_kmh=32), constants))
+    osm = read_osm(full_osm)
+    next(r for r in osm.roads if r.id == 13).tags["maxspeed"] = "20 mph"             # Apple Lane, tertiary
+    found = lambda rule: [f for f in check_image(path, osm, tertiary=rule).faults if "way 13 " in f.text]
+    assert any(f.kind == "road classes" and "5 and not 3, but the way is a tertiary with the limit 20 mph" in f.text for f in found("all"))
+    assert not found("numbered")                                                      # it has no number
+
+
+@pytest.mark.parametrize("built, minor", [("all", set()), ("numbered", {13, 40, 41})])
+def test_a_tertiary_way_is_a_main_road_by_its_own_number(tmp_path, constants, built, minor):
+    """Two ways of Apple Lane, 38 with a number and 13 without; two more tertiary ways without one, 40 with an empty tag and 41 slow."""
+    pytest.importorskip("shapely")
+    extract = full_elements([*FULL_WAYS, (40, [8, 25], {"highway": "tertiary", "name": "Empty Row", "ref": ""}),
+                             (41, [9, 24], {"highway": "tertiary", "name": "Quiet Row", "maxspeed": "20 mph"})])
+    data = read_extract(extract, tertiary=built)
+    assert {r.way for r in data.graph.roads if r.minor} == minor
+    path, osm = tmp_path / "map.iso", tmp_path / "map.json"
+    path.write_bytes(image_of(data, constants))
+    osm.write_text(json.dumps({"elements": extract}), encoding="utf-8")
+    for rule, other in (("all", set()), ("numbered", {13, 40, 41})):
+        faults = check_image(path, read_osm(osm), tertiary=rule).faults
+        assert {f.kind for f in faults} == ({"road classes"} if minor != other else set())
+        assert len(faults) == len(minor ^ other)
+    assert main([str(path), "--osm", str(osm), "--tertiary", built]) == 0
+    assert (main([str(path), "--osm", str(osm)]) == 0) == (built == "all")          # the default
+
+
+SLIPS = [                                                                                    # a motorway, a trunk road and the slip roads between them
+    (40, [40, 41, 42], {"highway": "motorway", "ref": "M9"}), (41, [43, 44, 45], {"highway": "trunk", "ref": "A9", "oneway": "yes"}),
+    (42, [41, 46, 44], {"highway": "motorway_link", "oneway": "yes"}), (43, [45, 42], {"highway": "motorway_link", "oneway": "yes"}),
+    (44, [44, 7], {"highway": "trunk_link", "oneway": "yes"}), (45, [7, 43], {"highway": "trunk_link", "oneway": "yes"}),
+    (46, [36, 44], {"highway": "trunk_link", "oneway": "yes"}), (47, [36, 43], {"highway": "trunk", "ref": "A9"}),
+    (48, [5, 45], {"highway": "trunk_link"})]                                                                         # open both ways
+SLIP_NODES = {40: (1100, 300), 41: (1300, 300), 42: (1800, 300), 43: (1200, 600), 44: (1500, 600), 45: (1700, 500), 46: (1400, 450), 36: (1200, 800)}
+
+
+def test_slip_roads(tmp_path, constants):
+    pytest.importorskip("shapely")
+    extract = full_elements() + elements(SLIP_NODES, SLIPS)
+    data, osm = read_extract(extract), tmp_path / "map.json"
+    osm.write_text(json.dumps({"elements": extract}), encoding="utf-8")
+    assert {r.way: (r.slip, r.trunks) for r in data.graph.roads if r.slip} == {
+        42: (2, False), 43: (1, False), 44: (2, False), 45: (1, False), 46: (3, True), 48: (2, False)}
+
+    def faults(changed):
+        path = tmp_path / "map.iso"
+        path.write_bytes(image_of(changed, constants))
+        return [(f.kind, f.text) for f in check_image(path, read_osm(osm)).faults if f.kind != "main road lines"]      # `ground` has none for these
+
+    assert faults(data) == []
+    for way, change, message in ((42, {"slip": 1}, "class 0 and form 1, not 0 and 2, but the way is a motorway_link"), (46, {"trunks": False}, "class 2 and form 10, not 1 and 10"),
+                                 (44, {"trunks": True}, "class 1 and form 9, not 2 and 9"), (45, {"slip": 3}, "class 2 and form 10, not 2 and 8"), (48, {"slip": 3}, "class 2 and form 10, not 2 and 9"),
+                                 (48, {"slip": 1}, "class 2 and form 8, not 2 and 9")):
+        (kind, text), = faults(with_roads(data, way, **change))
+        assert kind == "slip roads" and f"way {way} " in text and message in text
+    assert {"road classes", "slip roads"} == {kind for kind, _ in faults(with_roads(data, 43, highway="trunk_link"))}
+
+
+WALKS = [(60, [7, 62], {"highway": "pedestrian", "name": "Market Row"}), (61, [62, 32, 5], {"highway": "pedestrian"}),       # from street to street
+         (62, [60, 61], {"highway": "pedestrian", "name": "Pier Walk"}), (63, [8, 60, 61, 8], {"highway": "pedestrian", "area": "yes"}),      # an island, a square
+         (64, [62, 65], {"highway": "residential", "name": "Lost Lane"})]                           # behind Market Row, no other street leads there
+WALK_NODES = {60: (1500, 1400), 61: (1600, 1400), 62: (1200, 1500), 65: (1300, 1600)}
+
+
+def test_pedestrian_streets(tmp_path, constants):
+    extract = full_elements() + elements(WALK_NODES, WALKS)
+    path, osm = tmp_path / "map.iso", tmp_path / "map.json"
+    osm.write_text(json.dumps({"elements": extract}), encoding="utf-8")
+    data, bare = read_extract(extract), read_extract(extract, pedestrian=False)
+
+    def faults(changed, **options):
+        path.write_bytes(image_of(changed, constants))
+        return {(f.kind, f.text) for f in check_image(path, read_osm(osm), **options).faults}
+
+    assert faults(data) == set() == faults(bare, pedestrian=False)
+    assert main([str(path), "--osm", str(osm)]) == 1 and main([str(path), "--osm", str(osm), "--without", "pedestrian"]) == 0
+    assert {"pedestrian streets"} <= {kind for kind, _ in faults(bare)} and "name set" in {kind for kind, _ in faults(data, pedestrian=False)}
+    assert any(text.startswith("way 60 (market row) is not on the disc") for _, text in faults(with_roads(data, 60, name=None)))
+    apart = with_roads(data, 64, points=(lonlat((1201, 1501)), lonlat(WALK_NODES[65])))                 # it begins beside the end of Market Row
+    assert any(kind == "pedestrian streets" and "node 62 " in text and "do not meet on the disc" in text for kind, text in faults(apart))
+
+
+@pytest.mark.parametrize("at, value, kind, message", [
+    (0x0B, 12, "pedestrian streets", r"way 60: .*'market row'.* has class byte, direction, speed and form \(102, 0, 2, 12\), not \(102, 3, 2, 12\)"),
+    (0x0B, 12, "class", "has the class byte 0x66 and the direction 0"), (0x10, 0x56, "pedestrian streets", r"way 60: .* \(86, 3, 2, 12\), not"),
+    (0x0B, 12, "car network", "is joined to streets that it does not meet in the input"), (0x0A, 0x85, "pedestrian streets", r"\(102, 3, 5, 12\), not")])
+def test_finds_a_pedestrian_street_with_other_bits(tmp_path, constants, at, value, kind, message):
+    extract = full_elements() + elements(WALK_NODES, WALKS)
+    osm = tmp_path / "map.json"
+    osm.write_text(json.dumps({"elements": extract}), encoding="utf-8")
+    c = Copy(tmp_path, image_of(read_extract(extract), constants))
+
+    def change(t):
+        for s in t.segs:
+            if t.passive[2][s.name][0] and t.text(t.passive[2][s.name][0][1]) == "market row":
+                s.raw[at] = value
+    for i in range(len(c.blocks[0x00])):
+        edited(i, change)(c)
+    assert any(f.kind == kind and re.search(message, f.text) for f in c.check(read_osm(osm)).faults)
+
+
+def test_a_street_for_cars_that_is_closed_is_no_pedestrian_street(tmp_path, full, full_osm):
+    c = Copy(tmp_path, full)
+
+    def change(t):
+        for s in t.segs:
+            if t.passive[2][s.name][0] and t.text(t.passive[2][s.name][0][1]) == "mill lane":
+                s.raw[0x0B], s.raw[0x10] = 0x3C, 0x66
+    for i in range(len(c.blocks[0x00])):
+        edited(i, change)(c)
+    found = {(f.kind, f.text) for f in c.check(read_osm(full_osm)).faults}
+    assert any(kind == "pedestrian streets" and "'mill lane'" in text and "is no pedestrian street of the input" in text for kind, text in found)
+    assert "one-way" in {kind for kind, _ in found}
 
 
 def test_finds_a_name_that_is_not_in_the_input(tmp_path, full, full_osm):
@@ -841,7 +1129,7 @@ def test_the_coarse_level_of_the_map(tmp_path, full, constants, full_data, monke
     assert "coarse level: none" in check_image(path).facts
     monkeypatch.setattr(osm_coarse, "JOINED", 0)
     path.write_bytes(image_of(loose, constants))
-    assert [re.sub(r"\d+", "N", f.text) for f in check_image(path).faults] == [
+    assert [re.sub(r"\d+", "N", f.text) for f in check_image(path).faults if f.kind != "main road lines"] == [               # `ground` has none for it
         "only N % of its streets hang together: the software refuses long routes over loose pieces"]
 
 
@@ -1034,6 +1322,21 @@ def test_finds_a_category_that_lost_its_points(tmp_path, full_data, sights_osm, 
     assert not report.faults and any("does not have: 14: 1, 37: 1" in fact for fact in report.facts)     # may be the wish of the user
     monkeypatch.setattr(checker.Extract, "FEW", 3)
     assert [f.text for f in check_image(path, read_osm(sights_osm)).faults] == ["category 57 has 1 points, the input has 3"]
+    path.write_bytes(image_with(full_data, constants, SIGHTS[:6]))
+    assert [f.text for f in check_image(path, read_osm(sights_osm)).faults] == ["category 57 is not on the disc, the input has 3 objects of it"]
+
+
+def test_finds_brands_that_are_lost_or_wrong(tmp_path, full_data, sights_osm, constants, monkeypatch):
+    path = tmp_path / "map.iso"
+
+    def faults(*brands):
+        sights = [(*s[:5], {"brand": brand} if brand else {}) for s, brand in zip(SIGHTS, brands)]
+        path.write_bytes(image_with(full_data, constants, sights + SIGHTS[len(sights):]))
+        return [f.text for f in check_image(path, read_osm(sights_osm)).faults]
+    assert faults("bp", "") == []                                                     # "Shell" has no brand in its tags
+    assert re.match("'bp' of category 12 at .* has the brand 'shell', the input 'BP'", *faults("shell"))
+    monkeypatch.setattr(checker.Extract, "FEW", 1)
+    assert "1 of 1 points of category 12 whose object has a brand are on the disc without one" in faults("")
 
 
 # ------------------------------------------------------------------ the reading of the tags
@@ -1045,6 +1348,9 @@ def test_reading_of_the_tags_of_points_of_interest():
     assert kinds("tourism=information information=board name=I") == [] and kinds("tourism=information information=office name=I") == [31]
     assert kinds("historic=memorial name=M") == [] and kinds("historic=memorial name=M wikidata=Q1") == [37]
     assert kinds("amenity=fuel disused=yes") == [] and kinds("shop=vacant amenity=fuel") == []
+    assert kinds("shop=car name=S") == kinds("shop=car_repair brand=S") == [11] and kinds("shop=motorcycle_repair name=S") == [59]
+    assert point_letters("Jinshi \u9526\u98df") == point_letters("jinshi") == "jinshi" and point_letters("\u0110\u1ea5t C\u1ea3ng") == "dat cang"
+    assert point_letters("\u6771\u4eac") == "" and point_letters("\u00d8st") == "\u00f8st"
     assert point_letters("Burger\u2122 Bar") == "burger bar" and point_letters("\u02bbOhana") == "ohana"
     assert point_letters("Queen Mary\u2019s  Caf\u00e9-Bar") == point_letters("queen mary's caf\u00e9 bar") == "queen marys cafe bar"
 
@@ -1059,9 +1365,13 @@ def test_reading_of_tags():
         "barrier=bollard", "barrier=bollard maxwidth=2", "barrier=bollard bollard=rising", "barrier=gate", "barrier=gate motor_vehicle=no",
         "barrier=gate access=yes", "barrier=bollard locked=yes", "barrier=lift_gate access=private", "barrier=height_restrictor", "barrier=kerb")
             ] == ["closed", "open", "gate", "gate", "closed", "open", "gate", "gate", "open", "open"]
-    slow = lambda limit, highway="residential": slow_street({"highway": highway, "maxspeed": limit})
-    assert all(map(slow, ("20 mph", "20mph", "5 mph", "30", "32"))) and slow("20 mph", "service") and not slow("20 mph", "tertiary")
-    assert not any(map(slow, ("21 mph", "30 mph", "33", "signals", "20 mph;30 mph", ""))) and not slow_street({"highway": "residential"})
+    limited = lambda limit, highway="residential": slow({"highway": highway, "maxspeed": limit})
+    assert all(map(limited, ("20 mph", "20mph", "5 mph", "30", "32", "30 km/h", "walk", "DE:zone30", "FR:30", "BE:living_street", "GB:zone:20")))
+    assert not any(map(limited, ("21 mph", "30 mph", "33", "signals", "20 mph;30 mph", "", "GB:zone30", "FR:urban", "zone", "living_street")))
+    assert not slow({"highway": "residential"}) and slow({"highway": "living_street"}) and not limited("50", "living_street") and limited("none", "living_street")
+    assert signed_limit({"maxspeed": "signals", "source:maxspeed": "DE:zone:30"}) == 30 and signed_limit({"maxspeed": "50", "zone:maxspeed": "DE:30"}) == 50
+    assert limited("FR:zone 30") and limited("GB:30 km/h") and not limited("\u0663\u0660") and not limited("3 0")
+    assert signed_limit({"source:maxspeed": "2019"}) is None and signed_limit({"source:maxspeed": "30"}) is None
     assert road_numbers("A1(M);a20; B 2173 ;NCN 4") == ("a1 m", "a20") and road_numbers("E15") == ()
     assert [house_numbers(t) for t in ("12A", "12-16", "3;5", "Flat 2", "0")] == [{12}, {12, 16}, {3, 5}, set(), set()]
 

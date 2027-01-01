@@ -3,7 +3,7 @@
 
     python tools/build_osm_disc.py OSM.json --donor DONOR.img --out build/osm_disc/map.iso
         [--box W,S,E,N] [--without FEATURE ...] [--centre LAT,LON] [--cd-id N]
-        [--place NAME --region NAME --country NAME] [--poi-table FILE]
+        [--place NAME --region NAME --country NAME] [--poi-table FILE] [--tertiary RULE]
 
 OSM.json is an Overpass answer: that of tools/build_osm_disc.overpassql for a full map, or an extract of roads alone (query in
 carin/osm/graph.py). DONOR is the image of a 2013/14 BMW CD (DB-REL 34, 2048-byte units, e.g. CD-ID 21462). Only constants
@@ -19,9 +19,21 @@ What the extract holds goes on the disc:
   ground         parks, woods, water, built-up land, railways and place names at all scales. Needs shapely
   coarse         the main roads once more as a coarse road level, for planning long routes. Not on a map without ground, and not when
                  they do not hang together; the tool says so
+  pedestrian     pedestrian streets (highway=pedestrian): class 6, closed to cars in both directions, with names and house numbers. A route can end
+                 in one, but leads through none. Squares are left out, and what joins no road of the map
   pois           points of interest: petrol stations, car parks, hospitals, restaurants and so on, for the menus and as symbols on the map.
                  Which ones is written in carin/osm/poi_categories.toml; --poi-table takes an edited copy of it. Speed cameras are switched
                  off there: the software has no category for them and gives no warning. Needs Python 3.11, to read the table
+Woods, parks and ponds of OpenStreetMap are far more and far finer than on the CDs. The build takes about as many small ones as those
+have: --small-parks, --meadows, --pond; the rules are in carin/osm/greens.py.
+Its lines have three to five times as many points as those of the CDs, too. Three options say by how many metres a line can move for having
+fewer: --road-tolerance for roads (carin/osm/thin.py), --area-tolerance for areas, --outline-tolerance for parks, woods and meadows. 0 gives
+the lines of the first maps: every point of a road, and areas thinned only by steps of the map's grid. No junction moves, and length and
+direction of a road stay those of the full line.
+--old-ground gives the ground as the first maps had it.
+The class of a road is that of its OSM highway value: motorway 0, trunk 1, primary 2, secondary 3, local streets 4, and 5 with a limit of
+20 mph or less. Only the classes 0 to 2 are on the map from 1 km up. A tertiary road is a main road, class 3 and yellow on the map;
+with --tertiary numbered only when OSM has a road number for it (a ref tag), and else a local street.
 A map of roads alone has the main roads for the scales from 1 km up, and one town, --place, with all named streets. --without
 leaves a feature out.
 
@@ -49,19 +61,22 @@ from carin.osm.extract import Ground, MapInput, read_extract  # noqa: E402
 from carin.osm.graph import Plane, RoadGraph, overpass_elements  # noqa: E402
 from carin.osm.numbers import NO_NUMBERS  # noqa: E402
 from carin.osm.pois import TABLE, PoisFound, PoiTable, read_poi_table  # noqa: E402
-from carin.osm.rules import CLOSED_BLOCKED, CLOSED_THROUGH, OFF_MAP, PASSABLE, ROAD_END, WAY_IN  # noqa: E402
+from carin.osm.rules import (ALL, CLOSED_BLOCKED, CLOSED_THROUGH, OFF_MAP, PASSABLE, ROAD_END, TERTIARY, TERTIARY_RULES,  # noqa: E402
+                             WAY_IN)
 from carin.osm.streets import Place, TileGrid, cut_off_streets  # noqa: E402
+from carin.osm.thin import RING_TOLERANCE, ROAD_TOLERANCE  # noqa: E402
 from carin.parser.cf1.tile00 import TileError  # noqa: E402
 from carin.parser.countries import COUNTRY_IDS  # noqa: E402
 from carin.parser.iso import CarinVolume, open_image, to_wgs84  # noqa: E402
 from carin.serializer.database import SECTOR, donor_categories, read_constants  # noqa: E402
 
 COUNTRY_ID_OF = {iso: number for number, iso in COUNTRY_IDS.items()}
-FEATURES = ("towns", "numbers", "restrictions", "barriers", "ground", "coarse", "pois")
+FEATURES = ("towns", "numbers", "restrictions", "barriers", "ground", "coarse", "pois", "pedestrian")
 OUTCOMES = {                       # of a barrier, in the order in which they are printed
     CLOSED_BLOCKED: "closed, no car passes", CLOSED_THROUGH: "closed, on a road that goes on at both sides",
     WAY_IN: "a way in but not a way through", ROAD_END: "at the end of a road", PASSABLE: "open to cars"}
 MOST_IDS = 20                      # OSM ids in a note about points of interest; of more only the number is told
+GREEN_BANDS = (1000, 2500, 5000, 10000, 50000)      # m2, the sizes by which green areas are counted
 BARE = 500                         # metres the map square may reach beyond the roads without a word
 
 
@@ -85,6 +100,16 @@ def position_of(text: str) -> Tuple[float, float]:
     return lat, lon
 
 
+def amount(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        value = -1
+    if not 0 <= value < float("inf"):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number from 0 up")
+    return value
+
+
 def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("osm", type=Path, metavar="OSM.json", help="Overpass JSON with ways and their nodes")
@@ -99,6 +124,24 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     p.add_argument("--poi-table", type=Path, default=TABLE, metavar="FILE",
                    help="which objects become points of interest, an edited copy of carin/osm/poi_categories.toml (default: that file). Tags that "
                         "are new in it have to be in the query too, tools/build_osm_disc.overpassql")
+    p.add_argument("--road-tolerance", type=amount, default=ROAD_TOLERANCE, metavar="M",
+                   help="metres by which the line of a road can move, to have fewer points; roundabouts at most %.0f m. 0: every point of OpenStreetMap "
+                        "(default %%(default)g)" % RING_TOLERANCE)
+    p.add_argument("--area-tolerance", type=amount, default=10.0, metavar="M",
+                   help="metres by which the outline of an area can move at 1 km and closer, to have fewer corners, more at the coarser scales; 0: as "
+                        "fine as the first maps (default %(default)g)")
+    p.add_argument("--outline-tolerance", type=amount, metavar="M", help="the same as --area-tolerance for parks, woods and meadows (default: that of --area-tolerance)")
+    p.add_argument("--small-parks", choices=("few", "usual", "all"), default="usual",
+                   help="small green areas at 1 km and closer. usual: about as many as the CDs have, parks from 300 m2, woods from 1000 m2 in town and "
+                        "2500 m2 elsewhere, away from larger ones; few: nothing under 2500 m2; all: from 500 m2, parks from 300 m2, wherever they are. "
+                        "Areas of 10000 m2 and more are always there (default %(default)s)")
+    p.add_argument("--meadows", choices=("named", "all"), default="all", help="which meadows and heaths are green: all, or those with a name (default %(default)s)")
+    p.add_argument("--pond", type=amount, default=300.0, metavar="M2", help="the smallest water at 1 km and closer, in m2 (default %(default)g)")
+    p.add_argument("--old-ground", action="store_true", help="the ground of the first maps, whatever the options for areas, parks and ponds above say: every green area from 500 m2, "
+                                                             "smaller areas and roads of class 3 at the coarser scales, no roundabouts of main roads")
+    p.add_argument("--tertiary", choices=TERTIARY_RULES, default=ALL,
+                   help="which tertiary roads are main roads (class 3); the others are local streets. all: every one; numbered: those with "
+                        "a road number, a ref tag (default %(default)s)")
     p.add_argument("--place", default="Chislehurst",
                    help="the name of the map; also the town of all streets when the extract has no places (default %(default)s)")
     p.add_argument("--region", default="Kent",
@@ -115,7 +158,7 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
 
 
 def leave_out(data: MapInput, features: Collection[str]) -> MapInput:
-    """The input without these FEATURES; "coarse" is no part of it. The roads and their order stay, since the turn restrictions count on it."""
+    """The input without these FEATURES; "coarse" is no part of it, and "pedestrian" is for `read_extract`. The roads and their order stay, since the turn restrictions count on it."""
     def roads(**changes) -> RoadGraph:
         return RoadGraph(tuple(replace(r, **changes) for r in data.graph.roads))
 
@@ -170,7 +213,7 @@ def streets_report(built: MapDatabase) -> List[str]:
                    f"{len(t.nodes6)} edge nodes, {len(names)} names, {street.size()} bytes")
     out += [f"main roads: block {block_id:#x}, {count} lines" for block_id, count in built.lines.items()]
     if not built.lines:
-        out.append("note: no road is tertiary or higher, so the map is empty from 1 km up; in the emulator the software starts at 1 km, zoom in to see it")
+        out.append("note: no road is primary or higher, so the map is empty from 1 km up; in the emulator the software starts at 1 km, zoom in to see it")
     x0, y0, x1, y1 = bounds_of(built)
     roads = [road for street in built.tiles.values() for road in street.roads]
     out.append(f"area: {x0:.4f},{y0:.4f},{x1:.4f},{y1:.4f} (W,S,E,N)")
@@ -181,6 +224,9 @@ def streets_report(built: MapDatabase) -> List[str]:
         for s in street.tile.segs:
             metres[s.raw[0x10] & 15] += s.u16(0x0C)
     out.append(f"road classes: {', '.join(f'{road_class}: {metres[road_class] / 1000:.1f} km' for road_class in sorted(metres))}")
+    full = sum(len(line) - 2 for street in built.tiles.values() for line in street.lines)
+    drawn = sum(len(s.shape) for street in built.tiles.values() for s in street.tile.segs)
+    out.append(f"shape points of the roads: {drawn} of {full}, {1000 * drawn / max(1, sum(metres.values())):.1f} per km")
     if built.grid.width < TileGrid.width:
         out.append(f"note: the streets are dense, so all street tiles are {built.grid.width} x {built.grid.height} CARIN units, not "
                    f"{TileGrid.width} x {TileGrid.height}")
@@ -188,6 +234,28 @@ def streets_report(built: MapDatabase) -> List[str]:
     if unwritable:
         out.append(f"note: {len(unwritable)} street names have no letter that the disc can store; these streets are on it without a name")
     return out
+
+
+def tertiary_report(built: MapDatabase, data: MapInput) -> List[str]:
+    """What the rule for tertiary roads did on this map."""
+    metres = Counter()
+    for street in built.tiles.values():
+        for s, road in zip(street.tile.segs, street.roads):
+            if road.highway in TERTIARY:
+                metres["restricted" if road.restricted else "minor" if road.minor else "main"] += s.u16(0x0C)
+    if not metres:
+        return []
+    return [f"tertiary roads, by the rule {data.tertiary!r}: {metres['main'] / 1000:.1f} km are main roads, {metres['minor'] / 1000:.1f} km local streets, "
+            f"{metres['restricted'] / 1000:.1f} km private or gated"]
+
+
+def walkways_report(built: MapDatabase) -> List[str]:
+    """The pedestrian streets; how many were left out is among the notes of the extract."""
+    found = [(s.u16(0x0C), label.name) for street in built.tiles.values() for s, road, label in zip(street.tile.segs, street.roads, street.labels) if road.on_foot]
+    if not found:
+        return []
+    return [f"pedestrian streets: {sum(metres for metres, _ in found) / 1000:.1f} km in {len(found)} segments, {len({name for _, name in found if name})} names; "
+            "no route leads through one"]
 
 
 def coarse_report(built: MapDatabase) -> List[str]:
@@ -257,6 +325,15 @@ def ground_report(built: MapDatabase, data: MapInput) -> List[str]:
         return []
     out = [f"ground: {counted(a.kind for a in data.ground.areas)}", f"lines: {counted(line.kind for line in data.ground.lines)}"]
     out += by_reason("parts of areas", ((f"r{relation}", fault) for relation, fault in data.ground.faults))
+    drawn = built.ground
+    if drawn and drawn.greens:
+        bands = Counter(next((f"under {limit}" for limit in GREEN_BANDS if size < limit), f"from {GREEN_BANDS[-1]}") for size in drawn.greens)
+        names = [*(f"under {limit}" for limit in GREEN_BANDS), f"from {GREEN_BANDS[-1]}"]
+        out.append(f"green areas at 1 km and closer: {len(drawn.greens)}; by m2 {', '.join(f'{name}: {bands[name]}' for name in names)}")
+    if drawn and drawn.left_out:
+        out.append(f"green areas not drawn: {', '.join(f'{n} {reason}' for reason, n in sorted(drawn.left_out.items(), key=lambda r: (-r[1], r[0])))}")
+    if drawn and drawn.others_left_out:
+        out.append(f"not drawn as areas of their own at 1 km and closer: {', '.join(f'{n} {what}' for what, n in drawn.others_left_out.items())}")
     edge = bare_edge(built, data.graph.extent())
     if edge > BARE:
         out.append(f"note: the map square reaches {edge / 1000:.1f} km beyond the roads of the extract; the ground is bare there")
@@ -305,7 +382,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     a = parse_args(argv)
     try:
         table = None if "pois" in a.without else read_poi_table(a.poi_table)
-        data = leave_out(read_extract(overpass_elements(a.osm), table), a.without)
+        data = leave_out(read_extract(overpass_elements(a.osm), table, a.tertiary, "pedestrian" not in a.without), a.without)
         west, south, east, north = a.box or data.graph.extent()
         image = open_image(str(a.donor))
         try:
@@ -315,8 +392,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         if table:
             table.refuse_unknown(donor_categories(constants))
         place = Place(a.place, a.region, a.country, COUNTRY_ID_OF[a.country_code])
+        rules = None
+        if data.ground:
+            from carin.osm.ground import GroundRules                  # imports shapely
+            rules = GroundRules(a.area_tolerance, a.outline_tolerance, a.small_parks, a.meadows == "all", a.pond, a.old_ground)
         built = build_map(data, constants, place, box=a.box, centre=a.centre and (a.centre[1], a.centre[0]),
-                          coarse_level=False if "coarse" in a.without else None)
+                          coarse_level=False if "coarse" in a.without else None, ground_rules=rules,
+                          road_tolerance=a.road_tolerance)
         cd_id = default_cd_id(built.data) if a.cd_id is None else a.cd_id
         iso = build_image(built.data, constants, a.place, cd_id)
         a.out.parent.mkdir(parents=True, exist_ok=True)
@@ -333,7 +415,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print("taken from the donor:")
     for line in constants.taken:
         print(f"  {line}")
-    for line in (*streets_report(built), *coarse_report(built), *places_report(built), *rules_report(built, data), *ground_report(built, data),
+    for line in (*streets_report(built), *tertiary_report(built, data), *walkways_report(built), *coarse_report(built), *places_report(built), *rules_report(built, data), *ground_report(built, data),
                  *(pois_report(built, data.pois, table) if table else ()), *cut_off_report(built)):
         print(line)
     if data.notes:
