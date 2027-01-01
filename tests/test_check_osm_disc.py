@@ -435,7 +435,13 @@ def full_elements(ways=FULL_WAYS):
     return out
 
 
-def ground(park=((200, 200), (200, 900), (1500, 900), (1500, 200)), works=(), without_a3=False):
+def long_named(data, letters):
+    """The map with Zebra Road under a longer name."""
+    name = ("zebra " * 20)[:letters - 1] + "z"
+    return replace(data, graph=replace(data.graph, roads=tuple(replace(r, name=name) if r.name == "Zebra Road" else r for r in data.graph.roads)))
+
+
+def ground(park=((200, 200), (200, 900), (1500, 900), (1500, 200)), works=(), without_a3=False, meadow="long meadow"):
     """All six scale layers without shapely: a town with a park, the name of the town, a road and a railway; 0x1C has only
     the trunk road, those after it no lines. On the layers from 0x15 on the park and the town say that they are as large as an area there must be. `park` is what 0x16
     has, in grid steps; `works` are the layers on which the town is an industrial area too. One line is the A3 and Fast Way behind it."""
@@ -460,7 +466,7 @@ def ground(park=((200, 200), (200, 900), (1500, 900), (1500, 200)), works=(), wi
                 least = checker.SMALLEST.get(block_type, {})
                 grown = max(size(town), least.get(BUILT_UP, 0))
                 green_size = max(size(green), least.get(GREEN, 0))
-                areas = [Area(BUILT_UP, None, grown, at(50, 30), town), Area(GREEN, "long meadow", green_size, at(20, 12), green),
+                areas = [Area(BUILT_UP, None, grown, at(50, 30), town), Area(GREEN, meadow, green_size, at(20, 12), green),
                          Area(BUILT_UP, "testham", 8e6, name, (tuple((v - b) // step * step + b for v, b in zip(name, box)),))]
                 if block_type in (0x16, 0x15, 0x1C):
                     road = lambda *nodes: tuple((x0 + 64 * u // step * step, y0 + 64 * v // step * step) for u, v in map(MORE_NODES.get, nodes))
@@ -1029,6 +1035,29 @@ def test_areas_that_are_not_on_the_disc_or_not_in_the_input(tmp_path, full_data,
     meadow = water(400, 110)
     meadow[-1]["tags"] = {"landuse": "meadow"}
     assert re.match(r"the meadow way 400 \(no name\) .* 0 % of it is drawn", faults(extract=meadow)[0]) and faults(extract=meadow, meadows=False) == []
+
+
+@pytest.mark.parametrize("letters, faults", [(75, 0), (76, 1)])
+def test_a_name_on_the_map_that_the_software_does_not_stand(tmp_path, full_data, constants, letters, faults):
+    path, layers = tmp_path / "map.iso", ground(meadow="m" * letters)
+    path.write_bytes(image_of(full_data, constants, layers=layers))
+    found = [f for f in check_image(path).faults if "letters" in f.text]
+    assert bool(found) == bool(faults) and all(f.kind == "scale layer" and "has a name of 76 letters: the software restarts" in f.text for f in found)
+
+
+@pytest.mark.parametrize("letters, faults", [(84, 0), (85, 1)])
+def test_a_street_name_that_the_software_does_not_stand(tmp_path, full_data, constants, letters, faults):
+    path = tmp_path / "map.iso"
+    path.write_bytes(image_of(long_named(full_data, letters), constants))
+    found = [f for f in check_image(path).faults if "letters" in f.text]
+    assert bool(found) == bool(faults) and all(f.kind == "names" and "has 85 letters" in f.text for f in found)
+
+
+def test_names_on_the_map_are_cut_as_in_the_builder():
+    from carin.osm.ground import map_text
+    words = "Cuckoo Wood & the Long Dingle Local Nature Reserve/ SSSI/ Old Country Geosite"
+    for name in (words, words[:64], words[:65], words[:63] + " " + words, "x" * 70, "y" * 64 + " z", "x" * 70 + " y", "Green"):
+        assert checker.map_spelling(name) == map_text(name) and len(map_text(name)) <= 64
 
 
 def test_a_river_in_pieces_that_is_not_on_the_far_layers(tmp_path, full_data, constants):

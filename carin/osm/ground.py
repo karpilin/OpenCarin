@@ -87,6 +87,7 @@ SMALLEST_HOLE = 20_000                 # in built-up area
 TRACKS = 50.0                          # railway tracks this near to a longer one are not drawn
 SHORTEST_TRACK = 150.0
 SHORTEST_RIVER = 5_000                 # all of its length in the extract; on CD 21462 the brooks around Chislehurst are left out
+LONGEST_NAME = 64                      # letters. Run in the emulator, the software restarts when it draws one of 76, with 75 it does not; the discs have at most 37
 NAMED_FROM = 20_000                    # smaller areas have no name on the map: they would take the room from others
 SITE_IN_TOWN = 10_000                  # smallest industrial estate, hospital and the like on 0x16: built-up land has another colour anyway. Those at most
                                        # greens.GAP apart are measured together: the discs have such a pair as one estate. With a lower limit more small
@@ -180,10 +181,12 @@ class Course(NamedTuple):
 
 
 def map_text(name: Optional[str]) -> Optional[str]:
-    """A name as it is written on the map; None when there is none, or when the disc has no letters for it."""
+    """A name as it is written on the map; None when there is none, or when the disc has no letters for it. One that is too long ends after a word."""
     name = " ".join((name or "").split())
     text = disc_text(name)                                            # puts "?" for what Latin-1 does not have
-    return text if text and text.count("?") == name.count("?") else None
+    if not text or text.count("?") != name.count("?"):
+        return None
+    return text if len(text) <= LONGEST_NAME else text[:LONGEST_NAME + 1].rpartition(" ")[0] or text[:LONGEST_NAME]
 
 
 def category_of(tags: Tags) -> Optional[int]:

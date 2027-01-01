@@ -98,6 +98,14 @@ def test_map_text():
     assert map_text("\u041f\u0430\u0440\u043a") is None and map_text(" ") is None and map_text(None) is None
 
 
+def test_a_name_that_is_too_long_ends_after_a_word():
+    """The software restarts when it draws one of 76 letters."""
+    assert map_text("Cuckoo Wood & the Long Dingle Local Nature Reserve/ SSSI/ Old Country Geosite") == "cuckoo wood & the long dingle local nature reserve/ sssi/ old"
+    for name in ("a" * 64, "a" * 32 + " " + "b" * 31):
+        assert map_text(name) == name and map_text(name + " c") == name
+    assert map_text(name + "b") == "a" * 32 and map_text("a" * 65) == "a" * 64
+
+
 def test_categories():
     assert category_of({"leisure": "park", "natural": "wood"}) == category_of({"natural": "wood"}) == GREEN
     assert category_of({"landuse": "basin"}) == WATER and category_of({"landuse": "basin", "basin": "detention"}) is None

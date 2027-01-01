@@ -184,6 +184,8 @@ MAX_OFF = MAX_STEPS * 2 ** 0.5                # the same in x and in y, as a dis
 CORNER_STEP = 1.0                             # a cut point is kept off the tile corners by one step more
 AT_TIP = 2                                    # steps between a cut and the tip of a road that turns back there
 TOTAL_TOLERANCE = 0.005                       # street length of the whole disc
+MOST_DRAWN, MOST_ON_THE_MAP = 75, 64          # letters of a name on a scale layer: what the software stands, what the builder writes
+MOST_OF_A_STREET = 84                         # letters of a street name that it stands; with 88 its process for the database ends in an exception
 NAME_TOLERANCE, NAME_METRES = 0.01, 10.0      # street length per name: the larger of the two
 RING_TOLERANCE = 1.0                          # metres: the most that the line of a roundabout moves, whatever --road-tolerance is
 AS_WELL = 0.05                                # metres that an exact distance can come out larger here
@@ -1217,6 +1219,8 @@ class Disc:
             name += len(entries)
             district += bool(r[1])
         labels = t.labels[1:-1]
+        for name in sorted({x.name for x in labels if x.name and len(x.name) > MOST_OF_A_STREET}):
+            bad("names", f"street {name!r} has {len(name)} letters: the software does not stand more than {MOST_OF_A_STREET}")
         named = [x.name.encode("latin-1") for x in labels if x.name]
         wrong = next(((a, b) for a, b in zip(named, named[1:]) if a > b), None)
         if wrong:
@@ -1672,6 +1676,8 @@ class Disc:
                     self.labels.append(MapLabel("area" if len(points) > 1 else "place", text, records[i][3:5], block_id))
             if text and code in MAIN_ROADS:
                 self.labels.append(MapLabel("road", text, None, block_id))
+            if len(text) > MOST_DRAWN:
+                bad(f"{what} has a name of {len(text)} letters: the software restarts when it draws more than {MOST_DRAWN}")
             size = lines[i - n1][2] if i >= n1 else records[i][2]
             if i >= n1 and code in MAIN_ROADS:
                 self.road_lines[self.types[block_id]].append((code, points))
@@ -2554,7 +2560,11 @@ class Osm:
 
 
 def map_spelling(name: str) -> str:
-    return " ".join(spelling(" ".join(name.split())).split())
+    """As on the scale layers: a name of more than MOST_ON_THE_MAP letters is cut at the last blank before."""
+    text = " ".join(spelling(" ".join(name.split())).split())
+    while len(text) > MOST_ON_THE_MAP:
+        text = text[:text.rfind(" ")] if " " in text else text[:MOST_ON_THE_MAP]
+    return text
 
 
 def read_osm(path: Path) -> Osm:
