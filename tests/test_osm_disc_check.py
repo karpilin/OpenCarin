@@ -27,6 +27,7 @@ from carin.osm.streets import attributes  # noqa: E402
 from carin.parser.cf1.tile00 import Tile00  # noqa: E402
 from tests.poi_fixture import with_poi_blocks  # noqa: E402
 from tests.test_small_disc import made_up_constants  # noqa: E402
+from tools.verify import check_osm_disc  # noqa: E402
 
 ACCEPT = ["unit_disc.py", "--expect", "accepted"]
 needs_a_table = pytest.mark.skipif(sys.version_info < (3, 11), reason="the table of the points of interest is read with tomllib")
@@ -48,6 +49,7 @@ def machine(tmp_path, monkeypatch):
                                   ["donor.img", "ground"], ["donor.img", "--map", "full", "drawn"], ["donor.img", "--map", "full", "--without", "park", "ground"],
                                   ["donor.img", "symbols"], ["donor.img", "--map", "full", "symbols"], ["donor.img", "--map", "points", "--without", "slow", "symbols"],
                                   ["donor.img", "colours"], ["donor.img", "--map", "full", "colours"], ["donor.img", "--map", "classes", "--without", "coarse", "colours"],
+                                  ["donor.img", "edges"], ["donor.img", "--map", "edge", "--without", "coarse", "edges"], ["donor.img", "--map", "edge", "colours"],
                                   ["donor.img", "--map", "points", "poi_route.py", "--category", "BANKS"], ["donor.img", "--map", "full"], ["donor.img", "--map", "other", *ACCEPT], ["donor.img", "--without", "park", *ACCEPT],
                                   ["donor.img", "--map", "full", "--without", "roads", *ACCEPT]])
 def test_usage(argv, capsys):
@@ -112,10 +114,12 @@ def digest(built):
 
 @needs_a_table
 @pytest.mark.parametrize("name, bytes_then", [
-    ("full", "a42d167b7d40c471"), ("points", "490d7e42f71b3eb8"),
-    ("cameras", "3c66589f4899351f"), ("line", "378da5a25fb7b7d9"), ("dense", "465890833ba3331b")])
+    ("full", "6e8b40f71570d207"), ("points", "005c0d457a2bcd66"),
+    ("cameras", "f9b44956a7d5f891"), ("line", "68ec1fe90204af4f"), ("dense", "33e255d84e01fdab")])
 def test_the_made_up_maps_with_all_old_options(constants, name, bytes_then):
-    """--road-tolerance 0 --tertiary all --old-ground. The digests were taken from the code before there were such options (commit 489aaf8)."""
+    """--road-tolerance 0 --tertiary all --old-ground. The digests were taken from the code before there were such options (commit 489aaf8).
+    All five changed twice since: by the word of the closing segment record of the coarse tiles (`Tile00.build`), and by 1 m in the distance to the
+    coarse level at +0x68 of some street tiles, which is measured at the latitude of the tile now (`step_metres`)."""
     pytest.importorskip("shapely")
     from carin.osm.ground import GroundRules
     data = osm_disc.read_extract(invented_map.elements(invented_map.MAPS[name]), osm_disc.poi_table(name), "all")
@@ -143,6 +147,30 @@ def test_another_kind_of_disc_is_no_proof(tmp_path, constants, block_type, at, v
 def test_a_network_that_cannot_be_built(tmp_path, constants):
     with pytest.raises(osm_disc.NotBuilt, match="cannot be built"):
         osm_disc.build(constants, tmp_path / "a.iso", without=[tags["name"] for _, _, tags in osm_disc.WAYS])
+
+
+# ---------------------------------------------------------------- "edges"
+def test_the_discs_with_a_bridge_on_a_tile_edge(tmp_path, constants):
+    """Two roads that do not meet are cut at one point of the edge: in both tiles they have one edge node, or one each."""
+    checks = {}
+    for name, (shared, ring) in osm_disc.EDGE_DISCS.items():
+        path = tmp_path / "a.iso"
+        osm_disc.build_invented(constants, path, "edge", shared_cuts=shared)
+        assert osm_disc.shared_edge_nodes(path, ring) == (2 if shared else 0)
+        assert osm_disc.shared_edge_nodes(path, False) == (2 if shared else 0)              # it changes nothing when it is not asked to
+        found = check_osm_disc.check_image(path).kinds()
+        checks[name] = {kind: n for kind, n in found.items() if kind not in ("block id", "superblock")}     # those are of the made-up donor
+    assert checks == {osm_disc.ONE_EACH: {}, osm_disc.COMES_BACK: {"node chains": 2, "edge nodes": 2, "tile rules": 2}, osm_disc.ONE_FOR_BOTH: {"edge nodes": 2}}
+
+
+def test_judge_edges():
+    round_, short = invented_map.WAY_ROUND, invented_map.SHORT_CUT
+    assert round(round_ / 1000) == 89 and round(short / 1000) == 45
+    good = {osm_disc.ONE_EACH: 89_000.0, osm_disc.COMES_BACK: None, osm_disc.ONE_FOR_BOTH: 45_000.0}
+    holds = lambda **changes: [ok for ok, _ in osm_disc.judge_edges({**good, **{getattr(osm_disc, k): v for k, v in changes.items()}})]
+    assert holds() == [True] * 3 == holds(COMES_BACK=61_000.0)
+    assert holds(ONE_EACH=45_000.0) == holds(ONE_EACH=None) == [False, True, True]
+    assert holds(COMES_BACK=89_000.0) == [True, False, True] and holds(ONE_FOR_BOTH=89_000.0) == holds(ONE_FOR_BOTH=None) == [True, True, False]
 
 
 # ---------------------------------------------------------------- the maps of invented_map.py
@@ -392,6 +420,51 @@ def test_the_check_of_the_slip_roads(tmp_path, constants):
     image.close()
     assert found == {(1, "arrives", 0): 1, (2, "leaves", 0): 1}
     assert "FAIL 1" not in run_check("slip_roads.py", path, "--stride", "1") and "1 of 1 slip roads of form 1" in run_check("slip_roads.py", path, "--stride", "1")
+
+
+def test_the_check_of_the_chains(tmp_path, constants):
+    """road_chains.py on a disc of our own with two roads on one edge node and a roundabout, and on the same one damaged in one place."""
+    u16 = lambda data, at: osm_disc.struct.unpack_from(">H", data, at)[0]
+    x, y = invented_map.EDGE.ways[-1][1][0]                                   # the end of the trip, in the north
+    ring = ((x, y), (x + 60, y + 60), (x, y + 120), (x - 60, y + 60), (x, y))
+    roads = invented_map.Invented(ways=(*invented_map.EDGE.ways, ("ring", ring, {"highway": "primary", "junction": "roundabout", "oneway": "yes"})))
+    path = tmp_path / "a.iso"
+    built = osm_disc.build_map(osm_disc.read_extract(invented_map.elements(roads)), constants, osm_disc.PLACE, coarse_level=True, grid=invented_map.EDGE_GRID,
+                               shared_cuts=True)
+    path.write_bytes(osm_disc.build_image(built.data, constants, "x", 90_001))
+    good = path.read_bytes()
+
+    def faults(*options):
+        return [line.split(":")[0] for line in run_check("road_chains.py", path, *options).splitlines() if line.startswith("FAIL")]
+
+    assert faults() == [] and faults("--edge-nodes", "0:1") == ["FAIL 0x00"]
+    image, places = osm_disc.IsoImage(str(path)), {}
+    volume = osm_disc.CarinVolume(image)
+    for block in volume.walk():
+        if block.type in (0x00, 0x03):
+            at = (volume.parts[0].lba + block.sector) * 2048
+            size = 26 if block.type else 32
+            (s4, n4), (s5, n5) = ((u16(good, at + 8 + 4 * k), u16(good, at + 10 + 4 * k)) for k in (4, 5))
+            places.setdefault(("closing", block.type), at + s4 + size * n4)
+            for o in range(at + s5, at + s5 + 8 * n5, 8):
+                first = at + u16(good, o + 4)
+                link = first + (6 if at + u16(good, first) == o else 8)
+                if at + u16(good, link) != first:                              # a node with two segments or more
+                    places.setdefault("node", (o, u16(good, link), link))
+            for o in range(at + s4, at + s4 + size * n4, size):
+                if good[o + 0x11] & 15 == 6:
+                    places.setdefault("roundabout", o + 0x0A)
+    image.close()
+    node, second, link = places["node"]
+    damage = {"order": (node + 4, second), "inner nodes": (link, 0), "edge bit": (node + 6, u16(good, node + 6) | 0x2000),
+              "roundabouts": (places["roundabout"], u16(good, places["roundabout"]) & 0xFFF0 | 2)}
+    for rule, (at, value) in [*damage.items(), ("closing", (places["closing", 0x03], 0)), ("closing", (places["closing", 0x00], 60))]:
+        data = bytearray(good)
+        osm_disc.struct.pack_into(">H", data, at, value)
+        path.write_bytes(data)
+        assert faults() == [f"FAIL {rule}"]
+    path.write_bytes(good)
+    assert osm_disc.shared_edge_nodes(path, True) == 2 and faults() == ["FAIL edge nodes"]
 
 
 def test_a_ban_over_a_tile_edge(constants):

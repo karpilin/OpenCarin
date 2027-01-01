@@ -11,6 +11,7 @@
         --town TESTHAM --street "BADGER ROW" --expect route_km=1.2
     python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points symbols
     python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map classes colours
+    python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map edge edges
     python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map points poi_route.py --category "PETROL STATIONS" --pick CURLEW --route \\
         --expect result=route
 
@@ -41,6 +42,9 @@ What comes next:
                  compares the maps before and after the list of a category was opened, see judge_symbols()
   colours        only with --map classes: boots the discs of COLOUR_DISCS, in which the test road has another class in the street tiles, or another line
                  or none in the scale layers, and compares colour and width of that road, see judge_colours()
+  edges          only with --map edge: a trip on each of the three discs of EDGE_DISCS. The roads of that map that only cross each other have an edge
+                 node each, as the build tool makes them; or both have the same one, and the links from segment to segment there come back to the first,
+                 or end with 0, as on the CDs. Compares the distances, see judge_edges()
 
 Exit codes, as in unit_disc.py and unit_tool.py: 0 every expectation holds, 1 one does not, 2 usage, 3 an error, also when the image cannot be
 built or is not made of the blocks named above: that says nothing about the software. 77 the check cannot run here (not
@@ -114,8 +118,8 @@ WAY_TO_WALRUS = (13, 25, 3, 4, 5, 6, 30)         # nodes
 TYPES = (0x00, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x12, 0x13, 0x16)
 BUILD_INFO = 0x13
 TOOLS = ("unit_disc.py", "trace_disc.py", "drive_route.py", "poi_route.py")
-DRAWN, GROUND_DRAWN, SYMBOLS, COLOURS = "drawn", "ground", "symbols", "colours"
-ROADS, FULL, POINTS, CAMERAS, CLASSES = "roads", "full", "points", "cameras", "classes"              # values of --map; "roads" is the network above
+DRAWN, GROUND_DRAWN, SYMBOLS, COLOURS, EDGES = "drawn", "ground", "symbols", "colours", "edges"
+ROADS, FULL, POINTS, CAMERAS, CLASSES, EDGE = "roads", "full", "points", "cameras", "classes", "edge"          # values of --map; "roads" is the network above
 COARSE, NUMBERS, CATEGORIES, POI_TYPES = 0x03, 0x04, 0x07, (0x06, 0x10, 0x11)
 LEVEL_MARKS, FALSE_LEVEL = "level-marks", 1000
 PETROL = 12
@@ -203,15 +207,16 @@ def unlist(path: Path, code: int) -> None:
     path.write_bytes(data)
 
 
-def build_invented(constants, path: Path, name: str, without: Collection[str] = ()) -> str:
-    """The same as `build` for a map of invented_map.py, without these THINGS."""
+def build_invented(constants, path: Path, name: str, without: Collection[str] = (), shared_cuts: bool = False) -> str:
+    """The same as `build` for a map of invented_map.py, without these THINGS. `shared_cuts`: see carin.osm.streets.cut_roads."""
     if LEVEL_MARKS in without:
         words = bytearray(constants.street_words)
         struct.pack_into(">3I", words, LEVEL_WORDS - STREET_WORDS[0], *[FALSE_LEVEL] * 3)
         constants = replace(constants, street_words=bytes(words))
     try:
         found = read_extract(invented_map.elements(invented_map.MAPS[name], [t for t in without if t in invented_map.LEAVE]), poi_table(name))
-        built = build_map(leave_out(found, without), constants, PLACE, coarse_level="coarse" not in without)
+        built = build_map(leave_out(found, without), constants, PLACE, coarse_level="coarse" not in without,
+                          grid=invented_map.EDGE_GRID if name == EDGE else None, shared_cuts=shared_cuts)
         path.write_bytes(build_image(built.data, constants, PLACE.name, default_cd_id(built.data)))
     except (ValueError, TileError) as e:
         raise NotBuilt(f"the image cannot be built: {e}") from None
@@ -595,6 +600,72 @@ def colours(donor: Path, fw, work: Path) -> int:
     return verdict(judge_colours({name: pictures for name, (pictures, _) in results.items()}), [n for _, n in results.values()])
 
 
+# ---------------------------------------------------------------- "edges"
+ONE_EACH, COMES_BACK, ONE_FOR_BOTH = "an edge node each", "one edge node, its chain a ring", "one edge node, its chain ends with 0"
+EDGE_DISCS = {ONE_EACH: (False, False), COMES_BACK: (True, True), ONE_FOR_BOTH: (True, False)}       # name: both roads are cut at one point, the chain there comes back
+SAME_TRIP = 1500                                 # metres between the distance shown, in whole kilometres, and the length of the way
+
+
+def shared_edge_nodes(path: Path, close: bool) -> int:
+    """How many edge nodes of the road tiles have two segments or more; with `close` the last one of each names the first as the next, as this
+    repository wrote it until it read the chains of the CDs again."""
+    image, data, found = IsoImage(str(path)), bytearray(path.read_bytes()), 0
+    try:
+        volume = CarinVolume(image)
+        for block in list(volume.walk()):
+            if block.type not in (0x00, COARSE):
+                continue
+            tile = Tile00.parse(volume.block(block.sector).payload, volume.layout, volume.sector_size)
+            shared = [n for n in tile.nodes6 if len(tile.members(n)) > 1]
+            found += len(shared)
+            for node in shared if close else ():
+                _, _, end, last = tile.members(node)[-1]
+                setattr(last, "nxt_" + end, node.first)
+            at, built = (volume.parts[0].lba + block.sector) * volume.sector_size, tile.build()
+            data[at:at + len(built)] = built
+    finally:
+        image.close()
+    path.write_bytes(data)
+    return found
+
+
+def trip(fw, flash: Path, disc: Path, log: Path) -> Tuple[Optional[float], int]:
+    """(metres to Badger Row as the guidance page shows them once they have not changed for 20 s, None without a route; processor exceptions)."""
+    with Navigator(fw, flash, disc=disc, gps=invented_map.lonlat(invented_map.EDGE_CAR)[::-1], log_dir=log) as unit:
+        unit.boot_to_menu()
+        unit.open_navigation()
+        unit.enter_destination("TESTHAM", "BADGER ROW", "UNITED KINGDOM")
+        route = unit.start_guidance(timeout=120_000, stable=20_000)
+    return route.remaining_m if route.found else None, count_traps(log / "console.txt")
+
+
+def judge_edges(trips: Mapping[str, Optional[float]]) -> List[Tuple[bool, str]]:
+    """(holds, sentence) for the distances on EDGE_DISCS."""
+    def check(name: str, way: float, what: str, want: bool = True) -> Tuple[bool, str]:
+        shown = trips[name]
+        text = "no route" if shown is None else f"a route of {shown / 1000:g} km"
+        return (shown is not None and abs(shown - way) <= SAME_TRIP) == want, f"{name}: {text}; {what}, {way / 1000:.0f} km"
+
+    return [check(ONE_EACH, invented_map.WAY_ROUND, "expected the only way there is"),
+            check(COMES_BACK, invented_map.WAY_ROUND, "expected none, or another than the only way there is", False),
+            check(ONE_FOR_BOTH, invented_map.SHORT_CUT, "expected the way with the turn that does not exist")]
+
+
+def edges(donor: Path, fw, work: Path) -> int:
+    constants = donor_constants(donor)
+    with tempfile.TemporaryDirectory(prefix="osm-", dir=work) as folder:
+        flash = make_flash(fw, work, "en", invented_map.lonlat(invented_map.EDGE_CAR)[::-1])
+        results = {}
+        for number, (name, (shared, ring)) in enumerate(EDGE_DISCS.items()):
+            image = Path(folder) / f"{number}.iso"
+            print(f"INFO {name}: blocks {build_invented(constants, image, EDGE, shared_cuts=shared)}", flush=True)
+            nodes = shared_edge_nodes(image, ring)
+            if bool(nodes) != shared:
+                raise NotBuilt(f"{nodes} edge nodes of the disc have two segments on a side")
+            results[name] = trip(fw, flash, image, Path(folder) / str(number))
+    return verdict(judge_edges({name: shown for name, (shown, _) in results.items()}), [n for _, n in results.values()])
+
+
 # ---------------------------------------------------------------- a tool with the disc
 def tool_options(options: Sequence[str], tracks: Mapping[str, Path]) -> List[str]:
     """The options with the name of a track replaced by its file, and with the position when they name none."""
@@ -633,7 +704,7 @@ def parse_map(argv: Sequence[str]) -> Tuple[str, List[str], List[str]]:
 
 
 def main(argv: Sequence[str]) -> int:
-    usage = (f"usage: osm_disc.py DONOR {DRAWN} | DONOR --map {FULL} {GROUND_DRAWN} | DONOR --map {POINTS} {SYMBOLS} | DONOR --map {CLASSES} {COLOURS} | "
+    usage = (f"usage: osm_disc.py DONOR {DRAWN} | DONOR --map {FULL} {GROUND_DRAWN} | DONOR --map {POINTS} {SYMBOLS} | DONOR --map {CLASSES} {COLOURS} | DONOR --map {EDGE} {EDGES} | "
              f"DONOR [--map {'|'.join(invented_map.MAPS)} [--without THING]...] {'|'.join(TOOLS)} OPTIONS (at least one --expect)\n"
              f"THING: {', '.join(THINGS)}")
     try:
@@ -642,7 +713,7 @@ def main(argv: Sequence[str]) -> int:
         print(f"{e}\n{usage}", file=sys.stderr)
         return USAGE
     pictures = {(DRAWN,): (drawn, ROADS), (GROUND_DRAWN,): (ground, FULL), (SYMBOLS,): (symbols, POINTS),
-                (COLOURS,): (colours, CLASSES)}.get(tuple(rest))
+                (COLOURS,): (colours, CLASSES), (EDGES,): (edges, EDGE)}.get(tuple(rest))
     if not (pictures and pictures[1] == name and not without or rest and rest[0] in TOOLS and any(o.startswith("--expect") for o in rest[1:])):
         print(usage, file=sys.stderr)
         return USAGE

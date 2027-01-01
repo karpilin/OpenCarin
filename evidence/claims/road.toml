@@ -33,7 +33,7 @@ statement = "In a 0x00 street tile, a non-zero S4 +0x06 (+0x08) is the offset of
 status = "verified"
 docs = ["docs/carindb/03-road-network.md#67-types-0x000x03--road-graph-routing-2026-09-28"]
 source = "own"
-notes = "Sampled (115 tiles): 106,235 pointers, 0 to a record without the shared node, 169 to the sentinel record (last S4 record). The docs say 'the target always shares the node' and '0 = none'; the sentinel case is not documented (see AUDIT). 21734: 106,075 pointers, 0 to a record without the shared node, 162 to the sentinel record."
+notes = "Sampled (115 tiles): 106,235 pointers, 0 to a record without the shared node, 169 to the record that the check calls the sentinel. 21734: 106,075 pointers, 0 to a record without the shared node, 162 to that record. Corrected: it is no sentinel. The count in the section table is that of the segments, and the closing record comes after them, but the check takes the last segment for it (road_s4_graph.py, n4 - 1). So these pointers name the last segment, and the last words of the statement describe a case that does not occur. Shown on two other discs, as 21708 and 21734 were not at hand (run once, not a check): all 174 pointers of this kind in 121 tiles of 21729 and all 214 in 154 tiles of 21735 name the last segment, which shares the node, and none names the closing record. ROAD-0064 checks it on 21462 and 21729. The statement is left as it was, since it is not false."
 [claim.scope]
 discs = ["21708", "21734"]
 db_rel = [34]
@@ -398,11 +398,11 @@ notes = "CD 2952 only (2,638 and 2,640 in 3,000 tiles)."
 
 [[claim]]
 id = "ROAD-0035"
-statement = "The segments meeting at a node form a cycle (node first-segment offset, then each segment's +0x06 / +0x08) ordered clockwise by leaving bearing starting from the smallest bearing."
+statement = "The segments meeting at an inner node (section 5) form a cycle (node first-segment offset, then each segment's +0x06 / +0x08) ordered clockwise by leaving bearing starting from the smallest bearing."
 status = "partial"
 docs = ["docs/carindb/03-road-network.md#67-types-0x000x03--road-graph-routing-2026-09-28"]
 source = "own"
-notes = "One tile (0x4c184f18, 262/262 cycles); on 62 sampled tiles it holds on 43 untouched, exceptions 10 cycles at tile-edge nodes. Easy to extend to a sampled check on 21708."
+notes = "One tile (0x4c184f18, 262/262 cycles); on 62 sampled tiles it holds on 43 untouched, exceptions 10 cycles at tile-edge nodes. Narrowed: the statement said 'at a node', which is wrong for the nodes of section 6. There the chain ends with 0 and begins straight out of the tile, which explains the 10 exceptions. ROAD-0064 has both rules, checked on CD 21462 and DVD 21729; this claim stays partial, as it has no check of its own for the disc it came from."
 
 [[claim]]
 id = "ROAD-0036"
@@ -874,3 +874,99 @@ cmd = "uv run python evidence/checks/slip_roads.py dataset/NAV_DB_21729.ISO --st
 needs = ["NAV_DB_21729.ISO"]
 disc = "21729"
 timeout_s = 600
+
+[[claim]]
+id = "ROAD-0064"
+statement = "On CD 21462 and DVD 21729, in the tiles 0x00 to 0x03, the chain of segments at a node (the node's +4, then +0x06 or +0x08 of each segment) holds every segment end at that node once; at an inner node (section 5) the last segment names the first again, at a tile-edge node (section 6) it names 0, however many segments there are; the chain runs clockwise by the leaving bearing, from north at an inner node and from straight out of the tile at an edge node."
+status = "verified"
+docs = ["docs/carindb/03-road-network.md#67-types-0x000x03--road-graph-routing-2026-09-28", "docs/carindb/14-osm-disc.md#36-roads-at-tile-edges"]
+source = "own"
+notes = "All 25,627 tiles of type 0x00, 247 of 0x01, 425 of 0x02 and 1,444 of 0x03 on 21462; on 21729 every 20th tile of type 0x00 (4,840) and all of 0x01 (2,812), 0x02 (3,697) and 0x03 (7,060). No exception among 3,295,833 inner and 681,809 edge nodes of 21462 and 3,313,626 and 345,450 of 21729. Edge nodes of 21462 with 1, 2, 3 and 4 segments: 650,878, 7,384, 102 and 1 in 0x00; 17,524, 71 and 1 in 0x03; 4,377 and 13 in 0x02; 1,458 with one in 0x01; so 7,572 have more than one. On 21729: 200,791, 1,976, 56 and 1 in the sampled 0x00; 98,814, 162 and 4 in 0x03; 29,341 and 31 in 0x02; 14,270 and 4 in 0x01. Straight out of the tile is bearing 192 at the left edge, 64 at the right, 128 at the bottom, 0 at the top; at a node on a corner the check takes either side. Segments with equal bearings may stand in any order for the check. It also follows that no pointer names the closing record of section 4, which ROAD-0002 leaves open. Whether the roads of such an edge node meet on the ground was not looked at. What the software does when the chain at an edge node is a ring: FW-0117. Not checked: discs of another DB-REL."
+[claim.scope]
+discs = ["21462", "21729"]
+db_rel = [34]
+units = []
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/road_chains.py dataset/GBR_IR_13_14.img --edge-nodes 00:650878,7384,102,1 --edge-nodes 01:1458 --edge-nodes 02:4377,13 --edge-nodes 03:17524,71,1"
+needs = ["GBR_IR_13_14.img"]
+disc = "21462"
+timeout_s = 900
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/road_chains.py dataset/NAV_DB_21729.ISO --stride 20 --edge-nodes 00:200791,1976,56,1 --edge-nodes 01:14270,4 --edge-nodes 02:29341,31 --edge-nodes 03:98814,162,4"
+needs = ["NAV_DB_21729.ISO"]
+disc = "21729"
+timeout_s = 900
+
+[[claim]]
+id = "ROAD-0065"
+statement = "On CD 21462 and DVD 21729, in the tiles 0x00 to 0x03, bit 0x2000 of the node flags (+6) is set at every tile-edge node (section 6) and at no inner node (section 5), so a node that lies inside a coarse tile but on the edge of a street tile has it in the street tile only."
+status = "verified"
+docs = ["docs/carindb/03-road-network.md#67-types-0x000x03--road-graph-routing-2026-09-28", "docs/carindb/14-osm-disc.md#36-roads-at-tile-edges"]
+source = "own"
+notes = "All 25,627 tiles of type 0x00, 247 of 0x01, 425 of 0x02 and 1,444 of 0x03 on 21462; on 21729 every 20th tile of type 0x00 (4,840) and all of 0x01 (2,812), 0x02 (3,697) and 0x03 (7,060). No exception among 3,977,642 nodes of 21462 and 3,659,076 of 21729. ROAD-0007 says the same of the 0x00 tiles of other discs. The second half follows from the first; such nodes were not counted. The other bits of the flags are not checked. An effect of a wrong bit was not seen: run once, not a check, patches of the node flags changed nothing in a trip on a prototype disc of the main roads of Great Britain and Ireland."
+[claim.scope]
+discs = ["21462", "21729"]
+db_rel = [34]
+units = []
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/road_chains.py dataset/GBR_IR_13_14.img --edge-nodes 00:650878,7384,102,1 --edge-nodes 01:1458 --edge-nodes 02:4377,13 --edge-nodes 03:17524,71,1"
+needs = ["GBR_IR_13_14.img"]
+disc = "21462"
+timeout_s = 900
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/road_chains.py dataset/NAV_DB_21729.ISO --stride 20 --edge-nodes 00:200791,1976,56,1 --edge-nodes 01:14270,4 --edge-nodes 02:29341,31 --edge-nodes 03:98814,162,4"
+needs = ["NAV_DB_21729.ISO"]
+disc = "21729"
+timeout_s = 900
+
+[[claim]]
+id = "ROAD-0066"
+statement = "On CD 21462 and DVD 21729, word 0 of the record that closes section 4, behind the last segment, equals word 0 of the last segment (its start node) in every 0x01, 0x02 and 0x03 tile, and is 0 in every 0x00 tile looked at."
+status = "verified"
+docs = ["docs/carindb/03-road-network.md#67-types-0x000x03--road-graph-routing-2026-09-28", "docs/carindb/14-osm-disc.md#36-roads-at-tile-edges"]
+source = "own"
+notes = "All 25,627 tiles of type 0x00, 247 of 0x01, 425 of 0x02 and 1,444 of 0x03 on 21462; on 21729 every 20th tile of type 0x00 (4,840) and all of 0x01 (2,812), 0x02 (3,697) and 0x03 (7,060). So 2,116 coarse tiles of 21462 and 13,569 of 21729, without an exception; the other words of the record are not checked. Run once, not a check, in the emulator with the V32 software: on a prototype disc of the main roads of Great Britain and Ireland whose 0x03 tiles had 0 in this word, the software restarted while planning 4 of 258 trips (London to Ballater, Aberystwyth and Girvan, Manchester to Pwllheli); with only this word filled in all four got a route (921, 443, 770 and 206 km). Ballater and Pwllheli were repeated on discs built anew, with the same result. It depends on the start of the trip, and no single tile was found that causes it. No made-up map shows it, so there is no claim about the software: on the map of FW-0117 with this word set to 0 in all 0x03 tiles the trip of 89 km got the same route without an exception, with coarse tiles of the usual side and with sides down to 65,536 units (once each), and the maps of FW-0096 to FW-0113 were first run with 0 there. Not tried on a unit."
+[claim.scope]
+discs = ["21462", "21729"]
+db_rel = [34]
+units = []
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/road_chains.py dataset/GBR_IR_13_14.img --edge-nodes 00:650878,7384,102,1 --edge-nodes 01:1458 --edge-nodes 02:4377,13 --edge-nodes 03:17524,71,1"
+needs = ["GBR_IR_13_14.img"]
+disc = "21462"
+timeout_s = 900
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/road_chains.py dataset/NAV_DB_21729.ISO --stride 20 --edge-nodes 00:200791,1976,56,1 --edge-nodes 01:14270,4 --edge-nodes 02:29341,31 --edge-nodes 03:98814,162,4"
+needs = ["NAV_DB_21729.ISO"]
+disc = "21729"
+timeout_s = 900
+
+[[claim]]
+id = "ROAD-0067"
+statement = "On CD 21462 and DVD 21729, in the tiles 0x00 to 0x03, no segment of a roundabout (junction type 6, +0x11 bits 0-3) has the form of way (+0x0B bits 0-3) of a motorway or a slip road, 0 to 3 or 8 to 10."
+status = "verified"
+docs = ["docs/carindb/03-road-network.md#67-types-0x000x03--road-graph-routing-2026-09-28", "docs/carindb/14-osm-disc.md#36-roads-at-tile-edges"]
+source = "own"
+notes = "All 25,627 tiles of type 0x00, 247 of 0x01, 425 of 0x02 and 1,444 of 0x03 on 21462; on 21729 every 20th tile of type 0x00 (4,840) and all of 0x01 (2,812), 0x02 (3,697) and 0x03 (7,060). On 21462 all 125,105 such segments have form 12 (77,870 of them in 0x00, of every road class from 0 to 6), on 21729 304,556 of 304,558; the other two have form 4. A roundabout is counted once for each segment and each level. Junction types 5 and 2, which are roundabouts of other sizes, are not looked at. What the software does with a roundabout of another form was not tried for this claim."
+[claim.scope]
+discs = ["21462", "21729"]
+db_rel = [34]
+units = []
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/road_chains.py dataset/GBR_IR_13_14.img --edge-nodes 00:650878,7384,102,1 --edge-nodes 01:1458 --edge-nodes 02:4377,13 --edge-nodes 03:17524,71,1"
+needs = ["GBR_IR_13_14.img"]
+disc = "21462"
+timeout_s = 900
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run python evidence/checks/road_chains.py dataset/NAV_DB_21729.ISO --stride 20 --edge-nodes 00:200791,1976,56,1 --edge-nodes 01:14270,4 --edge-nodes 02:29341,31 --edge-nodes 03:98814,162,4"
+needs = ["NAV_DB_21729.ISO"]
+disc = "21729"
+timeout_s = 900

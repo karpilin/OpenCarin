@@ -74,7 +74,7 @@
 | ROAD-0032 | partial | On the 2007 Master CD (DB-REL 34, 512-byte unit) a coarse S4 record is 26 bytes, the section holds n4 + 1 records (last one the sentinel) and S5 starts at the next 4-byte boundary, so a plain division of the section length is wrong for some tiles. |
 | ROAD-0033 | partial | Each coarse level keeps the street roads of its classes (0x03 classes 0-2, 0x02 classes 0-1, 0x01 class 0); a coarse segment is the shortest same-class street path between its two nodes, with the sum of the street lengths. |
 | ROAD-0034 | partial | Two bridge-crossing nodes at the same coordinates are distinguished by the node flag low byte 1 and 2, and each has its own next-segment ring. |
-| ROAD-0035 | partial | The segments meeting at a node form a cycle (node first-segment offset, then each segment's +0x06 / +0x08) ordered clockwise by leaving bearing starting from the smallest bearing. |
+| ROAD-0035 | partial | The segments meeting at an inner node (section 5) form a cycle (node first-segment offset, then each segment's +0x06 / +0x08) ordered clockwise by leaving bearing starting from the smallest bearing. |
 | ROAD-0036 | partial | A segment's start node is the end with the lower (x, y), and the S5 nodes are (x, y)-sorted within each level group of section 3; breaking these rules crashed a CNI1 unit when the map loaded. |
 | ROAD-0041 | partial | 0x0E S0 FLAGS bits 0-1 give the kind of the name (0 own name, 1 alternative name, 2 second-language name), bit 4 marks a word-reordered form, and B is the language code of the name. |
 | ROAD-0042 | refuted | 0x0E S0 FLAGS bit 4 is a one-way flag (bit4 = 1 one-way, 0 bidirectional). |

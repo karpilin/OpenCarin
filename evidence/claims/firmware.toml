@@ -2758,3 +2758,20 @@ kind = "check"
 cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map classes colours"
 needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
 timeout_s = 1500
+
+[[claim]]
+id = "FW-0117"
+statement = "Run in the emulator, a trip of 89 km over the edge between two street tiles depends on how the edge node there is written. When two roads that only cross share the node and the chain of its segments is a ring, the trip does not get its route; when the chain ends with 0, it is routed over the edge, but by a turn from one road to the other that does not exist, 45 km; when each road has an edge node of its own, the route has the right 89 km."
+status = "verified"
+docs = ["docs/carindb/14-osm-disc.md#36-roads-at-tile-edges", "docs/carindb/14-osm-disc.md#4-what-the-software-does-with-it"]
+source = "own"
+notes = "Run in the emulator tools/unit_emulator, not on a unit. The three discs are made for the check by evidence/checks/osm_disc.py --map edge: a made-up map around 54.0,2.0 in the North Sea (evidence/checks/invented_map.py), built with the code of tools/build_osm_disc.py and with CD 21462 as the donor of constants. scope.discs is empty because the discs under test are none of the known discs. A motorway runs under a bridge that stands on the edge between two street tiles, and a primary road goes over it; they do not meet. The only way is 89.2 km long, the one with a turn at the bridge 45.1; the check accepts 1.5 km to either side, since the page shows whole kilometres, and reads the distance when it has not changed for 20 emulated seconds. The disc with the ring differs from the one with 0 only in the last link of the two edge nodes, one in each tile. With the ring there was no route at all in every run; the check also accepts a distance other than 89 km, because on other maps a detour was shown. The shared node is no fault in itself: CD 21462 has 7,572 of them (ROAD-0064), all ending with 0; tools/build_osm_disc.py gives each road its own. Found on a prototype disc of the main roads of Great Britain and Ireland, where routes broke off at the M1 and a slip road near Luton (run once, not a check: York 367 km before and 413 after the repair, Birmingham 224 and 244). Short trips can be right in spite of a ring: 32 km was, 65 km not (once each, another made-up map), and which trips fail is not known. The map is drawn alike with and without the fault (looked at near Luton). A ring at the edge of a 0x03 tile is not in this check; it gave 64 instead of 57 km on another made-up map (once). Not tried: other software versions, real hardware, a burned disc, a donor other than CD 21462."
+[claim.scope]
+discs = []
+db_rel = [34]
+units = ["roadrunner"]
+[[claim.evidence]]
+kind = "check"
+cmd = "uv run --with-requirements tools/unit_emulator/requirements.txt python evidence/checks/osm_disc.py dataset/GBR_IR_13_14.img --map edge edges"
+needs = ["GBR_IR_13_14.img", "NAV_SW(v32).iso"]
+timeout_s = 900

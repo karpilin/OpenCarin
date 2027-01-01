@@ -45,11 +45,19 @@ the same without the road.
 
 DENSE is a main road of the same length in the middle of a grid of streets without names, one every 100 m, 1.5 km to either side.
 Badger Row and Walrus Way are short streets at its north edge, 18 and 36 km from the west end.
+
+EDGE has two roads that cross each other on a bridge, so they do not meet, and the bridge stands on the edge between two street tiles: both roads
+are cut at the same point of it (EDGE_GRID, BRIDGE). A motorway runs east under the bridge, for 44 km and one way; a primary road leads over it
+to Testham in the north. The car at the west end has one way to Badger Row in Testham: to the east end, north and back west, WAY_ROUND, 89 km.
+Who turns off at the bridge, where no road joins the other, has SHORT_CUT, 45 km.
 """
 from __future__ import annotations
 
 import math
 from typing import Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
+
+from carin.osm.streets import STEP as GRID_STEP, TileGrid
+from carin.parser.iso import to_carin, to_wgs84
 
 CENTRE = (54.0, 2.0)                             # lat, lon: open sea
 Point = Tuple[float, float]
@@ -193,7 +201,46 @@ def _grid() -> Iterator[Tuple[str, Tuple[Point, ...], dict]]:
 
 LINE = Invented(ways=(("main", tuple(_BENDS), MAIN), *_side_streets()))
 DENSE = Invented(ways=tuple(_grid()))
-MAPS = {"full": FULL, "points": POINTS, "cameras": CAMERAS, "classes": CLASSES, "line": LINE, "dense": DENSE}
+
+# ---------------------------------------------------------------- two roads at one point of a tile edge
+_SIDE, _LATTICE = 1 << 22, 1 << 19               # CARIN units: of the whole map, and what its corner is a multiple of
+EDGE_GRID = TileGrid(*(round((c - _SIDE / 2) / _LATTICE) * _LATTICE for c in to_carin(*CENTRE[::-1])), _SIDE)
+
+
+def _bridge() -> Point:
+    """A point of the edge between two columns of street tiles, half-way up a row, 5 km west of CENTRE: the way east is the longer one. No coarse
+    tile ends there, they are four columns wide."""
+    x, y = to_carin(*CENTRE[::-1])
+    column = (x - EDGE_GRID.x0) // EDGE_GRID.width // 4 * 4 - 3
+    row = (y - EDGE_GRID.y0) // EDGE_GRID.height
+    lon, lat = to_wgs84(EDGE_GRID.x0 + column * EDGE_GRID.width, EDGE_GRID.y0 + row * EDGE_GRID.height + EDGE_GRID.height // GRID_STEP // 2 * GRID_STEP)
+    return (lon - CENTRE[1]) * (111320 * math.cos(math.radians(CENTRE[0]))), (lat - CENTRE[0]) * 111200
+
+
+BRIDGE = _bridge()
+
+
+def _from_bridge(*points: Point) -> Tuple[Point, ...]:
+    return tuple((BRIDGE[0] + x, BRIDGE[1] + y) for x, y in points)
+
+
+EDGE_CAR, _EAST, _TESTHAM = _from_bridge((-18_900, -190), (25_000, 1200), (4500, 25_600))
+_BELOW, _ABOVE = (EDGE_CAR, *_from_bridge((-750, -260), (750, 260)), _EAST), (*_from_bridge((-750, -900), (750, 900)), _TESTHAM)
+_BACK = (_EAST, *_from_bridge((25_300, 25_600)), _TESTHAM)
+EDGE = Invented(ways=(
+    ("below", _BELOW, {"highway": "motorway", "ref": "M999", "oneway": "yes"}), ("above", _ABOVE, {"highway": "primary", "ref": "A998", "bridge": "yes"}),
+    ("back", _BACK, {"highway": "primary", "ref": "A997"}), ("start", (EDGE_CAR, (EDGE_CAR[0] - 60, EDGE_CAR[1])), street("Walrus Way")),
+    ("goal", (_TESTHAM, (_TESTHAM[0] + 110, _TESTHAM[1] + 80)), street("Badger Row"))))
+
+
+def metres(*lines: Sequence[Point]) -> float:
+    return sum(math.dist(a, b) for line in lines for a, b in zip(line, line[1:]))
+
+
+WAY_ROUND = metres(_BELOW, _BACK)
+SHORT_CUT = metres((*_BELOW[:2], BRIDGE, *_ABOVE[1:]))
+
+MAPS = {"full": FULL, "points": POINTS, "cameras": CAMERAS, "classes": CLASSES, "line": LINE, "dense": DENSE, "edge": EDGE}
 
 # ---------------------------------------------------------------- as an Overpass answer
 LEAVE = {                                        # what can be missing: does this way, tags and point stay?
