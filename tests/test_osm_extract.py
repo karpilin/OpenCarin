@@ -10,7 +10,7 @@ import pytest
 from carin.osm import extract as extract_module
 from carin.osm.extract import AREA_KINDS, TAGS_READ, _read_of, area_kind, read_extract
 from carin.osm.graph import Filed, Plane, Points, build_graph, overpass_elements, stream_elements
-from carin.osm.pois import read_poi_table
+from carin.osm.pois import TagRule, read_poi_table
 from tests.osm_fixture import elements
 
 LAT = 51.4
@@ -117,7 +117,8 @@ def test_overpass_file_in_portions(tmp_path, monkeypatch, portion):
     for none in ("", "[]", "{}", '{"remark": "elements"}', '{"elements": 3}', "no JSON"):
         with pytest.raises(ValueError, match="not an Overpass"):
             read(none)
-    for cut in (whole[:len(whole) // 2], whole[:-1], whole[:-len(',"remark":"x"}')], whole.replace("},{", "}{", 1)):
+    for cut in (whole[:len(whole) // 2], whole[:-1], whole[:-len(',"remark":"x"}')], whole.replace("},{", "}{", 1), whole + "}", whole + "x",
+                whole.replace(',"remark"', ' "remark"'), whole.replace(',"elements":[{', '"elements":[{'), whole[:-1] + ",}"):
         with pytest.raises(ValueError, match="not a whole JSON"):
             read(cut)
 
@@ -131,8 +132,61 @@ def test_no_rule_reads_a_tag_that_is_dropped():
         found = {a or b for a, b in look.findall(text)}
         assert all(map(kept, found)), (module, sorted(key for key in found if not kept(key)))
     assert not kept("source") and not kept("building") and kept("addr:place") and kept("restriction:conditional")
-    asked = [rule for c in read_poi_table().categories for rule in c.tags]
+    asked = [rule for c in read_poi_table().categories for rule in (*c.tags, *(() if isinstance(c.national, bool) else c.national))]
+    first, *others = read_poi_table().categories
+    assert _read_of(replace(read_poi_table(), categories=(replace(first, national=(TagRule("heritage"),)), *others)))("heritage") and not kept("heritage")
     assert all(map(_read_of(read_poi_table()), {key for rule in asked for key in (rule.key, *(rule.with_ or ()), *(rule.unless or ()))}))
+
+
+class Watched(dict):
+    """Tags that remember which keys were asked for, whoever asks and however it is written."""
+    asked = set()
+
+    def get(self, key, default=None):
+        self.asked.add(key)
+        return super().get(key, default)
+
+    def __getitem__(self, key):
+        self.asked.add(key)
+        return super().__getitem__(key)
+
+    def __contains__(self, key):
+        self.asked.add(key)
+        return super().__contains__(key)
+
+
+def test_no_tag_that_is_dropped_is_asked_for(monkeypatch):
+    """The same while a map with something of everything is read and drawn."""
+    pytest.importorskip("shapely")
+    from carin.osm.ground import draw_ground
+    from carin.osm.streets import grid_for
+    lean = extract_module._Elements._lean
+    watched = lambda e, share, kept: {**lean(e, share, kept), **({"tags": Watched(e["tags"])} if e.get("tags") else {})}
+    monkeypatch.setattr(extract_module._Elements, "_lean", staticmethod(watched))
+    monkeypatch.setattr(Watched, "asked", set())
+    things = CROSS + [node(50, 5, 10, barrier="gate"), node(51, 15, 10, barrier="bollard"), node(52, 3, 11, addr__housenumber="7", addr__street="West Road"),
+                      node(53, 9, 9, place="town", name="Town"), node(54, 12, 12, amenity="cafe", name="Tea"), node(55, 30, 10), node(56, 40, 10), node(57, 40, 20),
+                      node(58, 10, 30), node(59, 20, 30, entrance="main")]
+    gated = {10: [1, 50, 5], 11: [5, 51, 2]}
+    things = [{**e, "nodes": gated[e["id"]]} if e["type"] == "way" and e["id"] in gated else e for e in things]
+    roads = [dict(highway="trunk", ref="A1", oneway="yes", maxspeed="30 mph"), dict(highway="trunk_link"), dict(highway="service"), dict(highway="tertiary", bridge="yes"),
+             dict(highway="pedestrian", name="Walk"), dict(highway="residential", access="private", name="Court"), dict(highway="footway")]
+    things += [way(100 + i, line, **tags) for i, (line, tags) in enumerate(zip(([2, 55], [55, 56], [56, 57], [4, 58], [58, 59], [57, 59], [1, 58]), roads))]
+    for i, (key, value) in enumerate([*AREA_KINDS, ("building", "yes"), ("place", "suburb"), ("shop", "car"), ("tourism", "museum"), ("historic", "castle")]):
+        x, y = 3 * (i % 8), 3 * (i // 8)
+        things += square(1000 + 4 * i, x, y, 2) + [way(200 + i, [1000 + 4 * i + k for k in (0, 1, 2, 3, 0)], **{key: value, "name": f"Area {i}"})]
+    things += [way(300, [1, 58], railway="rail"), way(301, [3, 2], waterway="river", name="Brook"), way(302, [3, 1], waterway="stream"),
+               rel(5, [("w200", "outer")], type="multipolygon", natural="wood"), rel(6, [("w10", "from"), ("n5", "via"), ("w12", "to")], type="restriction", restriction="no_left_turn"),
+               rel(7, [("w201", "outer")], type="boundary", boundary="administrative", admin_level="6", name="Shire"),
+               rel(8, [("n52", "house"), ("w10", "street")], type="associatedStreet", name="West Road")]
+    table = read_poi_table()
+    data = read_extract(things, table)
+    assert data.ground.areas and data.pois.pois and data.rules and len(data.barriers) == 2 and any(r.on_foot for r in data.graph.roads)
+    grid = grid_for(data.graph.extent())
+    draw_ground(data.ground, data.places, data.graph, (grid.x0, grid.y0, grid.side), 826)
+    asked = Watched.asked
+    assert {"highway", "barrier", "maxspeed", "natural", "restriction", "addr:street"} <= asked
+    assert not {key for key in asked if not _read_of(table)(key)}
 
 
 def test_no_rule_for_the_ground_reads_a_tag_that_is_dropped():

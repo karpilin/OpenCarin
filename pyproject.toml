@@ -20,7 +20,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "osmium>=3.6.0",
+    "osmium>=4.0.0",
     "shapely>=2.0.0",
     "click>=8.0.0",
 ]

@@ -2,6 +2,7 @@
 of 0x16, 64 CARIN units: 0.8 m x 1.3 m."""
 import hashlib
 import math
+import random
 import struct
 from dataclasses import replace
 
@@ -17,7 +18,7 @@ from carin.osm.ground import LAYERS, GroundRules, category_of, draw_ground, grou
 from carin.osm.names import place_size, road_numbers  # noqa: E402
 from carin.osm.places import PlacePoint  # noqa: E402
 from carin.osm.streets import grid_for  # noqa: E402
-from carin.parser.iso import to_wgs84  # noqa: E402
+from carin.parser.iso import to_carin, to_wgs84  # noqa: E402
 from carin.serializer.database import AREA_LAYERS  # noqa: E402
 from carin.serializer.scale_layer import (BUILT_UP, GREEN, MAIN_ROAD, MOTORWAY, RAILWAY, RIVER, ROAD, SITE, WATER,  # noqa: E402
                                           BlockTooLarge)
@@ -457,3 +458,24 @@ def test_the_made_up_maps_with_the_old_rules(name, old):
 def test_what_was_left_out_is_counted():
     drawn = draw_ground(Ground((area("w1", rect(0, 0, 20, 20), WOOD), area("w2", rect(0, 900, 200, 1100), PARK))), (), RoadGraph((FAR,)), ROOT, 223)
     assert dict(drawn.left_out) == {"too small": 1} and [round(m2) for m2 in drawn.greens] == [round(STEP_M2 * 200 * 200)]
+
+
+def test_land_grown_in_groups_is_that_grown_at_once():
+    """The same bytes, also where GEOS meets a knot and rounds its answer. This hangs on how GEOS works; when it fails with a new version of shapely, build a map with
+    `shape.buffer` in the place of `_grown_by_groups` and see what differs."""
+    import shapely
+    from carin.osm.ground import GAP, _grown_by_groups, _Metres, _was_rounded
+    r, metres, rounded, several = random.Random(1), _Metres(51.4), 0, 0
+    x0, y0 = (round(v) for v in to_carin(0.1, 51.4))
+    for _ in range(500):
+        land = []
+        for _ in range(r.choice((3, 12, 40))):
+            x, y = x0 + 1100 * r.randrange(-30, 31), y0 + 1100 * r.randrange(-30, 31)
+            corners = [(x + 1100 * r.randrange(-8, 9), y + 1100 * r.randrange(-8, 9)) for _ in range(r.randrange(3, 12))]
+            land += [p for p in shapely.get_parts(shapely.make_valid(Polygon(corners))) if p.geom_type == "Polygon"]
+        shape = shapely.union_all([metres.of(p) for p in land])
+        if not shape.is_empty:
+            plain = shape.buffer(GAP, join_style="mitre")
+            assert shapely.to_wkb(_grown_by_groups(shape, GAP)) == shapely.to_wkb(plain)
+            rounded, several = rounded + _was_rounded(plain), several + (plain.geom_type == "MultiPolygon" and not _was_rounded(plain))
+    assert rounded > 5 and several > 50

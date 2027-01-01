@@ -550,7 +550,7 @@ class StreetTile:
     the corner of the tile, also those that are not among the shape points of the segment."""
     key: Key
     tile: Tile00
-    neighbour: Dict[int, Key] = field(default_factory=dict)      # id(edge node) -> tile on the other side
+    neighbour: Dict[Point, Key] = field(default_factory=dict)    # edge node, by its place in the tile -> tile on the other side
     labels: List[Label] = field(default_factory=list)
     roads: List[Road] = field(default_factory=list)
     numbers: List[Numbers] = field(default_factory=list)
@@ -656,13 +656,13 @@ def _street_tile(key: Key, pieces: Sequence[Piece], present: AbstractSet[Key], g
         beyond = (key[0] + side[0], key[1] + side[1]) if side else None
         if beyond in present:
             node = Node(6, u, v, EDGE_FLAGS.get(n, EDGE_JUNCTION), ext=(0, 0, 0))
-            out.neighbour[id(node)] = beyond
+            out.neighbour[node.xy] = beyond
             t.nodes6.append(node)
         else:
             node = Node(5, u, v, INNER_FLAGS.get(n, INNER_JUNCTION))
             t.insert_node(node, lowest[u, v])
         nodes[u, v] = node
-    t.nodes6.sort(key=lambda n: (out.neighbour[id(n)], n.xy))
+    t.nodes6.sort(key=lambda n: (out.neighbour[n.xy], n.xy))
     for label, piece, line in labelled:
         segment, numbers, full = _segment(piece, line, nodes, index[label], t)
         t.insert_seg(segment, attributes(piece.road).road_class)                # the order stays: it goes by class first
@@ -729,12 +729,12 @@ def link_street_tiles(tiles: Dict[Key, StreetTile], block_ids: Dict[Key, int], g
     w, h = grid.steps
     segments = {key: s.tile.offsets()[0] for key, s in tiles.items()}
     offsets = {key: s.tile.offsets()[2] for key, s in tiles.items()}
-    twins = {(key, s.neighbour[id(n)], n.xy): offsets[key][id(n)] for key, s in tiles.items() for n in s.tile.nodes6}
+    twins = {(key, s.neighbour[n.xy], n.xy): offsets[key][id(n)] for key, s in tiles.items() for n in s.tile.nodes6}
     for key, s in tiles.items():
         s.tile.tile_id = block_ids[key]
         s.tile.prolog = struct.pack(">I", block_ids[key]) + s.tile.prolog[4:]
         for n in s.tile.nodes6:
-            beyond = s.neighbour[id(n)]
+            beyond = s.neighbour[n.xy]
             xy = (n.u - (beyond[0] - key[0]) * w, n.v - (beyond[1] - key[1]) * h)
             if (beyond, key, xy) not in twins:
                 raise ValueError(f"tile {key}: the edge node at {n.xy} has no twin in tile {beyond}")

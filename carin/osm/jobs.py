@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import gc
 import multiprocessing
+import os
 import pickle
 import sys
+import threading
 from typing import Callable, Generic, Iterator, List, Sequence, TypeVar
 
 Part, Found = TypeVar("Part"), TypeVar("Found")
@@ -24,6 +26,32 @@ def can_share() -> bool:
     return sys.platform.startswith("linux")
 
 
+class JobLost(RuntimeError):
+    """A process was ended from outside before it gave its answer."""
+
+
+def end_with_parent() -> None:
+    """From here on this process, one that `multiprocessing` started, ends when the program that started it does, however that ended. Else it would
+    go on for nobody and keep its memory."""
+    parent = multiprocessing.parent_process()
+
+    def wait() -> None:
+        parent.join()
+        os._exit(1)
+
+    threading.Thread(target=wait, daemon=True).start()
+
+
+def _sendable(e: Exception) -> Exception:
+    """The same, or its text where the other side could not make it again: an error whose class wants more than one value."""
+    try:
+        if type(pickle.loads(pickle.dumps(e))) is type(e):
+            return e
+    except Exception:
+        pass
+    return RuntimeError(f"{type(e).__name__}: {e}")
+
+
 class _Process:
     """A fork that sends the answers of `work` back, one after the other."""
 
@@ -31,19 +59,20 @@ class _Process:
         context = multiprocessing.get_context("fork")
         self.answers, there = context.Pipe(duplex=False)
         sys.stdout.flush()
-        self.process = context.Process(target=self._run, args=(work, there))
+        self.process = context.Process(target=self._run, args=(work, self.answers, there))
         self.process.start()
         there.close()
 
     @staticmethod
-    def _run(work: Callable[[], Iterator[object]], there) -> None:
+    def _run(work: Callable[[], Iterator[object]], answers, there) -> None:
+        answers.close()                                        # else writing into it waits for ever when the program was killed
         gc.freeze()                                            # else the collector writes into all that was read, and each process gets its own copy
         try:
             try:
                 for found in work():
                     there.send_bytes(pickle.dumps((True, found), pickle.HIGHEST_PROTOCOL))
             except Exception as e:
-                there.send_bytes(pickle.dumps((False, e), pickle.HIGHEST_PROTOCOL))
+                there.send_bytes(pickle.dumps((False, _sendable(e)), pickle.HIGHEST_PROTOCOL))
         except OSError:
             pass                                               # nobody waits for it any more
 
@@ -52,7 +81,7 @@ class _Process:
             fine, found = pickle.loads(self.answers.recv_bytes())
         except EOFError:
             self.process.join()
-            raise RuntimeError(f"a process ended without an answer, exit code {self.process.exitcode}"
+            raise JobLost(f"a process ended without an answer, exit code {self.process.exitcode}"
                                + (": was there too little memory? Use fewer --jobs" if self.process.exitcode == -9 else ""))
         if not fine:
             raise found

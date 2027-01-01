@@ -1,11 +1,21 @@
 """Filing roads under towns and districts, on made-up places (no disc, no OSM data)."""
+import math
+import random
+from collections import Counter
+
 import pytest
 
 from carin.osm.graph import Filed, Plane, Road
-from carin.osm.places import (Boundary, CityAddress, Gazetteer, PlacePoint, centres, file_roads, halfway, inside, join_rings,
-                              postcode_district, signed_area)
+from carin.osm.places import (Boundary, CityAddress, Gazetteer, PlacePoint, centres, file_roads, halfway, join_rings,
+                              postcode_district, signed_area, ADDRESS_REACH, NEAREST, Outline, _Boundaries, _Nearest)
 
 PLANE = Plane(51.0)
+
+
+def inside(p, rings):
+    """In an odd number of the rings, by looking at every side."""
+    return sum((y0 > p[1]) != (y1 > p[1]) and p[0] < (x1 - x0) * (p[1] - y0) / (y1 - y0) + x0
+               for ring in rings for (x0, y0), (x1, y1) in zip(ring, [*ring[1:], ring[0]])) % 2 == 1
 
 
 def gazetteer(places=(), addresses=(), boundaries=()):
@@ -113,6 +123,39 @@ def test_rings():
     big, hole = [(0, 0), (9, 0), (9, 9), (0, 9)], [(3, 3), (3, 6), (6, 6), (6, 3)]
     assert (signed_area(big), signed_area(hole)) == (81, -9)
     assert inside((1, 1), [big, hole]) and not inside((4, 4), [big, hole]) and not inside((10, 4), [big])
+
+
+def test_the_quick_ways_find_what_looking_at_everything_finds():
+    """On coarse points, so that many lie on corners and edges, at the same distance, or on the border of a square of an index."""
+    r = random.Random(7)
+    at = lambda grid, n: (r.randrange(-n, n + 1) * grid, r.randrange(-n, n + 1) * grid)
+    for _ in range(400):
+        rings = [[at(0.01, 6) for _ in range(r.choice((3, 5, 30)))] for _ in range(r.randrange(1, 4))]
+        outline, points = Outline(rings), [at(0.005, 13) for _ in range(20)] + [(math.nextafter(x, 9 * (-1) ** i), y) for i, (x, y) in enumerate(rings[0])]
+        assert [outline.holds(p) for p in points] == [inside(p, rings) for p in points]
+    for _ in range(100):
+        boundaries = [Boundary("town", str(i), [[at(0.01, 6) for _ in range(5)]]) for i in range(6)]
+        index, points = _Boundaries(boundaries), [at(0.005, 13) for _ in range(30)]
+        assert [index.name_at(p) for p in points] == [next((b.name for b in boundaries if inside(p, b.rings)), None) for p in points]
+    for _ in range(300):
+        names = [(at(_Nearest.SIDE / r.choice((1, 2, 3)), r.choice((3, 40))), r.choice("abcdef")) for _ in range(r.choice((1, 2, 5, 30)))]
+        index, points = _Nearest(names), [at(_Nearest.SIDE / 2, 30) for _ in range(20)]
+        assert [index.name(p) for p in points] == [min((math.dist(p, q), name) for q, name in names)[1] for p in points]
+    with_towns = 0
+    for _ in range(200):
+        addresses = [CityAddress((r.uniform(0, 0.012), 51 + r.uniform(0, 0.008)), r.choice(("Ash", "Elm", "Oak")), "", "") for _ in range(r.choice((3, 20, 60)))]
+        g = Gazetteer([], [], addresses, PLANE)
+        p = r.uniform(0.004, 0.008), 51 + r.uniform(0.003, 0.005)
+        near = sorted((math.dist(PLANE(p), PLANE(a.position)), a.city) for a in addresses)
+        if len(near) >= NEAREST and near[NEAREST - 1][0] < 130 < ADDRESS_REACH:              # then the first ring of cells has them all
+            assert g.post_town(p) == Counter(city for _, city in near[:NEAREST]).most_common(1)[0][0]
+            with_towns += 1
+    assert with_towns > 20
+
+
+def test_lines_that_could_make_rings_in_two_ways():
+    """The first line that fits goes on, and the answer does not hang on how they are looked for."""
+    assert join_rings([[1, 2], [2, 3], [2, 4], [3, 1], [4, 1]]) == ([[1, 2, 3]], 2)
 
 
 def test_halfway():

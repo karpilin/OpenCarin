@@ -360,7 +360,7 @@ def stream_elements(path: Union[str, Path]) -> Iterator[dict]:
         there, after = False, sign()
         if after == "{":
             after = sign()
-            while after == '"':
+            while after == '"':                                      # a key
                 at -= 1
                 key = value()
                 if sign() != ":":
@@ -377,11 +377,14 @@ def stream_elements(path: Union[str, Path]) -> Iterator[dict]:
                     at -= 1
                     value()
                 after = sign()
-                if after == ",":
+                more = after == ","
+                if more:
                     after = sign()
+                if more != (after == '"'):                            # a comma and no key, or a key without one
+                    after = ""
         if not there:
             raise ValueError(f"{path}: not an Overpass JSON answer (no 'elements')")
-        if after != "}":
+        if after != "}" or sign():
             raise ValueError(f"{path}: not a whole JSON file, it breaks off or is damaged behind its elements")
 
 

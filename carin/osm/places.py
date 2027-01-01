@@ -102,21 +102,11 @@ def signed_area(ring: Sequence[Tuple[float, float]]) -> float:
     return sum((a[0] - x0) * (b[1] - y0) - (b[0] - x0) * (a[1] - y0) for a, b in zip(ring, [*ring[1:], ring[0]])) / 2
 
 
-def inside(p: LonLat, rings: Iterable[Sequence[LonLat]]) -> bool:
-    """In an odd number of the rings."""
-    hit = False
-    for ring in rings:
-        for (x0, y0), (x1, y1) in zip(ring, [*ring[1:], ring[0]]):
-            if (y0 > p[1]) != (y1 > p[1]) and p[0] < (x1 - x0) * (p[1] - y0) / (y1 - y0) + x0:
-                hit = not hit
-    return hit
-
-
 ROUNDING = 1e-7                        # far more than what rounding does to a coordinate, in degrees or metres
 
 
 class Outline:
-    """Rings made ready for many questions: `holds` answers as `inside` does, and looks only at the sides at the height of the point."""
+    """Rings made ready for many questions: `holds` says whether a point is in an odd number of them, and looks only at the sides at its height."""
 
     def __init__(self, rings: Iterable[Sequence[LonLat]]):
         sides = [(a[0], a[1], b[0], b[1]) for ring in rings for a, b in zip(ring, [*ring[1:], ring[0]]) if a[1] != b[1]]

@@ -2,13 +2,21 @@
 
     data = read_extract(pbf_elements("kent.osm.pbf", (west, south, east, north), table), table)
 
-The elements come as in an Overpass answer, but only those that a rule of the map reads, one at a time: ways, nodes, relations. Cut the file first
-to little more than the box (`osmium extract --strategy smart --set-option types=multipolygon,boundary -b W,S,E,N`): the positions of all
-its nodes are in memory while it is read, 16 bytes each.
+The elements come as in an Overpass answer, but only those that a rule of the map reads, one at a time: ways, nodes, relations. Cut a large file
+first, since the positions of all its nodes are in memory while it is read, 16 bytes each:
 
-An object is taken when one of its nodes is in the box, with all its nodes; a place up to PLACES_AROUND farther away too, so that the
-nearest place of a street at the edge is there. Two things differ from the query. A way that crosses the box without a node in it is not
-taken. A county is taken when a part of its boundary is in the box, and not when it lies around it: then name the --region.
+    osmium extract --strategy smart --set-option types=multipolygon,boundary,site -b W,S,E,N country.osm.pbf -o cut.osm.pbf
+
+with a box here that is some 7 km larger on every side than that of the map, for the places around it (PLACES_AROUND). Without the margin, or
+without `site` among the types, objects at the edge are not whole, and the map depends on how the file was cut.
+
+An object is taken when a part of its lines is in the box, or a node that is a member of it, with all its nodes; a place up to PLACES_AROUND
+farther away too, so that the nearest place of a street at the edge is there. A node that is only a member of a relation, such as the label of a
+county, does not come with it, as in an answer. A county that lies around the whole box is taken when the file has
+all of its boundary. A cut file has not, unless the boundary comes near: then name the --region.
+
+Which tags decide is written here a second time, beside the query: what a new rule needs has to be in WITH_NODES, ADDRESS_KEYS or the
+conditions below too, and its keys in `extract.TAGS_READ`.
 
 Needs the package osmium, and numpy, which shapely needs too; the rest of carin.osm needs neither.
 """
@@ -17,11 +25,11 @@ from __future__ import annotations
 from array import array
 from bisect import bisect_left
 from pathlib import Path
-from typing import Dict, Iterator, Mapping, Optional, Sequence, Tuple, Union
+from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .extract import _Wanted, area_kind
 from .graph import METRES_PER_DEGREE, Plane
-from .places import REGION_LEVELS
+from .places import REGION_LEVELS, Outline, join_rings
 from .pois import PoiTable, may_be_poi
 
 PLACES_AROUND = 6000.0                 # metres
@@ -30,6 +38,10 @@ WITH_ALL_WAYS = ("multipolygon", "boundary", "site")                   # `type` 
 WITH_NODES = ("highway", "leisure", "landuse", "natural", "waterway", "water", "railway")      # the query takes all ways with such a tag. Most, such
                                        # as footpaths, are not read, but what lies on them is: a house beyond the edge of the box can count
 ADDRESS_KEYS = ("addr:housenumber", "addr:interpolation", "addr:city")
+UNITS = 10_000_000                     # of a position in the file, in a degree
+NOWHERE = 2 ** 31 - 1                  # the position of a node that the file does not have, in such units
+
+Bounds = Tuple[int, int, int, int]     # west, south, east, north, in units
 
 
 def _among(ids: Sequence[int], i: int) -> bool:
@@ -37,35 +49,71 @@ def _among(ids: Sequence[int], i: int) -> bool:
     return k < len(ids) and ids[k] == i
 
 
+def _meets(xs: Sequence[int], ys: Sequence[int], box: Bounds) -> bool:
+    """Whether the line through these points has a part in the box, perhaps without a point there. Most lines are far away, so that is asked first."""
+    west, south, east, north = box
+    if min(xs) > east or min(ys) > north or max(xs) < west or max(ys) < south:
+        return False
+    before = None
+    for x, y in zip(xs, ys):
+        if x == NOWHERE:
+            before = None
+            continue
+        if west <= x <= east and south <= y <= north:
+            return True
+        if before:
+            x0, y0 = before
+            if min(x, x0) <= east and west <= max(x, x0) and min(y, y0) <= north and south <= max(y, y0):
+                sides = [(x - x0) * (v - y0) - (y - y0) * (u - x0) for u in (west, east) for v in (south, north)]
+                if min(sides) <= 0 <= max(sides):                     # not all corners of the box are on one side of the line
+                    return True
+        before = x, y
+    return False
+
+
 def pbf_elements(path: Union[str, Path], box: Tuple[float, float, float, float], table: Optional[PoiTable] = None) -> Iterator[dict]:
     """The elements of the file for a map of `box` (west, south, east, north), with the points of interest of `table`. ValueError for a file
     that is none or that is not sorted, as the files that one can download are."""
-    import numpy
-    import osmium
+    try:
+        import numpy
+        import osmium
+    except ImportError as e:
+        raise ValueError(f"{path}: a file in PBF needs the package osmium ({e}); install it, or give an Overpass answer. On a small Debian or Ubuntu "
+                         "it needs the system package libexpat1 too") from None
 
-    west, south, east, north = box
-    dx, dy = PLACES_AROUND / Plane((south + north) / 2).kx, PLACES_AROUND / METRES_PER_DEGREE
+    west, south, east, north = near = tuple(round(v * UNITS) for v in box)
+    dx, dy = (round(PLACES_AROUND / k * UNITS) for k in (Plane((box[1] + box[3]) / 2).kx, METRES_PER_DEGREE))
+    far = west - dx, south - dy, east + dx, north + dy
     poi, wanted_at_all = may_be_poi(table) if table else lambda tags: False, _Wanted(table).at_all
     address = lambda tags: any(key in tags for key in ADDRESS_KEYS)
+    is_place = lambda tags: tags.get("place", TOO_LARGE[0]) not in TOO_LARGE or tags.get("boundary") == "place"
+    is_county = lambda tags: tags.get("boundary") == "administrative" and tags.get("admin_level") in REGION_LEVELS
 
-    def inside(at, far: bool = False) -> bool:
-        x, y = (dx, dy) if far else (0, 0)
-        return at.valid() and west - x <= at.lon <= east + x and south - y <= at.lat <= north + y
+    def inside(at, bounds: Bounds) -> bool:
+        return bounds[0] <= at.x <= bounds[2] and bounds[1] <= at.y <= bounds[3]
+
+    def node_inside(i: int, bounds: Bounds) -> bool:
+        try:
+            return inside(at.get(i), bounds)
+        except KeyError:                                              # the file does not have it
+            return False
 
     def way(o, tags: Mapping[str, str]) -> dict:
         nodes = array("q", [n.ref for n in o.nodes])
         needed.extend(nodes)
         return {"type": "way", "id": o.id, "nodes": nodes, "tags": tags}
 
+    file = osmium.io.File(str(path), "pbf")                           # whatever its name ends in
     at = osmium.index.create_map("flex_mem")                          # node -> position, outside of Python
     needed = array("q")                                               # nodes
     tags_of: Dict[int, Mapping[str, str]] = {}                        # of the nodes that a rule reads
-    taken, here, roads = array("q"), array("q"), array("q")           # ways: those given, those in the box, and of these the roads
+    taken, here, around, roads = (array("q") for _ in range(4))       # ways: those given, those in the box, those up to PLACES_AROUND from it, roads in the box
     relations = []
     missing: Dict[int, None] = {}                                     # ways of these relations
+    counties = []                                                     # relations whose boundary is not in the box
     last = (0, 0)
     try:
-        for o in osmium.FileProcessor(str(path)).with_locations(at).with_filter(osmium.filter.EmptyTagFilter().enable_for(osmium.osm.NODE)):
+        for o in osmium.FileProcessor(file).with_locations(at).with_filter(osmium.filter.EmptyTagFilter().enable_for(osmium.osm.NODE)):
             kind = o.type_str()
             if ("nwr".index(kind), o.id) <= last:
                 raise ValueError(f"{path}: the file is not sorted by type and id; `osmium sort` does that")
@@ -74,15 +122,19 @@ def pbf_elements(path: Union[str, Path], box: Tuple[float, float, float, float],
             if kind == "n":
                 if "barrier" in tags or wanted_at_all(tags):
                     tags_of[o.id] = tags                              # also outside the box: a way that is taken can have it
-                    if inside(o.location, "place" in tags):
+                    if inside(o.location, far if "place" in tags else near):
                         needed.append(o.id)
             elif kind == "w":
-                in_box = any(inside(n.location) for n in o.nodes)
+                xs, ys = [n.x for n in o.nodes], [n.y for n in o.nodes]
+                if not xs or not _meets(xs, ys, far):
+                    continue
+                around.append(o.id)
+                in_box = _meets(xs, ys, near)
                 if in_box:
                     here.append(o.id)
                     if "highway" in tags:
                         roads.append(o.id)
-                if (in_box and wanted_at_all(tags)) or ("place" in tags and any(inside(n.location, True) for n in o.nodes)):
+                if (in_box and wanted_at_all(tags)) or "place" in tags:
                     taken.append(o.id)
                     yield way(o, tags)
                 elif in_box and any(key in tags for key in WITH_NODES):
@@ -90,35 +142,67 @@ def pbf_elements(path: Union[str, Path], box: Tuple[float, float, float, float],
             else:
                 members = [(m.type, m.ref, m.role) for m in o.members]
                 ways, form = [ref for of, ref, _ in members if of == "w"], tags.get("type", "")
+                touches = lambda ids, bounds: any(_among(ids, i) for i in ways) or any(of == "n" and node_inside(ref, bounds) for of, ref, _ in members)
                 if form.startswith("restriction"):
                     wanted = any(_among(roads, i) for i in ways)
-                elif form in ("associatedStreet", "street") and any(of == "n" for of, *_ in members):
-                    wanted = True
+                elif is_place(tags):
+                    wanted = touches(around, far)
                 else:
                     wanted = (form in ("associatedStreet", "street") or (form == "multipolygon" and area_kind(tags) is not None) or address(tags)
-                              or poi(tags) or tags.get("place", TOO_LARGE[0]) not in TOO_LARGE or tags.get("boundary") == "place"
-                              or (tags.get("boundary") == "administrative" and tags.get("admin_level") in REGION_LEVELS)
-                              ) and any(_among(here, i) for i in ways)
+                              or poi(tags) or is_county(tags)) and touches(here, near)
                 if wanted:
                     relations.append((o.id, tags, members))
-                    needed.extend(ref for of, ref, _ in members if of == "n" and ref in tags_of)
                     if form.startswith("restriction") or form in WITH_ALL_WAYS or address(tags) or "place" in tags:
                         missing.update(dict.fromkeys(i for i in ways if not _among(taken, i)))
-        if missing:
-            for o in osmium.FileProcessor(str(path), osmium.osm.WAY).with_filter(osmium.filter.IdFilter(missing)):
-                yield way(o, dict(o.tags))
+                elif is_county(tags):
+                    counties.append((o.id, tags, members))
+        rim = {ref for *_, members in counties for of, ref, _ in members if of == "w"}
+        lines: Dict[int, dict] = {}                                   # the ways of `rim`
+        if missing or rim:
+            for o in osmium.FileProcessor(file, osmium.osm.WAY).with_filter(osmium.filter.IdFilter([*missing, *rim])):
+                if o.id in missing:
+                    yield way(o, dict(o.tags))
+                if o.id in rim:
+                    lines[o.id] = {"type": "way", "id": o.id, "nodes": array("q", [n.ref for n in o.nodes]), "tags": dict(o.tags)}
     except RuntimeError as e:                                         # what osmium says of a file that is none
         raise ValueError(f"{path}: {e}")
+
+    def position(i: int) -> Optional[Tuple[int, int]]:
+        try:
+            return at.get(i).x, at.get(i).y
+        except KeyError:
+            return None
+
+    def around_the_box(members: Sequence[Tuple[str, int, str]]) -> bool:
+        """Its boundary is whole and not in the box: then the middle of the box says enough."""
+        outer: List[List[Optional[Tuple[int, int]]]] = []
+        for of, ref, role in members:
+            if of == "w" and role != "inner":
+                outer.append([position(i) for i in lines[ref]["nodes"]] if ref in lines else [None])
+        if not outer or any(None in line for line in outer):
+            return False
+        rings, loose = join_rings(outer)
+        return not loose and Outline(rings).holds(((west + east) / 2, (south + north) / 2))
+
+    for county in counties:
+        if around_the_box(county[2]):
+            relations.append(county)
+            for of, ref, _ in county[2]:
+                if ref in lines and of == "w" and ref not in missing and not _among(taken, ref):
+                    needed.extend(lines[ref]["nodes"])
+                    missing[ref] = None                               # given now
+                    yield lines[ref]
+    relations.sort(key=lambda r: r[0])
 
     found = numpy.unique(numpy.frombuffer(needed, "i8")) if needed else ()
     del needed
     for i in found:
         i = int(i)
         try:
-            position = at.get(i)
-        except KeyError:                                              # the file does not have it
+            place = at.get(i)
+        except KeyError:
             continue
-        node = {"type": "node", "id": i, "lon": position.lon, "lat": position.lat}
+        node = {"type": "node", "id": i, "lon": place.lon, "lat": place.lat}
         if i in tags_of:
             node["tags"] = tags_of.pop(i)
         yield node

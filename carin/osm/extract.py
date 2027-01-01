@@ -1,6 +1,6 @@
-"""Overpass JSON -> everything the full map is made of: roads, bans, barriers, addresses, places, areas, railways, water.
+"""An OpenStreetMap extract -> everything the full map is made of: roads, bans, barriers, addresses, places, areas, railways, water.
 
-    data = read_extract(overpass_elements("chislehurst.json"))
+    data = read_extract(stream_elements("chislehurst.json"))      or the elements of a PBF, `pbf.pbf_elements`
     data.graph.roads[i]        pieces of road as `graph.build_graph` makes them, and private streets; split at gates and closed
                                barriers too, with `restricted`, `connector` (rules.py) and `filed` (places.py); behind them the
                                pedestrian streets (walkways.py)
@@ -15,6 +15,8 @@ Input are the `elements` of an answer with `out body` (or a richer form), in any
 `geometry` (`out geom`) and objects with a `center` do too. Only a road with a missing node is an error, an area or line
 with one is left out and counted in `notes`. An extract of roads alone gives a graph without the extras: the same roads
 as `build_graph` when it has no barriers, no private and pedestrian streets and no unnamed service road that a street hangs on.
+
+Only the tags of TAGS_READ and of the table are kept, so a new rule has to name its tag there.
 
 Nothing is cut to tiles here, and all positions are (lon, lat) in degrees.
 

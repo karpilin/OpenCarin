@@ -1,4 +1,5 @@
 """OpenStreetMap ways -> road graph -> street tiles, on a made-up network (no disc, no OSM data)."""
+import pickle
 import struct
 from dataclasses import replace
 
@@ -652,3 +653,12 @@ def test_new_tile_without_a_donor():
     assert (back.frame, back.groups, back.used()) == (t.frame, t.groups, t.used())
     back.gaps[7], back.align = b"\1" * 6, 4                                   # with `align` the gaps of a parsed tile are not used
     assert back.build() == d
+
+
+def test_tiles_that_were_written_away_and_read_again_are_linked_like_any_other():
+    graph, blocks = build_graph(elements()), []
+    for again in (lambda tiles: tiles, lambda tiles: pickle.loads(pickle.dumps(tiles))):
+        tiles = again(build_street_tiles(graph, GRID, TABLE, PLACE))
+        link_street_tiles(tiles, {key: (5 + 32 * i) << 8 | 32 for i, key in enumerate(tiles)}, GRID)
+        blocks.append([s.block() for s in tiles.values()])
+    assert len(blocks[0]) > 1 and blocks[0] == blocks[1] and any(s.neighbour for s in tiles.values())

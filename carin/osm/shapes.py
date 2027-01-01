@@ -35,7 +35,6 @@ class Large:
         """What lies in it of an area or a line; for what it holds whole that itself, which has the same size."""
         return Polygon() if not self.shape.intersects(of) else of if self.shape.contains_properly(of) else self.shape.intersection(of)
 
-
     def has_most(self, of: BaseGeometry) -> bool:
         """Whether more than half of an area lies in it. That is added up over pieces of the large shape; where rounding could decide, the whole
         shape does."""

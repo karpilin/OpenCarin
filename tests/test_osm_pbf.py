@@ -1,8 +1,10 @@
 """The reader of OpenStreetMap files in PBF, on a made-up file (no disc, no OSM data). One step of x or y is 10 m, as in test_osm_extract.py."""
+import sys
 from dataclasses import replace
 
 import pytest
 
+from carin.osm import timing
 from carin.osm.extract import read_extract
 from carin.osm.pbf import pbf_elements
 from carin.osm.pois import read_poi_table
@@ -73,6 +75,11 @@ def test_read_in_another_process(tmp_path):
     table = read_poi_table()
     path = written(tmp_path / "map.pbf", INSIDE + OUTSIDE)
     assert tool.read_apart(path, BOX, table, "all", True) == read_extract(pbf_elements(path, BOX, table), table)
+    timing.watch()
+    timing.stage("file")
+    assert tool.read_apart(path, BOX, table, "all", True).graph.roads
+    lines = timing.report()
+    assert lines.index("time: of this, the process that read the file:") > 1 and any(line.endswith("MB  towns of the roads") for line in lines)
     with pytest.raises(ValueError, match="none.pbf"):
         tool.read_apart(tmp_path / "none.pbf", BOX, table, "all", True)
 
@@ -90,5 +97,82 @@ def test_faults_of_the_file(tmp_path):
         list(pbf_elements(tmp_path / "mixed.pbf", BOX))
     lost = written(tmp_path / "lost.pbf", INSIDE + [way(44, [1, 999], waterway="stream")])
     assert read_extract(pbf_elements(lost, BOX)).notes["ways without all nodes"] == 1
+    (tmp_path / "LOST.PBF").write_bytes(lost.read_bytes())
+    assert list(tool.elements_of(tmp_path / "LOST.PBF", BOX, None)) == list(pbf_elements(lost, BOX))
     with pytest.raises(ValueError, match="needs --box"):
         tool.elements_of(lost, None, None)
+
+
+def ids(found):
+    return {e["type"][0] + str(e["id"]) for e in found}
+
+
+def test_a_line_that_crosses_the_box_without_a_node_in_it(tmp_path):
+    """Over a corner of the box, as where four cells of a large map meet; and one that only comes near the corner. A node on the border is in the box."""
+    more = [node(70, -100, 30), node(71, 30, -100), node(72, -100, -20), node(73, -20, -100), node(74, 50, 50), node(75, 90, 90), node(76, -100, -122),
+            node(77, 50, 0, addr__housenumber="1"), node(78, 51, 0, addr__housenumber="2"),
+            way(70, [70, 71], highway="motorway"), way(71, [72, 73], highway="motorway"), way(72, [74, 75], highway="residential")]
+    found = ids(pbf_elements(written(tmp_path / "map.pbf", CROSS + more), BOX))
+    assert {"w70", "n70", "n71", "w72", "n75", "n77"} <= found and not {"w71", "n72", "n78"} & found
+    with_gap = written(tmp_path / "gap.pbf", CROSS + [way(70, [70, 999, 71], highway="motorway"), way(71, [76, 999], highway="motorway"), more[0], more[1], more[6]])        # a node that is not there joins nothing
+    assert not {"w70", "w71"} & ids(pbf_elements(with_gap, BOX))
+
+
+def county(i, side, name, member=()):
+    """A square around the middle as a relation of two ways, with the nodes and the ways from 10 * i on."""
+    first = 10 * i
+    return [node(first + k, x, y) for k, (x, y) in enumerate(((-side, -side), (side, -side), (side, side), (-side, side)))] + [
+        way(first, [first, first + 1, first + 2]), way(first + 1, [first + 2, first + 3, first]),
+        rel(i, [(f"w{first}", "outer"), (f"w{first + 1}", "outer"), *member], type="boundary", boundary="administrative", admin_level="6", name=name)]
+
+
+def test_the_county_around_the_box(tmp_path):
+    """No part of its boundary is in the box. Its town far away is no place of the map."""
+    town = node(60, 1500, 9, place="city", name="Capital")
+    shire = county(100, 2000, "Shire", [("n60", "admin_centre")])
+    elsewhere = [{**e, "lon": e["lon"] + 1} if e["type"] == "node" else e for e in county(101, 2000, "Elsewhere")]
+    data = read_extract(pbf_elements(written(tmp_path / "map.pbf", INSIDE + [town] + shire + elsewhere), BOX))
+    assert {r.filed.region for r in data.graph.roads} == {"Shire"} and {p.name for p in data.places} == {"Town", "Near"}
+    cut = [e for e in shire if (e["type"], e["id"]) != ("way", 1001)]
+    found = ids(pbf_elements(written(tmp_path / "cut.pbf", INSIDE + [town] + cut + elsewhere), BOX))
+    assert not found & {"r100", "r101", "w1000", "n1000"}
+
+
+def test_a_county_whose_boundary_is_in_the_box(tmp_path):
+    data = read_extract(pbf_elements(written(tmp_path / "map.pbf", INSIDE + county(100, 40, "Shire")), BOX))
+    assert {r.filed.region for r in data.graph.roads if r.way in (10, 11, 12)} == {"Shire"}
+    beside = [{**e, "lon": e["lon"] + 70 * (lonlat(1, 0)[0])} if e["type"] == "node" else e for e in county(100, 40, "Shire", [("n60", "label")])]      # x = 30 to 110
+    found = list(pbf_elements(written(tmp_path / "beside.pbf", INSIDE + [node(60, 1500, 9, place="city", name="Capital")] + beside), BOX))
+    assert "r100" in ids(found) and "n60" not in ids(found)                # its label far away is no place of this map
+
+
+def test_places_that_are_relations(tmp_path):
+    """3 km from the box, like one that is a node; with the ways of it that are not there otherwise. One that is 20 km away is not taken."""
+    def place(i, x):
+        return square(10 * i, x, 0, 20) + [way(i, [10 * i + k for k in (0, 1, 2, 3, 0)]), rel(i, [(f"w{i}", "outer")], type="boundary", boundary="place", place="suburb", name=f"Place {i}")]
+
+    data = read_extract(pbf_elements(written(tmp_path / "map.pbf", INSIDE + place(80, 350) + place(81, 2000)), BOX))
+    assert {p.name for p in data.places} == {"Town", "Near", "Place 80"}
+
+
+def test_houses_of_a_street_relation_count_only_near_the_box(tmp_path):
+    """However large the file is."""
+    def street(i, x):
+        return [node(i, x, 3, addr__housenumber=str(i)), rel(i, [(f"n{i}", "house")], type="associatedStreet", name="West Road")]
+
+    data = read_extract(pbf_elements(written(tmp_path / "map.pbf", INSIDE + street(90, 3) + street(91, 300)), BOX))
+    assert {a.text for a in data.addresses} == {"7", "9", "90"}
+
+
+def test_without_a_working_osmium(tmp_path, monkeypatch):
+    """Not installed, or installed without the system library that it needs."""
+    (tmp_path / "osmium.py").write_text("raise ImportError('libexpat.so.1: cannot open shared object file')")
+    for found in ("No module|import of osmium", "libexpat.so.1: cannot open"):
+        with monkeypatch.context() as m:
+            if "libexpat" in found:
+                m.syspath_prepend(str(tmp_path))
+                m.delitem(sys.modules, "osmium")
+            else:
+                m.setitem(sys.modules, "osmium", None)
+            with pytest.raises(ValueError, match=f"needs the package osmium .({found}).*libexpat1"):
+                next(tool.elements_of(tmp_path / "map.pbf", BOX, None))

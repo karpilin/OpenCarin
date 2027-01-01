@@ -87,7 +87,7 @@ class CoarseTile:
     box: Box
     tile: Tile00
     below: List[Key]                   # its street tiles
-    neighbour: Dict[int, Key] = field(default_factory=dict)              # id(edge node) -> coarse tile on the other side
+    neighbour: Dict[Point, Key] = field(default_factory=dict)            # edge node, by its place in the tile -> coarse tile on the other side
 
     def size(self) -> int:
         """Bytes used in the block; final before the links are set."""
@@ -314,8 +314,8 @@ def _tiles(chains: Sequence[_Chain], bans: Iterable[_Ban], flags: Mapping[Point,
                 t.insert_node(node, road_class)
             else:
                 t.nodes6.append(node)
-                out.neighbour[id(node)] = beyond
-        t.nodes6.sort(key=lambda n: (out.neighbour[id(n)], n.xy))
+                out.neighbour[node.xy] = beyond
+        t.nodes6.sort(key=lambda n: (out.neighbour[n.xy], n.xy))
         for chain in there:
             s = _segment(chain, nodes, corner, t, grid)
             t.insert_seg(s, s.raw[0x10] & 15)
@@ -343,11 +343,11 @@ def link_coarse(coarse: Coarse, coarse_ids: Mapping[Key, int], tiles: Mapping[Ke
         return
     side = coarse.side // STEP
     offsets = {key: t.tile.offsets() for key, t in coarse.tiles.items()}
-    twins = {(key, t.neighbour[id(n)], n.xy): offsets[key][2][id(n)] for key, t in coarse.tiles.items() for n in t.tile.nodes6}
+    twins = {(key, t.neighbour[n.xy], n.xy): offsets[key][2][id(n)] for key, t in coarse.tiles.items() for n in t.tile.nodes6}
     cell = min(grid.width, grid.height)
     for key, t in coarse.tiles.items():
         for n in t.tile.nodes6:
-            beyond = t.neighbour[id(n)]
+            beyond = t.neighbour[n.xy]
             n.ext = (coarse_ids[beyond], twins[beyond, key, (n.u - (beyond[0] - key[0]) * side, n.v - (beyond[1] - key[1]) * side)], 0)
         used = set(t.neighbour.values())
         t.tile.raw_sections[9] = [struct.pack(">IHH", coarse_ids[beyond], (dx + 1) * side // 2, (dy + 1) * side // 2)

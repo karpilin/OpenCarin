@@ -3,12 +3,12 @@
 
     python tools/build_osm_disc.py OSM.json --donor DONOR.img --out build/osm_disc/map.iso
         [--box W,S,E,N] [--without FEATURE ...] [--centre LAT,LON] [--cd-id N]
-        [--place NAME --region NAME --country NAME] [--poi-table FILE] [--tertiary RULE]
+        [--place NAME --region NAME --country NAME] [--poi-table FILE] [--tertiary RULE] [--jobs N] [--timing]
     python tools/build_osm_disc.py OSM.pbf --box W,S,E,N --donor DONOR.img --out build/osm_disc/map.iso
 
 OSM.json is an Overpass answer: that of tools/build_osm_disc.overpassql for a full map, or an extract of roads alone (query in
-carin/osm/graph.py). OSM.pbf is a piece of an OpenStreetMap file, a little larger than the box; carin/osm/pbf.py says how to cut it. That
-way is for large maps, and needs the package osmium. DONOR is the image of a 2013/14 BMW CD (DB-REL 34, 2048-byte units, e.g. CD-ID 21462). Only constants
+carin/osm/graph.py). OSM.pbf is a piece of an OpenStreetMap file, some 7 km larger than the box on every side; carin/osm/pbf.py says how to cut
+it. That way is for large maps, and needs the package osmium. DONOR is the image of a 2013/14 BMW CD (DB-REL 34, 2048-byte units, e.g. CD-ID 21462). Only constants
 that nobody can compute yet are read from it, and the tool prints which; no road, name or map block of it goes on the new
 disc.
 
@@ -66,6 +66,7 @@ from carin.osm.disc import MapDatabase, build_image, build_map, default_cd_id  #
 from carin.osm import timing  # noqa: E402
 from carin.osm.extract import Ground, MapInput, read_extract  # noqa: E402
 from carin.osm.graph import Plane, RoadGraph, stream_elements  # noqa: E402
+from carin.osm.jobs import JobLost, can_share, end_with_parent  # noqa: E402
 from carin.osm.numbers import NO_NUMBERS  # noqa: E402
 from carin.osm.pois import TABLE, PoisFound, PoiTable, read_poi_table  # noqa: E402
 from carin.osm.rules import (ALL, CLOSED_BLOCKED, CLOSED_THROUGH, OFF_MAP, PASSABLE, ROAD_END, TERTIARY, TERTIARY_RULES,  # noqa: E402
@@ -161,7 +162,7 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
                         "(default: where the extract has the place, else the middle of the map)")
     p.add_argument("--cd-id", type=int, metavar="N",
                    help="CD-ID in /BIBLIOGR, up to five digits, not the donor's (default: 90000-99999, from the content)")
-    p.add_argument("--timing", action="store_true", help="print how many seconds and how much memory every stage took, behind the report")
+    p.add_argument("--timing", action="store_true", help="print how many seconds and how much memory every stage took, behind the report; the processes of --jobs are not counted")
     p.add_argument("--jobs", type=int, default=1, metavar="N",
                    help="how many processes work at a time, on Linux; each needs memory of its own. The image is the same (default %(default)s)")
     a = p.parse_args(argv)
@@ -170,9 +171,13 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     return a
 
 
+def in_pbf(path: Path) -> bool:
+    return path.suffix.lower() == ".pbf"
+
+
 def elements_of(path: Path, box: Optional[Tuple[float, float, float, float]], table: Optional[PoiTable]) -> Iterable[dict]:
     """The elements of an Overpass answer, or of a file in PBF for the box."""
-    if path.suffix != ".pbf":
+    if not in_pbf(path):
         return stream_elements(path)
     if box is None:
         raise ValueError(f"{path}: a file in PBF needs --box")
@@ -185,9 +190,19 @@ def read_apart(path: Path, *options) -> MapInput:
     large map would be built on top of it."""
     with ProcessPoolExecutor(1, get_context("spawn")) as other:
         try:
-            return other.submit(read_input, path, *options).result()
+            data, stages = other.submit(_read_alone, path, timing.running(), *options).result()
+            timing.also(stages)
+            return data
         except BrokenProcessPool:
             raise ValueError(f"{path}: the process that reads the file was ended from outside; did it need too much memory?") from None
+
+
+def _read_alone(path: Path, timed: bool, *options) -> Tuple[MapInput, List[timing.Stage]]:
+    end_with_parent()
+    gc.disable()                                                      # as `main` does; this process ends with its answer
+    if timed:
+        timing.watch()
+    return read_input(path, *options), timing.stages()
 
 
 def read_input(path: Path, box: Optional[Tuple[float, float, float, float]], table: Optional[PoiTable], tertiary: str, pedestrian: bool,
@@ -305,6 +320,14 @@ def coarse_report(built: MapDatabase) -> List[str]:
     return [f"coarse road level 0x03: {len(tiles)} tiles, {len(segments)} segments, {sum(s.u16(0x0C) for s in segments) / 1000:.0f} km, "
             f"{len(coarse.nodes)} nodes, {sum(len(s.turns) for s in segments)} entries for turns and barriers, "
             f"at most {max(t.used() for t in tiles)} bytes"]
+
+
+def regions_report(data: MapInput, region: str) -> List[str]:
+    """Towns whose region nobody knows. On a map cut out of a county only some of them can have one."""
+    towns = {road.filed.town: road.filed.region for road in data.graph.roads if road.filed}
+    bare = sorted(town for town, known in towns.items() if not known)
+    return [f"note: {len(bare)} of {len(towns)} towns have no region in the extract and are in {region}: {', '.join(bare[:MOST_IDS])}"
+            f"{' ...' if len(bare) > MOST_IDS else ''}"] if bare else []
 
 
 def places_report(built: MapDatabase) -> List[str]:
@@ -433,9 +456,11 @@ def build(argv: Optional[List[str]] = None) -> int:
     if a.timing:
         timing.watch()
         timing.stage("OSM file and table of points of interest")
+    if a.jobs > 1 and not can_share():
+        print("note: --jobs does nothing here, processes are shared out on Linux only", file=sys.stderr)
     try:
         table = None if "pois" in a.without else read_poi_table(a.poi_table)
-        read = read_apart if a.osm.suffix == ".pbf" else read_input
+        read = read_apart if in_pbf(a.osm) else read_input
         data = leave_out(read(a.osm, a.box, table, a.tertiary, "pedestrian" not in a.without, a.jobs), a.without)
         timing.stage("donor")
         west, south, east, north = a.box or data.graph.extent()
@@ -460,14 +485,11 @@ def build(argv: Optional[List[str]] = None) -> int:
         a.out.parent.mkdir(parents=True, exist_ok=True)
         a.out.write_bytes(iso)
     except ModuleNotFoundError as e:
-        if e.name == "osmium":
-            print("error: a file in PBF needs the package osmium; install it, or give an Overpass answer", file=sys.stderr)
-            return 1
         if e.name != "shapely":
             raise
         print("error: the ground needs the package shapely; install it or build --without ground", file=sys.stderr)
         return 1
-    except (OSError, ValueError, TileError) as e:
+    except (OSError, ValueError, TileError, JobLost) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
 
@@ -475,7 +497,7 @@ def build(argv: Optional[List[str]] = None) -> int:
     print("taken from the donor:")
     for line in constants.taken:
         print(f"  {line}")
-    for line in (*streets_report(built), *tertiary_report(built, data), *walkways_report(built), *coarse_report(built), *places_report(built), *rules_report(built, data), *ground_report(built, data),
+    for line in (*streets_report(built), *tertiary_report(built, data), *walkways_report(built), *coarse_report(built), *places_report(built), *regions_report(data, a.region), *rules_report(built, data), *ground_report(built, data),
                  *(pois_report(built, data.pois, table) if table else ()), *cut_off_report(built)):
         print(line)
     if data.notes:

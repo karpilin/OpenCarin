@@ -5,13 +5,15 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 from carin.osm.extract import read_extract
-from carin.osm.jobs import Aside, can_share, shared_out
+from carin.osm.jobs import Aside, JobLost, can_share, shared_out
 from carin.osm.pois import read_poi_table
 from tests.osm_fixture import NODES, elements, lonlat
 from tests.poi_fixture import with_poi_blocks
@@ -258,6 +260,13 @@ def test_errors_are_one_line(extract, tmp_path, monkeypatch, capsys):
     code, _, error = run(tmp_path, monkeypatch, capsys, extract, "--without", "pois")
     assert code == 1 and "--without ground" in error
 
+    def lost(*args, **options):
+        raise JobLost("no answer")
+
+    monkeypatch.setattr(tool, "build_map", lost)
+    code, _, error = run(tmp_path, monkeypatch, capsys, extract, "--without", "ground", "--without", "pois")
+    assert code == 1 and error == "error: no answer\n"
+
 
 def test_the_query_has_only_the_two_placeholders():
     query = "\n".join(line for line in BOX_QUERY.read_text(encoding="utf-8").splitlines() if not line.startswith("//"))
@@ -282,5 +291,71 @@ def test_work_that_is_shared_out():
         list(shared_out(lambda x: 1 // x, [1, 2, 0, 3], 2))
     beside = Aside(lambda: {"a": 1})
     assert beside.result() == beside.result() == {"a": 1}
-    with pytest.raises(RuntimeError, match="exit code 3"):
+    with pytest.raises(JobLost, match="exit code 3"):
         Aside(lambda: os._exit(3)).result()
+    with pytest.raises(RuntimeError, match="Odd: 1 and 2"):               # its class wants two values, so it cannot be sent as it is
+        Aside(lambda: odd(1, 2)).result()
+
+
+class Odd(Exception):
+    def __init__(self, a, b):
+        super().__init__(f"{a} and {b}")
+
+
+def odd(a, b):
+    raise Odd(a, b)
+
+
+ORPHANS = {                              # a program that prints the numbers of the processes it starts, and is killed
+    "shared out": """
+import os, signal
+from {module} import Aside
+beside = [Aside(lambda: (time.sleep(1), bytes(1_000_000))[1]) for _ in range(3)]
+print(*(getattr(b, "_process", b).process.pid for b in beside), flush=True)
+time.sleep(60)""",
+    "apart": """
+from tools.build_osm_disc import read_apart
+read_apart({file!r}, None, None, "all", True)"""}
+
+
+@pytest.mark.skipif(not can_share(), reason="looks for the processes in /proc")
+@pytest.mark.parametrize("kind, module", [("shared out", "carin.osm.jobs"), ("shared out", "tools.verify.check_osm_disc"), ("apart", "")])
+def test_no_process_stays_when_the_program_is_killed(tmp_path, kind, module):
+    """They would keep their memory, and wait for ever for somebody to read their answers."""
+    script, file = tmp_path / "program.py", tmp_path / "map.json"
+    os.mkfifo(file)                                                    # who reads it waits for somebody who writes
+    script.write_text("import time\nfrom pathlib import *\nif __name__ == '__main__':" + ORPHANS[kind].format(module=module, file=file).replace("\n", "\n    "))
+    root = Path(tool.__file__).resolve().parents[1]
+    program = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, text=True, env={**os.environ, "PYTHONPATH": str(root)})
+    if kind == "apart":
+        writing = os.open(file, os.O_WRONLY)                           # goes on when the other process has the file open
+        others = [p.parent.name for p in Path("/proc").glob("[0-9]*/cmdline") if b"spawn_main" in p.read_bytes() and Path(p.parent, "stat").read_text()
+                  .rpartition(")")[2].split()[1] == str(program.pid)]
+    else:
+        others = program.stdout.readline().split()
+    program.kill()
+    program.wait()
+
+    def running(pid):
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+        except OSError:
+            return False
+
+    until = time.monotonic() + 20
+    while any(map(running, others)) and time.monotonic() < until:
+        time.sleep(0.1)
+    assert others and not any(map(running, others))
+    if kind == "apart":
+        os.close(writing)
+
+
+def test_towns_without_a_region_are_told(extract, tmp_path, monkeypatch, capsys):
+    _, lines, _ = run(tmp_path, monkeypatch, capsys, extract, "--without", "ground", "--without", "pois")
+    assert "note: 2 of 2 towns have no region in the extract and are in Nowhere: Eastham, Testham" in lines
+
+
+def test_processes_where_there_can_be_none(extract, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(tool, "can_share", lambda: False)
+    code, _, error = run(tmp_path, monkeypatch, capsys, extract, "--without", "ground", "--without", "pois", "--jobs", "2")
+    assert code == 0 and "--jobs does nothing here" in error
