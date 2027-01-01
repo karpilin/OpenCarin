@@ -17,8 +17,9 @@ features with other limits (`LAYERS`): what is too small for the scale is left o
   railways     without tunnels; tracks beside each other are one line.
   rivers       without tunnels and brooks (`SHORTEST_RIVER`).
   main roads   of class 0 to 2, by category (motorway, class 1, others), with their number, as on both discs that were compared.
-               The pieces between junctions are joined, else every piece would ask for a shield of its own. Roundabouts of class 0
-               and 1 are there too: in the emulator the software draws these classes from 0x16 at 100 to 500 m as well.
+               The pieces between junctions are joined, else every piece would ask for a shield of its own. Roundabouts
+               are there too: in the emulator the software draws classes 0 and 1 from 0x16 at 100 to 500 m as well, and from 1 km up all three.
+  far scales   roads and rivers of the layers from 0x15 on have about as few points as those of both discs (`thin.FAR_LINES`).
   names        of areas from NAMED_FROM on; of places as areas with a single vertex, see `names.place_size`.
 
 An area on the disc is one ring without holes, inside its tile. So areas are cut at the tile edges, where a concave one can
@@ -45,7 +46,7 @@ from shapely.strtree import STRtree
 from carin.parser.iso import to_carin, to_wgs84
 from carin.serializer.database import AREA_LAYERS
 from carin.serializer.scale_layer import (BUILT_UP, GREEN, MAIN_ROAD, METRES_PER_DEGREE, MOTORWAY, RAILWAY, RIVER, ROAD, SHIFTS, SITE,
-                                          USUAL_LIMIT, WATER, Area, BlockTooLarge, Box, Line, build_scale_layer)
+                                          USUAL_LIMIT, WATER, Area, BlockTooLarge, Box, Line, build_scale_layer, clip_line)
 
 from .extract import RAILWAYS, Ground, MapLine
 from .graph import BETWEEN, Joined, LonLat, Road, RoadGraph, Tags, give_back
@@ -56,6 +57,7 @@ from .names import PLACE_SIZES, place_size, road_numbers
 from .places import PlacePoint
 from .shapes import MITRE, Large, clean, closed, filled, grown, parts, plain, simpler, together
 from .streets import DUAL, SINGLE, attributes, disc_text
+from .thin import FAR_LINES, FAR_OUTLINES, MINOR_RINGS, thinned_net
 
 # ------------------------------------------------------------------ what is drawn as what
 CATEGORIES = {                                                        # the first tag that an area has decides
@@ -102,7 +104,7 @@ class Layer(NamedTuple):
     smallest: Mapping[int, float]      # category of areas -> m2 of the whole area; categories that are not here are not drawn.
                                        # Holes that are smaller than that are filled
     coarser: float                     # how much farther than on 0x16 an outline can move
-    line_tolerance: float              # by how much a line can move, in vertex steps
+    line_tolerance: float              # by how much a line can move, in vertex steps, where `GroundRules.far_lines` has no metres
     lines: Tuple[int, ...]             # categories
     area_names: bool
     places: FrozenSet[str]             # kinds whose names are written
@@ -152,6 +154,9 @@ class GroundRules(NamedTuple):
     pond: float = 300                  # m2, the smallest water on 0x16
     old: bool = False                  # the ground of the first maps: every green area from 500 m2, small areas on the far layers, roads of
                                        # class 3 as lines, no roundabouts, no roads without a number on 0x15. The other fields do not count then
+    far_lines: Mapping[int, float] = FAR_LINES     # layer -> metres that a road or river can move on it; without one: Layer.line_tolerance
+    far_outlines: Mapping[int, float] = FAR_OUTLINES      # layer -> metres that the outline of an area can move on it; without one: Layer.coarser
+    minor_rings: bool = MINOR_RINGS    # roundabouts of class 2 are lines too
 
     def tolerance(self, category: int) -> float:
         return self.outline_tolerance if category == GREEN and self.outline_tolerance is not None else self.area_tolerance
@@ -326,16 +331,15 @@ def _motorway_form(road: Road) -> int:
     return MOTORWAY_FORM if not road.roundabout and (road.highway == "motorway" or road.slip == BETWEEN) else SINGLE
 
 
-def _roads(graph: RoadGraph, old: bool = False) -> List[Course]:
-    """Roundabouts of the classes that the software takes from the street tiles at close scales are too small to be drawn, and streets
-    without through traffic are no main roads. With `old` class 3 is there too,
-    no roundabout, and slip roads have the form of the motorway."""
+def _roads(graph: RoadGraph, old: bool, minor_rings: bool) -> List[Course]:
+    """Streets without through traffic are no main roads. Without `minor_rings` the roundabouts of class 2 are missing, and the roads end at them.
+    With `old` class 3 is there too, no roundabout, and slip roads have the form of the motorway."""
     categories = {**ROAD_CATEGORIES, 3: ROAD} if old else ROAD_CATEGORIES
     pieces = defaultdict(list)
     for road in graph.roads:
         road_class = attributes(road).road_class
         if road_class not in categories or road.restricted or not road.on_map or (
-                road.roundabout and (old or categories[road_class] == ROAD)):
+                road.roundabout and (old or not minor_rings and categories[road_class] == ROAD)):
             continue
         category = categories[road_class]
         form = (MOTORWAY_FORM if old else _motorway_form(road)) if category == MOTORWAY else DUAL if road.oneway else SINGLE
@@ -467,7 +471,7 @@ class _Drawing:
             return [s._replace(size=self.metres.area(shape), shape=shape) for s in self.surfaces
                     if s.size >= smallest.get(s.category, float("inf")) for shape in [outline(s)]]
         found = self._close(layer, self._in_metres(lambda s: s.category in layer.smallest)) if block_type == 0x16 else self._far(layer)
-        out = [s for s in map(self._drawn(layer, block_type == 0x16), found) if s.size > 0]
+        out = [s for s in map(self._drawn(layer, block_type), found) if s.size > 0]
         if block_type == 0x16:
             self.sizes = sorted(round(s.size) for s in out if s.category == GREEN)
         return [_visible(s, self.edge) for s in out]
@@ -504,10 +508,10 @@ class _Drawing:
         hole = max(layer.smallest[BUILT_UP], layer.smallest.get(GREEN, 0) if layer.town_covers else 0)      # fields between such parks too
         return _town_below(_without_doubles(ground), 2.5 * layer.coarser * (self.rules.area_tolerance or 10), hole, too_small)
 
-    def _drawn(self, layer: Layer, with_streets: bool) -> Callable[[Surface], Surface]:
+    def _drawn(self, layer: Layer, block_type: int) -> Callable[[Surface], Surface]:
         def drawn(s: Surface) -> Surface:
-            tolerance = self.rules.tolerance(s.category) * layer.coarser
-            fewer = self._dry_streets if with_streets and s.category == WATER else simpler
+            tolerance = self.rules.far_outlines.get(block_type) or self.rules.tolerance(s.category) * layer.coarser
+            fewer = self._dry_streets if block_type == 0x16 and s.category == WATER else simpler
             shape = self.metres.back(fewer(s.shape, tolerance) if tolerance else s.shape)
             return s._replace(shape=shape, size=self.metres.area(shape), at=_label_point(shape) if not shape.is_empty else s.at)
         return drawn
@@ -558,8 +562,10 @@ class _Tiles:
     """The features of one layer, and its tiles."""
 
     def __init__(self, block_type: int, root: Tuple[int, int, int], country_id: int, limit: int, surfaces: Sequence[Surface],
-                 courses: Sequence[Course], places: Sequence[PlacePoint], outline_steps: Callable[[int], int], streets: Sequence[BaseGeometry] = ()):
-        """`outline_steps`: by how many steps the outline of an area of a category can still move. `streets` that a river keeps to its side of."""
+                 courses: Sequence[Course], places: Sequence[PlacePoint], outline_steps: Callable[[int], int], streets: Sequence[BaseGeometry] = (),
+                 line_tolerance: float = 0, metres: Optional[_Metres] = None):
+        """`outline_steps`: by how many steps the outline of an area of a category can still move. `streets` that a river keeps to its side of.
+        `line_tolerance`: by how many `metres` a line can move between the points where it meets others; 0: that of the layer, which does not look for such points."""
         layer = LAYERS[block_type]
         self.block_type, self.country_id, self.limit = block_type, country_id, limit
         self.corner, self.step = root[:2], 1 << SHIFTS[block_type]
@@ -571,7 +577,13 @@ class _Tiles:
         tree = STRtree(streets)
         line = lambda c: _beside_the_streets(steps(c.shape), layer.line_tolerance, streets, tree) if c.category == RIVER and streets \
             else steps(c.shape).simplify(layer.line_tolerance)
-        self.courses = [c._replace(shape=line(c)) for c in courses if c.category in layer.lines]
+        own = [c for c in courses if c.category in layer.lines]
+        if line_tolerance:
+            fewer = thinned_net([[(round(x), round(y)) for x, y in c.shape.coords] for c in own], (metres.kx, metres.ky), line_tolerance)
+            self.courses = [c._replace(shape=steps(LineString(points))) for c, points in zip(own, fewer)]
+        else:
+            self.courses = [c._replace(shape=line(c)) for c in own]
+        self.crossing = bool(line_tolerance)                          # two sides of one line can cross after that
         self.places = [Area(BUILT_UP, map_text(p.name), place_size(p), to_carin(*p.position), (to_carin(*p.position),))
                        for p in places if p.kind in layer.places and map_text(p.name)]
         side = root[2] // self.step
@@ -599,8 +611,8 @@ class _Tiles:
             areas = [area for s in surfaces for area in self._areas(s, edge)]
             areas += [p for p in self.places if low[0] <= p.at[0] < high[0] and low[1] <= p.at[1] < high[1]]
             lines = [Line(c.category, c.label, c.form, points) for c in courses
-                     for part in parts(c.shape.intersection(edge), "LineString")
-                     for points in [self._units(part.coords)] if len(points) > 1]
+                     for part in self._inside(c.shape, edge, frame)
+                     for points in [self._units(part)] if len(points) > 1]
             try:
                 block = build_scale_layer(self.block_type, box, areas, lines, self.country_id, limit=self.limit)
             except BlockTooLarge:
@@ -612,6 +624,12 @@ class _Tiles:
         x, y = x0 + width // 2, y0 + height // 2
         for half in ((x0, y0, x1, y), (x0, y, x1, y1)) if height >= width else ((x0, y0, x, y1), (x, y0, x1, y1)):
             yield from self._tiles(half, surfaces, courses)
+
+    def _inside(self, line: BaseGeometry, edge: BaseGeometry, frame: Box) -> Iterable[Sequence[Tuple[float, float]]]:
+        """The parts of a line in a tile. Shapely also cuts it where it crosses itself."""
+        if self.crossing:
+            return clip_line([(round(x), round(y)) for x, y in line.coords], frame)
+        return [part.coords for part in parts(line.intersection(edge), "LineString")]
 
     def _areas(self, surface: Surface, edge: BaseGeometry) -> Iterator[Area]:
         for part in parts(surface.shape.intersection(edge, grid_size=1)):
@@ -652,14 +670,14 @@ def draw_ground(ground: Ground, places: Sequence[PlacePoint], graph: RoadGraph, 
     streets = _street_lines(graph)
     drawing = _Drawing(ground, graph, metres, rules, edge, streets)
     give_back()
-    courses = [*_railways(ground.lines, metres), *_rivers(ground.lines, metres), *_roads(graph, rules.old)]
+    courses = [*_railways(ground.lines, metres), *_rivers(ground.lines, metres), *_roads(graph, rules.old, rules.minor_rings)]
 
     def layer(block_type: int) -> Tuple[List[Tuple[Box, bytes]], tuple]:
         """Its tiles, and what 0x16 tells about the areas."""
         outline_steps = lambda category: OUTLINE_STEPS[block_type] if rules.old or not rules.tolerance(category) else 0
         lines = [c for c in courses if c.category != ROAD or c.label] if rules.old and block_type == 0x15 else courses
         tiles = _Tiles(block_type, root, country_id, limit, drawing.of(block_type), lines, places, outline_steps,
-                       streets if block_type == 0x16 and not rules.old else ()).tiles
+                       streets if block_type == 0x16 and not rules.old else (), 0 if rules.old else rules.far_lines.get(block_type, 0), metres).tiles
         return tiles, (tuple(drawing.sizes), dict(drawing.left_out), dict(drawing.others_left_out))
 
     found = dict(zip(LAYERS, shared_out(layer, list(LAYERS), jobs)))

@@ -15,17 +15,27 @@ roundabouts, which stay round with it. What it keeps:
 
 `streets.py` takes the length and the direction bytes of a segment from the full line, `coarse.py` and the points of interest use the
 full line too (`StreetTile.lines`).
+
+`thinned_net` is for the lines of the far scales, which move by much more: FAR_LINES metres. It needs nothing but the lines of one layer.
 """
 from __future__ import annotations
 
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Dict, List, NamedTuple, Sequence, Set, Tuple
 
 from .numbers import nearest_on
 
 ROAD_TOLERANCE, RING_TOLERANCE = 2.0, 1.0      # metres; 2 gives a map of Chislehurst 7.8 points per km of road, CD 21462 has 6.9 there and DVD 21729 10.0
 LEAST_TOLERANCE = 0.4                          # metres: a piece that needs less is not thinned
+
+# Metres that a road or river can move on the layers of the far scales. On CD 21462 and DVD 21729 a road there is the line of its streets with fewer
+# points: with these tolerances, and with every end and junction kept, 80 to 98 % of the points of the CD come out (seven areas in England). The
+# largest distances between a street and its line are 90 to 100 m on 0x15, 361 to 374 on 0x1C, 510 to 519 on 0x14 and 1,094 to 1,223 on 0x1D.
+# 0x16 is not here: the software draws motorways and roads of class 1 from it at 100 to 500 m as well.
+FAR_LINES = {0x15: 100.0, 0x1C: 375.0, 0x14: 500.0, 0x1D: 1200.0}
+FAR_OUTLINES: Dict[int, float] = {}            # the same for outlines of areas; on a layer that is not here they go by `ground.Layer.coarser`
+MINOR_RINGS = True                             # roundabouts of class 2 are lines too, as on both discs
 
 Point = Tuple[int, int]                        # grid steps
 Line = Sequence[Point]
@@ -57,6 +67,54 @@ def simpler(points: Line, step: Step, tolerance: float) -> List[Point]:
             keep.add(at)
             todo += [(first, at), (at, last)]
     return [points[i] for i in sorted(keep)]
+
+
+def thinned_net(lines: Sequence[Line], step: Step, tolerance: float) -> List[List[Point]]:
+    """Lines that meet, with fewer points. Every end stays, and every point where more than two ways lead off, so nothing that was joined comes apart;
+    between these points each line is thinned by itself. A loop keeps three points, and of several ways between the same two points
+    only one becomes straight: so a roundabout with two roads still has an inside."""
+    ways = Counter(p for line in lines for i, p in enumerate(line) for _ in range(2 if 0 < i < len(line) - 1 else 1))
+    pieces: List[Tuple[Line, List[Point]]] = []
+    pieces_of: List[range] = []
+    for line in lines:
+        kept = [0, *(i for i in range(1, len(line) - 1) if ways[line[i]] > 2), len(line) - 1]
+        first = len(pieces)
+        for a, b in zip(kept, kept[1:]):
+            full = line[a:b + 1]
+            fewer = simpler(full, step, tolerance)
+            pieces.append((full, _triangle(full, step) if full[0] == full[-1] and len(fewer) < 4 else fewer))
+        pieces_of.append(range(first, len(pieces)))
+    straight: Dict[frozenset, List[int]] = defaultdict(list)
+    for i, (full, fewer) in enumerate(pieces):
+        if len(fewer) == 2:
+            straight[frozenset((full[0], full[-1]))].append(i)
+    for same in straight.values():
+        bends = sorted((_farthest(pieces[i][0], step), i) for i in same) if len(same) > 1 else []
+        for (away, at), i in bends[1:]:
+            full = pieces[i][0]
+            if away > 0:
+                pieces[i] = full, [full[0], full[at], full[-1]]
+    return [[lines[n][0], *(p for i in own for p in pieces[i][1][1:])] for n, own in enumerate(pieces_of)]
+
+
+def _farthest(points: Line, step: Step) -> Tuple[float, int]:
+    """How far the farthest point of a line is from the straight way between its ends, in metres, and its number."""
+    (ax, ay), (bx, by) = ((x * step[0], y * step[1]) for x, y in (points[0], points[-1]))
+    dx, dy = bx - ax, by - ay
+    n = dx * dx + dy * dy
+
+    def away(p: Point) -> float:
+        px, py = p[0] * step[0] - ax, p[1] * step[1] - ay
+        t = min(1.0, max(0.0, (px * dx + py * dy) / n)) if n else 0.0
+        return math.hypot(px - t * dx, py - t * dy)
+    return max(((away(p), i) for i, p in enumerate(points)), key=lambda found: found[0])
+
+
+def _triangle(loop: Line, step: Step) -> List[Point]:
+    """A closed line with its first point, the one farthest from it and the one farthest from the way between these two."""
+    top = _farthest(loop, step)[1]
+    (left, i), (right, j) = (_farthest(half, step) for half in (loop[:top + 1], loop[top:]))
+    return [loop[k] for k in (0, *sorted((top, i if left > right else top + j)), len(loop) - 1)]
 
 
 def thinned(pieces: Sequence[Whole], step: Step) -> List[List[Point]]:

@@ -58,7 +58,7 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import replace
 from multiprocessing import get_context
 from pathlib import Path
-from typing import Collection, Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Collection, Dict, Iterable, List, Mapping, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -72,7 +72,7 @@ from carin.osm.pois import TABLE, PoisFound, PoiTable, read_poi_table  # noqa: E
 from carin.osm.rules import (ALL, CLOSED_BLOCKED, CLOSED_THROUGH, OFF_MAP, PASSABLE, ROAD_END, TERTIARY, TERTIARY_RULES,  # noqa: E402
                              WAY_IN)
 from carin.osm.streets import Place, TileGrid, cut_off_streets  # noqa: E402
-from carin.osm.thin import RING_TOLERANCE, ROAD_TOLERANCE  # noqa: E402
+from carin.osm.thin import FAR_LINES, FAR_OUTLINES, MINOR_RINGS, RING_TOLERANCE, ROAD_TOLERANCE  # noqa: E402
 from carin.parser.cf1.tile00 import TileError  # noqa: E402
 from carin.parser.countries import COUNTRY_IDS  # noqa: E402
 from carin.parser.iso import CarinVolume, open_image, to_wgs84  # noqa: E402
@@ -85,6 +85,7 @@ OUTCOMES = {                       # of a barrier, in the order in which they ar
     WAY_IN: "a way in but not a way through", ROAD_END: "at the end of a road", PASSABLE: "open to cars"}
 MOST_IDS = 20                      # OSM ids in a note about points of interest; of more only the number is told
 GREEN_BANDS = (1000, 2500, 5000, 10000, 50000)      # m2, the sizes by which green areas are counted
+FAR_LAYERS = (0x15, 0x1C, 0x14, 0x1D, 0x1E)            # 2 and 5 km, 10 km, 20 and 50 km, 100 and 200 km, 500 and 1000 km
 BARE = 500                         # metres the map square may reach beyond the roads without a word
 
 
@@ -118,6 +119,27 @@ def amount(text: str) -> float:
     return value
 
 
+def metres_by_layer(usual: Mapping[int, float], layers: Collection[int]) -> Callable[[str], Dict[int, float]]:
+    """For an option such as 15:100,1C:375. A layer that is not named has its `usual` value; 0 alone is 0 for all."""
+    def read(text: str) -> Dict[int, float]:
+        if text == "0":
+            return {}
+        out = dict(usual)
+        for item in text.split(","):
+            layer, _, metres = item.partition(":")
+            try:
+                out[{f"{t:02X}": t for t in layers}[layer.upper()]] = amount(metres)
+            except KeyError:
+                raise argparse.ArgumentTypeError(f"{item!r} is not LAYER:METRES with a layer of {', '.join(f'{t:02X}' for t in layers)}")
+        return {layer: metres for layer, metres in out.items() if metres}
+    return read
+
+
+def by_layer(metres: Mapping[int, float]) -> str:
+    """As the options have it."""
+    return ",".join(f"{layer:02X}:{m:g}" for layer, m in metres.items())
+
+
 def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("osm", type=Path, metavar="OSM.json", help="Overpass JSON with ways and their nodes, or with --box a file in PBF (*.pbf)")
@@ -135,6 +157,16 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     p.add_argument("--road-tolerance", type=amount, default=ROAD_TOLERANCE, metavar="M",
                    help="metres by which the line of a road can move, to have fewer points; roundabouts at most %.0f m. 0: every point of OpenStreetMap "
                         "(default %%(default)g)" % RING_TOLERANCE)
+    p.add_argument("--far-line-tolerance", type=metres_by_layer(FAR_LINES, tuple(FAR_LINES)), default=FAR_LINES, metavar="LAYER:M,...",
+                   help="metres by which a road or river can move between its junctions on the layers of the far scales: 15 (2 and 5 km), 1C (10), 14 (20 and "
+                        "50), 1D (100 and 200). A layer that is not named keeps its default; 0: as fine as the maps before (default "
+                        f"{by_layer(FAR_LINES)})")
+    p.add_argument("--far-outline-tolerance", type=metres_by_layer(FAR_OUTLINES, FAR_LAYERS), default=FAR_OUTLINES, metavar="LAYER:M,...",
+                   help="the same for the outlines of areas, also on 1E (500 and 1000 km). A layer without a value goes by --area-tolerance "
+                        f"(default: {by_layer(FAR_OUTLINES) or 'no values'})")
+    p.add_argument("--rings", choices=("main", "all"), default="all" if MINOR_RINGS else "main",
+                   help="roundabouts at 1 to 5 km: all of the main roads, or only those of trunk roads and motorways; the other roads then end at theirs "
+                        "(default %(default)s)")
     p.add_argument("--area-tolerance", type=amount, default=10.0, metavar="M",
                    help="metres by which the outline of an area can move at 1 km and closer, to have fewer corners, more at the coarser scales; 0: as "
                         "fine as the first maps (default %(default)g)")
@@ -475,7 +507,8 @@ def build(argv: Optional[List[str]] = None) -> int:
         rules = None
         if data.ground:
             from carin.osm.ground import GroundRules                  # imports shapely
-            rules = GroundRules(a.area_tolerance, a.outline_tolerance, a.small_parks, a.meadows == "all", a.pond, a.old_ground)
+            rules = GroundRules(a.area_tolerance, a.outline_tolerance, a.small_parks, a.meadows == "all", a.pond, a.old_ground,
+                                a.far_line_tolerance, a.far_outline_tolerance, a.rings == "all")
         built = build_map(data, constants, place, box=a.box, centre=a.centre and (a.centre[1], a.centre[0]),
                           coarse_level=False if "coarse" in a.without else None, ground_rules=rules,
                           road_tolerance=a.road_tolerance, jobs=a.jobs)

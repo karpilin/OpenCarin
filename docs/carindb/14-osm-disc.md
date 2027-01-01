@@ -7,8 +7,8 @@
 
 `tools/build_osm_disc.py` makes a whole CD image from an Overpass extract, or from a file in PBF for a larger map (3.7). The test map is 80 km² of south-east London around
 Chislehurst (51.377,0.011,51.458,0.139; S,W,N,E): 54 street tiles, 12,449 segments, 2,372 street names, 812 km of road, 56 towns and
-districts, house numbers in 874 streets, 1,926 points of interest, 884 sectors of `/CARINDB`, an image of 1,859,584 bytes. Two more areas were built and run:
-Kidbrooke (51.424,-0.034,51.496,0.082: 851 km of road, 2,412,544 bytes) and junction 3 of the M25 (51.354,0.139,51.426,0.255: 278 km, 618,496 bytes).
+districts, house numbers in 874 streets, 1,926 points of interest, 883 sectors of `/CARINDB`, an image of 1,857,536 bytes. Two more areas were built and run:
+Kidbrooke (51.424,-0.034,51.496,0.082: 851 km of road, 2,408,448 bytes) and junction 3 of the M25 (51.354,0.139,51.426,0.255: 278 km, 618,496 bytes).
 
 ```sh
 python tools/build_osm_disc.py extract.json --donor dataset/GBR_IR_13_14.img --place Chislehurst --out build/osm_disc/map.iso
@@ -237,7 +237,7 @@ the software says the same words as with that CD. The way to number 240 stays 1.
 ### 3.4 The ground
 
 `osm/ground.py` makes the six scale layers, `osm/greens.py` chooses the parks. Roads are lines of `0x16` too, and the software draws those of class 0 and 1 from there even at 100 to 500 m, and not from the street tiles (FW-0116). So the roundabouts of these classes have to be in `0x16`;
-without them junction 3 of the M25 and the Yorkshire Grey junction in Eltham had no ring. Roundabouts of the other classes are only in the street tiles. Every other road of class 0 to 2 is a line of `0x16` and `0x15`, also one without a road number: on CD 21462 about a third of the
+without them junction 3 of the M25 and the Yorkshire Grey junction in Eltham had no ring. Roundabouts of class 2 are lines too, as on both discs, else the roads have a gap there from 1 to 5 km; `--rings main` leaves them out, and a map of roads alone never has them. Every other road of class 0 to 2 is a line of `0x16` and `0x15`, also one without a road number: on CD 21462 about a third of the
 lines of the kind "other road" on `0x15` have none. Without these the A222 had a gap south of Sidcup at 2 and 5 km.
 
 An estate or a hospital is a "site"; one that is also tagged as built-up land of the same shape is written as a site only, because the software drew the town on top of it.
@@ -298,9 +298,21 @@ no two roads cross that did not, a river crosses the same streets as before, and
 | shape points per km of road | 6.9 | 10.0 | 33.8 | 7.8 |
 | median distance between points | 37.7 m | 29.9 m | 10.5 m | 26.4 m |
 | shape points per km of roundabout | 38 | 43 | 176 | 62 |
-| image, bytes | | | 2,056,192 | 1,859,584 |
+| image, bytes | | | 2,056,192 | 1,857,536 |
 
 Around Kidbrooke it is 7.4 points per km (37.5 before), at the M25 8.5 (29.8). The checker takes `--road-tolerance` and `--area-tolerance`, follows every segment along its road in OSM and reports a point that lies farther away. Of the large areas it also follows the outlines in OSM and reports when more than 3 % of them have moved by more than the tolerance.
+
+**The far scales.** From `0x15` on a road or river is the line of its streets with fewer points, on both discs: every point of it is a point of the streets, all ends and junctions are there, and between them it was thinned by distance (measured in seven areas of England). `thin.thinned_net` does the same. `--far-line-tolerance` has the metres, `--far-outline-tolerance` those for the outlines of areas, `--rings` says which roundabouts are lines:
+
+| Layer | Scales | A road line moves by up to | before |
+|---|---|---|---|
+| `0x15` | 2, 5 km | 100 m | about 5 m |
+| `0x1C` | 10 km | 375 m | 10 m |
+| `0x14` | 20, 50 km | 500 m | 12 m |
+| `0x1D` | 100, 200 km | 1,200 m | 20 m |
+
+At 2 km, where a pixel is about 40 m, the roads lose the small bends that neither disc has there. `0x16` stays as it was: the software draws from it at 100 to 500 m as well. Outlines have no values of their own by default. `--far-line-tolerance 0 --rings main` gives the lines of before. The checker takes the same two options
+and looks at every point, at the distance of the streets from the lines and at every junction.
 
 **The look of the first maps** comes back with `--road-tolerance 0 --old-ground`. The checker has no option for `--old-ground`: it reports faults for all that the rules of 3.4 changed. For the made-up maps of section 4.1 this gives the bytes of before (`tests/test_osm_disc_check.py`). For a map from OSM it does not quite: slip roads and the reading of speed limits (3.1) have no such option, from 1 km up roads of class 3 come back only where there is ground,
 pedestrian streets go with `--without pedestrian`, and the garages of all makes with a changed table (`only_brand = "BMW"`).

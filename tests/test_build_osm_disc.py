@@ -15,6 +15,7 @@ import pytest
 from carin.osm.extract import read_extract
 from carin.osm.jobs import Aside, JobLost, can_share, shared_out
 from carin.osm.pois import read_poi_table
+from carin.osm.thin import FAR_LINES, FAR_OUTLINES, MINOR_RINGS
 from tests.osm_fixture import NODES, elements, lonlat
 from tests.poi_fixture import with_poi_blocks
 from tests.test_small_disc import made_up_constants
@@ -52,12 +53,19 @@ def test_options():
     assert a.box == (-0.1, 51.4, 0.1, 51.5) and a.without == ["ground", "numbers"] and a.centre == (51.4, 0.07)
     assert a.tertiary == "all" and tool.parse_args(base + ["--tertiary", "numbered"]).tertiary == "numbered"
     assert (a.area_tolerance, a.outline_tolerance, a.small_parks, a.meadows, a.pond, a.old_ground) == (10, None, "usual", "all", 300, False)
+    assert (a.far_line_tolerance, a.far_outline_tolerance, a.rings) == (FAR_LINES, FAR_OUTLINES, "all" if MINOR_RINGS else "main")
     assert a.road_tolerance == 2 and tool.parse_args(base + ["--road-tolerance", "0"]).road_tolerance == 0
     for wrong in (["--road-tolerance", "-1"], ["--pond", "-1"], ["--area-tolerance", "nan"], ["--small-parks", "none"], ["--meadows", "few"], ["--tertiary", "some"], ["--box", "0.1,51.4,0,51.5"], ["--without", "roads"], ["--centre", "91,0"], ["--country-code", "xx"]):
         with pytest.raises(SystemExit):
             tool.parse_args(base + wrong)
     with pytest.raises(argparse.ArgumentTypeError):
         tool.box_of("1,2,3")
+    far = lambda text: tool.parse_args(base + ["--far-line-tolerance", text]).far_line_tolerance
+    assert far("0") == {} and far("15:40,1c:0") == {0x15: 40, 0x14: FAR_LINES[0x14], 0x1D: FAR_LINES[0x1D]}
+    assert tool.parse_args(base + ["--far-outline-tolerance", "1E:900"]).far_outline_tolerance == {**FAR_OUTLINES, 0x1E: 900}
+    for wrong in ("16:6", "15", "15:-1", "40"):
+        with pytest.raises(SystemExit):
+            far(wrong)
 
 
 @needs_table
@@ -153,9 +161,11 @@ def test_the_options_for_parks_and_ponds(extract, tmp_path, monkeypatch, capsys)
     rules = []
     monkeypatch.setattr(tool, "build_map", lambda *_, ground_rules, **__: rules.append(ground_rules) or sys.exit(0))
     with pytest.raises(SystemExit):
-        said("--area-tolerance", "5", "--outline-tolerance", "0", "--small-parks", "few", "--meadows", "named", "--pond", "600")
+        said("--area-tolerance", "5", "--outline-tolerance", "0", "--small-parks", "few", "--meadows", "named", "--pond", "600", "--far-line-tolerance", "0", "--far-outline-tolerance", "0",
+             "--rings", "main")
     r, = rules
     assert (r.area_tolerance, r.outline_tolerance, r.small_parks, r.meadows, r.pond, r.old) == (5, 0, "few", False, 600, False)
+    assert (r.far_lines, r.far_outlines, r.minor_rings) == ({}, {}, False)
 
 
 @needs_table

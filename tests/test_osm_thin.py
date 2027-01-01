@@ -1,6 +1,7 @@
 """Fewer shape points on roads: what goes, what stays, and that nothing but the shape points of the tiles changes (no disc, no OSM data)."""
 import hashlib
 import math
+import random
 import struct
 
 import pytest
@@ -10,7 +11,7 @@ from carin.osm.disc import build_database
 from carin.osm.graph import build_graph
 from carin.osm.numbers import Address, nearest_on
 from carin.osm.streets import STEP, build_street_tiles, step_metres
-from carin.osm.thin import RING_TOLERANCE, ROAD_TOLERANCE, Whole, simpler, thinned
+from carin.osm.thin import _farthest, thinned_net, RING_TOLERANCE, ROAD_TOLERANCE, Whole, simpler, thinned
 from tests.osm_fixture import GRID, PLACE, TABLE, elements, lonlat
 from tests.poi_fixture import poi_on, with_poi_blocks
 from tests.test_small_disc import made_up_constants
@@ -191,3 +192,49 @@ def test_without_a_tolerance_the_bytes_are_those_of_the_first_maps():
     the word of the closing segment record of the coarse tiles (`Tile00.build`), and by 1 or 2 m in the distance to the coarse level at +0x68 of two street
     tiles, which is measured at the latitude of the tile now (`step_metres`)."""
     assert digest(0) == "717b5c7177960d39" != digest(ROAD_TOLERANCE)
+
+
+# ------------------------------------------------------------------ the far scales
+def far(*lines, tolerance=100.0, step=(1.0, 1.0)):
+    return thinned_net([[(int(x), int(y)) for x, y in line] for line in lines], step, tolerance)
+
+
+def test_far_lines_keep_ends_and_junctions():
+    wavy = [(x, 40 * (x // 100 % 2)) for x in range(0, 2001, 100)]
+    assert far(wavy) == [[wavy[0], wavy[-1]]]
+    side, crossing = [(500, 40), (500, 900)], [(1100, -500), (1100, 40), (1100, 700)]
+    assert far(wavy, side, crossing) == [[(0, 0), (500, 40), (1100, 40), (2000, 0)], side, crossing]
+    assert far(wavy[:10], wavy[9:]) == [[(0, 0), (900, 40)], [(900, 40), (2000, 0)]]              # two lines end to end
+
+
+@pytest.mark.parametrize("tolerance", (20, 60, 150))
+def test_no_point_of_a_far_line_is_farther_away_than_the_tolerance(tolerance):
+    rng, step = random.Random(5), (0.5, 0.8)
+    line, at = [], [0, 0]
+    for _ in range(300):
+        at = [at[0] + rng.randint(5, 90), at[1] + rng.randint(-90, 90)]
+        line.append(tuple(at))
+    side = [line[100], (line[100][0], 5000)]
+    fewer, _ = far(line, side, tolerance=tolerance, step=step)
+    assert set(fewer) < set(line) and line[100] in fewer and fewer[0] == line[0] and fewer[-1] == line[-1] and len(fewer) < 200
+    for a, b in zip(fewer, fewer[1:]):
+        part = line[line.index(a):line.index(b) + 1]
+        assert _farthest(part, step)[0] <= tolerance
+
+
+def circle(n=24, r=30):
+    at = [(1000 + round(r * math.cos(math.tau * i / n)), 1000 + round(r * math.sin(math.tau * i / n))) for i in range(n)]
+    return [*at, at[0]]
+
+
+def test_a_roundabout_stays_a_ring():
+    """Of 60 m across, where 100 m would be left out: alone, with one road, with two and with three."""
+    ring = circle()
+    size = lambda line: abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(line, line[1:]))) / 2
+    roads = [[ring[0], (2000, 1000)], [ring[12], (0, 1000)], [ring[18], (1000, 0)]]
+    for n in range(4):
+        fewer, *others = far(ring, *roads[:n])
+        assert fewer[0] == fewer[-1] and len(set(fewer)) == len(fewer) - 1 >= 3 and size(fewer) > 800, n
+        assert others == roads[:n] and {r[0] for r in others} <= set(fewer)
+    halves = far(ring[:13], ring[12:], *roads[:2])                                                # the same as two lines
+    assert size(halves[0] + halves[1][1:]) > 800 and len(halves[0]) + len(halves[1]) == 5

@@ -322,15 +322,16 @@ def test_categories_and_forms_of_roads():
     assert found(rules=OLD) == found() | {(ROAD, "b1", 12)}                                       # class 3 is no line any more
 
 
-@pytest.mark.parametrize("highway, drawn", [("trunk", True), ("primary", False)])
-def test_a_roundabout_of_class_1_is_drawn(highway, drawn):
+@pytest.mark.parametrize("highway, rules, drawn", [("trunk", GroundRules(minor_rings=False), True), ("primary", GroundRules(minor_rings=False), False),
+                                                   ("primary", GroundRules(minor_rings=True), True)])
+def test_a_roundabout_is_drawn(highway, rules, drawn):
     """The software draws classes 0 and 1 from this layer at close scales too: without the ring its arms ended in the open."""
     ring = [(round(1000 + 60 * math.cos(math.radians(a))), round(1000 + 40 * math.sin(math.radians(a)))) for a in range(0, 361, 20)]
     circle = road(1, ring, highway, "A20", oneway=1, roundabout=True)
-    records = only(layers(roads=[circle]))
+    records = only(layers(roads=[circle], rules=rules))
     assert bool(records) == drawn and only(layers(roads=[circle], rules=OLD)) == []
     if drawn:
-        assert records[0][0] == MAIN_ROAD and Polygon(records[0][5]).area > 0.9 * Polygon(ring).area
+        assert records[0][0] == (MAIN_ROAD if highway == "trunk" else ROAD) and Polygon(records[0][5]).area > 0.9 * Polygon(ring).area
 
 
 def test_only_a_motorway_and_a_road_between_two_have_its_form():
@@ -479,3 +480,48 @@ def test_land_grown_in_groups_is_that_grown_at_once():
             assert shapely.to_wkb(_grown_by_groups(shape, GAP)) == shapely.to_wkb(plain)
             rounded, several = rounded + _was_rounded(plain), several + (plain.geom_type == "MultiPolygon" and not _was_rounded(plain))
     assert rounded > 5 and several > 50
+
+
+# ------------------------------------------------------------------ fewer points on the far layers
+METRES = {0x15: 100.0, 0x1C: 375.0}
+
+
+def test_a_far_line_keeps_its_junctions_and_moves_by_the_tolerance():
+    """A road with bends of 48 and 161 m, and another one that leaves it half way down the first: on the layer of 2 km the small bend goes, the junction stays."""
+    main = [(0, 1000), (500, 1020), (1000, 1050), (1500, 1020), (2000, 1000), (3000, 1124), (4000, 1000)]
+    roads = [road(1, main, "trunk", "A20"), road(2, [(500, 1020), (500, 3000)], "trunk", "A30")]
+    lines = lambda layer=0x15, **rules: {r[1]: r[5] for r in only(layers(roads=roads, rules=GroundRules(**{"far_lines": METRES, **rules})), layer)}
+    assert lines() == {"a20": [(0, 500), (250, 510), (1000, 500), (1500, 562), (2000, 500)], "a30": [(250, 510), (250, 1500)]}
+    assert lines(0x1C) == {"a20": [(0, 250), (125, 255), (1000, 250)], "a30": [(125, 255), (125, 750)]}
+    assert len(lines(far_lines={0x15: 30})["a20"]) == 6 and len(lines(0x1C, far_lines={0x15: 30})["a20"]) == 5      # by steps, as before
+    assert lines(0x16) == lines(0x16, far_lines={})                                               # never at 1 km and closer
+
+
+def test_a_far_river_has_fewer_points_too():
+    bends = tuple(lonlat((x, 2000 + 30 * (x // 200 % 2))) for x in range(0, 8001, 200))
+    river = lambda **rules: next(r[5] for r in only(layers(lines=[MapLine("river", "Long River", False, bends)], rules=GroundRules(**{"far_lines": METRES, **rules})), 0x15) if r[0] == RIVER)
+    assert len(river()) == 2 and len(river(far_lines={})) == len(bends)
+
+
+def test_far_lines_go_on_over_the_edge_of_a_tile():
+    """Many short side roads, so that the layer needs several tiles; each tile has the cut at the same point."""
+    main = [(x, 4000 + 20 * (x // 100 % 2)) for x in range(0, 8001, 100)]
+    sides = [road(2 + i, [p, (p[0], 4000 + 400 * (-1) ** i)], "trunk") for i, p in enumerate(main[1:-1])]
+    tiles = layers(roads=[road(1, main, "trunk", "A20"), *sides], rules=GroundRules(far_lines=METRES), limit=2048)[AREA_LAYERS[0x15]]
+    assert len(tiles) > 1
+    ends = [(box[0] + 128 * u, box[1] + 128 * v) for box, block in tiles for r in read(block) for u, v in (r[5][0], r[5][-1])]
+    cut = [p for p in ends if any(p[0] in box[::2] or p[1] in box[1::2] for box, _ in tiles) and ROOT[0] < p[0] < ROOT[0] + ROOT[2] and ROOT[1] < p[1]]
+    assert cut and all(cut.count(p) % 2 == 0 for p in cut)
+
+
+def test_a_far_line_that_crosses_itself_stays_one_line():
+    """There and back beside each other, as the two sides of a main road that is one line: with fewer points the way back can cross the way there."""
+    there, back = [(0, 1000), (1000, 930), (2000, 1000)], [(2000, 1030), (1000, 934), (0, 1030)]      # bends of 91 m and of more than 100
+    line, = only(layers(roads=[road(1, [*there, *back], "trunk", "A20")], rules=GroundRules(far_lines=METRES)), 0x15)
+    assert not LineString(line[5]).is_simple and len(line[5]) < len(there) + len(back)
+
+
+def test_the_outline_of_an_area_on_one_far_layer():
+    teeth = [(0, 0), *((200 * i, 200 * (i % 2)) for i in range(1, 40)), (8000, 0), (8000, 8000), (0, 8000)]
+    corners = lambda layer, **rules: len(only(layers([area("w1", teeth, HOUSES)], rules=GroundRules(**{"far_outlines": {}, **rules})), layer)[0][5])
+    assert corners(0x1C) > 30 and corners(0x1C, far_outlines={0x1C: 375}) < 8 and corners(0x15, far_outlines={0x1C: 375}) == corners(0x15) > 30

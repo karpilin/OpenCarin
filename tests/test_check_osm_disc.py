@@ -22,7 +22,7 @@ from carin.osm.rules import Ban
 from carin.parser.cf1.tile00 import Tile00
 from carin.parser.iso import IsoImage, to_carin
 from carin.serializer.database import AREA_LAYERS, FRONT_IDS, NO_LEVEL, SECTOR, CountryRecord, DonorConstants
-from carin.serializer.scale_layer import BUILT_UP, GREEN, MAIN_ROAD, RAILWAY, SHIFTS, SITE, Area, Line, build_scale_layer
+from carin.serializer.scale_layer import BUILT_UP, GREEN, MAIN_ROAD, RAILWAY, ROAD, SHIFTS, SITE, Area, Line, build_scale_layer
 from tests.osm_fixture import GRID, NODES, PLACE, TABLE, WAYS, elements, lonlat
 from tests.poi_fixture import poi_on, with_poi_blocks
 from tools.verify import check_osm_disc as checker
@@ -436,8 +436,8 @@ def full_elements(ways=FULL_WAYS):
 
 
 def ground(park=((200, 200), (200, 900), (1500, 900), (1500, 200)), works=(), without_a3=False):
-    """All six scale layers without shapely: a town with a park, the name of the town, a road and a railway; those of 0x1D and 0x1E have
-    no lines. On the layers from 0x15 on the park and the town say that they are as large as an area there must be. `park` is what 0x16
+    """All six scale layers without shapely: a town with a park, the name of the town, a road and a railway; 0x1C has only
+    the trunk road, those after it no lines. On the layers from 0x15 on the park and the town say that they are as large as an area there must be. `park` is what 0x16
     has, in grid steps; `works` are the layers on which the town is an industrial area too. One line is the A3 and Fast Way behind it."""
     x0, y0, side = GRID.x0, GRID.y0, GRID.side
     out = {}
@@ -462,10 +462,11 @@ def ground(park=((200, 200), (200, 900), (1500, 900), (1500, 200)), works=(), wi
                 green_size = max(size(green), least.get(GREEN, 0))
                 areas = [Area(BUILT_UP, None, grown, at(50, 30), town), Area(GREEN, "long meadow", green_size, at(20, 12), green),
                          Area(BUILT_UP, "testham", 8e6, name, (tuple((v - b) // step * step + b for v, b in zip(name, box)),))]
-                if SHIFTS[block_type] < 10:
+                if block_type in (0x16, 0x15, 0x1C):
                     road = lambda *nodes: tuple((x0 + 64 * u // step * step, y0 + 64 * v // step * step) for u, v in map(MORE_NODES.get, nodes))
                     lines = [Line(MAIN_ROAD, "a1", 12, road(4, 5, 6)), Line(RAILWAY, None, 0, (at(0, 3), at(80, 3))),
-                             Line(MAIN_ROAD, None, 12, road(10, 29) if without_a3 else road(4, 10, 29))]
+                             Line(MAIN_ROAD, None, 12, road(10, 29) if without_a3 or block_type == 0x1C else road(4, 10, 29))]
+                    lines = lines[-1:] if block_type == 0x1C else lines
                 areas += [Area(SITE, None, grown, at(50, 30), town)] if block_type in works else []
             out[index].append((box, build_scale_layer(block_type, box, areas, lines, PLACE.country_id)))
     return out
@@ -1048,12 +1049,18 @@ def test_a_river_in_pieces_that_is_not_on_the_far_layers(tmp_path, full_data, co
     assert re.match("the water way 400 and 2 more that touch it at .* has 30.... m2, but is not drawn on layer 0x15", text) and faults(20) == []
 
 
+METRES = {0x15: 100.0, 0x1C: 375.0, 0x14: 500.0, 0x1D: 1200.0}                                    # by which the lines of the far layers may move
+
+
 def test_a_main_road_with_a_gap_at_2_km(tmp_path, full_data, full_osm, constants):
     """Main Street is there in all layers but one, where a piece without a number was left out."""
     path, layers, cut = tmp_path / "map.iso", ground(), ground(without_a3=True)
     layers[AREA_LAYERS[0x15]] = cut[AREA_LAYERS[0x15]]
     path.write_bytes(image_of(full_data, constants, layers=layers))
-    faults = check_image(path, read_osm(full_osm)).faults
+    faults = check_image(path, read_osm(full_osm), far_lines=METRES).faults
+    assert {f.kind for f in faults} == {"main road lines"} and any(
+        re.search(r"\('a3'\) is a road of class 0 to 2 without a line of layer 0x15 at .* none is within 1\d\d m", f.text) for f in faults)
+    faults = check_image(path, read_osm(full_osm), far_lines={}).faults                            # as the lines were compared before
     assert {f.kind for f in faults} == {"main road lines"} and all(
         re.search(r"\('a3'\) is a road of class 2 without a line of layer 0x15 at", f.text) for f in faults)
 
@@ -1095,9 +1102,88 @@ def test_the_line_of_a_main_road_where_the_road_leaves_the_tiles(over, faults):
     step = lambda x, y: (64 * x, 64 * y)
     road = SimpleNamespace(points=(step(10, 900), step(1000, 1023)), road_class=1, junction=0)
     disc = SimpleNamespace(tiles={1: SimpleNamespace(segments=[road])}, index=checker.TileIndex({1: SimpleNamespace(box=(*step(0, 0), *step(2048, 1024)))}),
-                           road_lines={checker.CLOSE: [], checker.NEXT: [(0x69, [step(10, 900), step(1000 + over, 1020)])]}, of_type=lambda layer: [], r=checker.Report())
+                           road_lines={checker.CLOSE: [], checker.NEXT: [(0x69, [step(10, 900), step(1000 + over, 1020)])]}, of_type=lambda layer: [], r=checker.Report(),
+                           far_tolerance={}, minor_rings=True)
     checker.Disc._main_road_lines(disc)
     assert len(disc.r.faults) == faults
+
+
+@pytest.mark.parametrize("behind, message", [
+    ([(1020, 1020), (1500, 1400)], None),                     # no road of the tiles there, but the tiles end 4 steps higher
+    ([(1020, 1000), (1500, 1400)], "has a point at"),
+    ([(1000, 1023), (1020, 1022)], None),
+    ([(1000, 1023), (1006, 1019)], "ends at"),
+])
+def test_a_line_with_fewer_points_where_the_road_leaves_the_tiles(behind, message):
+    """The same at 2 km, where the map goes on above the tiles and only the points of a line are looked at."""
+    step = lambda x, y: (64 * x, 64 * y)
+    box = (*step(0, 0), *step(2048, 2048))
+    road = SimpleNamespace(points=(step(10, 900), step(1000, 1023)), road_class=1, junction=0)
+    line = [step(*p) for p in [(10, 900), *behind]]
+    disc = SimpleNamespace(tiles={1: SimpleNamespace(segments=[road])}, index=checker.TileIndex({1: SimpleNamespace(box=(*step(0, 0), *step(2048, 1024)))}),
+                           lines_in={checker.CLOSE: [], checker.NEXT: [(0x69, line, box)]}, of_type=lambda layer: [2] if layer == checker.NEXT else [],
+                           data={2: bytes(checker.SCALE_BOX) + struct.pack(">4i", *box)}, r=checker.Report(), road_tolerance=2, far_tolerance=METRES, minor_rings=True)
+    checker.Disc._far_lines(disc)
+    assert [message in f.text for f in disc.r.faults] == ([True] if message else [])
+
+
+BENT = [(200, 200), (600, 320), (1000, 200), (1400, 260), (1800, 200)]                           # bends of 156 m and 78 m, in the middle a road leaves
+
+
+@pytest.mark.parametrize("main, side, message", [
+    ([0, 1, 2, 4], [(1000, 200), (1000, 800)], None),
+    ([0, 1, 2, 3, 4], [(1000, 200), (1000, 800)], None),
+    ([0, (600, 290), 2, 4], [(1000, 200), (1000, 800)], "has a point at .* that is on no road of class 0 to 2"),                  # moved by 39 m
+    ([0, 2, 4], [(1000, 200), (1000, 800)], "'bent road'.* is a road of class 0 to 2 without a line of layer 0x15 at .* none is within 10. m"),
+    ([0, 1, 4], [(1000, 200), (1000, 800)], "3 roads meet at .*, but the lines of layer 0x15 have 1 ways there"),                  # the junction is no point of the line
+    ([0, 1, 2, 4], [(1000, 224), (1000, 800)], "a line 0x6a of layer 0x15 ends at .*, where it meets no other, but the road goes on"),      # 31 m short of it
+])
+def test_lines_with_fewer_points_at_2_km(tmp_path, constants, main, side, message):
+    path = tmp_path / "map.iso"
+    nodes = {**{i: p for i, p in enumerate(BENT, 1)}, 6: (1000, 800)}
+    data = read_extract(elements(nodes, [(10, [1, 2, 3, 4, 5], {"highway": "primary", "name": "Bent Road", "ref": "A1"}), (11, [3, 6], {"highway": "primary", "ref": "A2"})]))
+    at = lambda points: tuple((GRID.x0 + 64 * u, GRID.y0 + 64 * v) for u, v in points)
+    box = (GRID.x0, GRID.y0, GRID.x0 + GRID.side, GRID.y0 + GRID.side)
+    lines = {0x16: [Line(ROAD, "a1", 12, at(BENT)), Line(ROAD, "a2", 12, at([BENT[2], (1000, 800)]))],
+             0x15: [Line(ROAD, "a1", 12, at(p if isinstance(p, tuple) else BENT[p] for p in main)), Line(ROAD, "a2", 12, at(side))]}
+    path.write_bytes(image_of(data, constants, layers={index: [(box, build_scale_layer(t, box, [], lines.get(t, []), PLACE.country_id))] for t, index in AREA_LAYERS.items()}))
+    faults = check_image(path, far_lines=METRES).faults
+    assert faults == [] if message is None else {f.kind for f in faults} == {"main road lines"} and any(re.search(message, f.text) for f in faults), faults
+
+
+ACROSS = [((200, 500), (1000, 500)), ((1000, 500), (1800, 500)), ((1000, 1500), (1000, 502))]
+IN_BITS = [((200, 500), (1000, 500)), ((1000, 500), (1003, 503)), ((1003, 503), (1006, 506))]
+
+
+@pytest.mark.parametrize("roads, lines, faults", [(ACROSS, ACROSS, 0), (ACROSS, [ACROSS[0], ((1001, 499), (1800, 500)), ACROSS[2]], 3),
+                                                  (IN_BITS, [((200, 500), (1006, 506))], 0), (IN_BITS, [((200, 500), (990, 500))], 1)])
+def test_where_lines_with_fewer_points_end(roads, lines, faults):
+    """Roads in pieces. One ends two steps from a point where two pieces of another meet: nearer than the points of the lines are to those of the streets;
+    then the same with the other line broken there. And a road whose last pieces are shorter than that, with its whole line and with one that stops too early."""
+    step = lambda *points: [(64 * x, 64 * y) for x, y in points]
+    box = (*step((0, 0))[0], *step((2048, 2048))[0])
+    roads = [SimpleNamespace(points=step(*points), road_class=1, junction=0) for points in roads]
+    lines = [(0x69, step(*points), box) for points in lines]
+    tile = SimpleNamespace(segments=roads, box=box)
+    disc = SimpleNamespace(tiles={1: tile}, index=checker.TileIndex({1: tile}), lines_in={checker.CLOSE: [], checker.NEXT: lines},
+                           of_type=lambda layer: [2] if layer == checker.NEXT else [], data={2: bytes(checker.SCALE_BOX) + struct.pack(">4i", *box)}, r=checker.Report(),
+                           road_tolerance=2, far_tolerance=METRES, minor_rings=True)
+    checker.Disc._far_lines(disc)
+    assert ["where it meets no other, but the road goes on" in f.text for f in disc.r.faults] == [True] * faults
+
+
+@pytest.mark.parametrize("end, goes_on, cut", [(1001, False, False), (1800, True, False), (1800, False, True)])
+def test_a_line_with_fewer_points_up_to_the_edge_of_its_tile(end, goes_on, cut):
+    """A road that ends just behind the edge of a tile of the map, on which the end of its line falls; one that goes on behind it, with its line and without."""
+    step = lambda x, y: (64 * x, 64 * y)
+    left, right, both = (*step(0, 0), *step(1000, 2048)), (*step(1000, 0), *step(2048, 2048)), (*step(0, 0), *step(2048, 2048))
+    lines = [(0x69, [step(200, 500), step(1000, 500)], left)] + [(0x69, [step(1000, 500), step(end, 500)], right)] * goes_on
+    tile = SimpleNamespace(segments=[SimpleNamespace(points=[step(200, 500), step(end, 500)], road_class=1, junction=0)], box=both)
+    disc = SimpleNamespace(tiles={1: tile}, index=checker.TileIndex({1: tile}), lines_in={checker.CLOSE: [], checker.NEXT: lines}, _called=str,
+                           of_type=lambda layer: [2, 3] if layer == checker.NEXT else [], data={i: bytes(checker.SCALE_BOX) + struct.pack(">4i", *b) for i, b in ((2, left), (3, right))},
+                           r=checker.Report(), road_tolerance=2, far_tolerance=METRES, minor_rings=True)
+    checker.Disc._far_lines(disc)
+    assert any("does not go on in the next one" in f.text for f in disc.r.faults) == bool(disc.r.faults) == cut
 
 
 def test_rows():
