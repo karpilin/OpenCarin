@@ -3,7 +3,9 @@
 The tile is made up (DB-REL 34 layout): three level groups, a few nodes and segments, no text, so the tests
 need no disc.
 """
+import pickle
 import struct
+import sys
 
 import pytest
 
@@ -209,3 +211,27 @@ def test_patch_04_reorders_house_number_records():
     empty = struct.pack(">5H", 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0)
     assert recs[0] not in got and empty in got
     assert [r for r in got if r != empty] == recs[1:]
+
+
+def test_a_tile_that_was_written_away_is_the_same_tile():
+    """With entries for turns and tolls into the tile itself and into another one."""
+    t = Tile00.parse(made_up(), TABLE)
+    t.segs[0].turns, t.segs[1].tolls = [[t.tile_id, t.segs[1], 1], [0x01234603, 500, 0]], [[t.tile_id, t.segs[0], 0]]
+    t.nodes6, t.segs[2].nxt_b = [Node(6, 60, 60, 0xE500, t.segs[2], (0x01234603, 400, 0))], None
+    back = pickle.loads(pickle.dumps(t))
+    assert back.build() == t.build() and back.check() == t.check() and back.graph() == t.graph()
+    assert back.segs[0].turns == [[t.tile_id, back.segs[1], 1], [0x01234603, 500, 0]] and back.segs[1].tolls[0][1] is back.segs[0]
+    assert all(s.a in back.nodes5 + back.nodes6 for s in back.segs) and back.nodes6[0].first is back.segs[2] and back.segs[2].nxt_b is None
+
+
+def test_the_length_of_a_chain_of_streets_does_not_matter_to_pickle():
+    """In plain Python code, where the limit for calls inside calls holds in every version; the C code of some has a higher one."""
+    t = Tile00.new(TABLE, (0, 0, 131_072, 65_536))
+    for i in range(1500):
+        t.insert_node(Node(5, 1 + i, 1 + i % 7, 0xD500), 0)
+    for a, b in zip(list(t.nodes5), t.nodes5[1:]):
+        s = Seg(bytes(32), 26)
+        s.a, s.b = a, b
+        t.insert_seg(s, 0)
+    t.normalize()
+    assert sys.getrecursionlimit() <= 1500 and pickle.loads(pickle._dumps(t)).build() == t.build()

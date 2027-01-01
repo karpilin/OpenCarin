@@ -75,6 +75,28 @@ def test_the_order_does_not_matter_and_an_element_may_come_twice():
     assert read_extract([bare] + extras[::-1]) == read_extract(extras)
 
 
+def test_a_latitude_that_is_given_is_the_one_distances_are_measured_by():
+    """A park, and a street that two service roads join to the rest: the western one is longer by its steps to the north."""
+    park = square(40, 0, 40, 10)
+    extras = CROSS + [node(6, 5, 11, addr__housenumber="7", addr__street="West Road", addr__city="Town"), node(7, 9, 9, place="town", name="Town"),
+                      node(20, 10, 35), node(21, 20, 35), node(22, 31, 20), *park, way(20, [20, 21], highway="residential", name="Far Road"),
+                      way(21, [4, 20], highway="service"), way(22, [2, 22, 21], highway="service"), way(40, [40, 41, 42, 43, 40], leisure="park")]
+    found = read_extract(extras)
+    assert found == read_extract(extras, latitude=found.graph.roads[0].points[0][1]) and found.ground.areas[0].size == pytest.approx(10_000, rel=0.01)
+    assert {r.way for r in found.graph.roads if r.connector} == {21}
+    north = read_extract([dict(e, lat=e["lat"] + 1e-9) if e["id"] == 1 else e for e in extras], latitude=80.0)
+    assert north.ground.areas[0].size == pytest.approx(10_000 * math.cos(math.radians(80)) / math.cos(math.radians(LAT)), rel=0.01)
+
+
+def test_private_lanes_are_chosen_by_the_latitude_that_is_given():
+    """Two of them join a street to the rest, one over 150 m to the north and one over 200 m to the east, which are less than 60 m at 80 degrees."""
+    extras = CROSS + [node(20, 10, 35), node(21, 30, 35), node(22, 50, 35), way(20, [20, 21], highway="residential", name="Far Road"),
+                      way(21, [4, 20], highway="service", access="private"), way(22, [21, 22], highway="service", access="private"),
+                      way(23, [2, 22], highway="residential", name="Round")]
+    for options, lane in (({}, 21), ({"latitude": 80.0}, 22)):
+        assert {r.way for r in read_extract(extras, **options).graph.roads if r.connector} == {lane}
+
+
 def test_a_road_with_a_missing_node_is_an_error_and_an_area_is_not():
     with pytest.raises(ValueError, match="node 99"):
         read_extract(CROSS + [way(20, [5, 99], highway="road")])

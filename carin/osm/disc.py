@@ -1,4 +1,13 @@
-"""Road graph + constants of a donor disc -> a whole small map disc: `/carindb` and the image around it."""
+"""Road graph + constants of a donor disc -> a whole small map disc: `/carindb` and the image around it.
+
+`build_database` does it in three steps, and what one hands to the next can be pickled:
+
+    cell_tiles(...)        -> CellTiles     the street tiles with their turn bans and house numbers; their sizes are final
+    join_tiles(cells, ...) -> JoinedTiles   what needs all of them: BLOCK_IDs, coarse level, lists of streets, points of interest
+    link_tiles(cells, joined, ...)          the links into the street tiles, their bytes, the layers -> MapDatabase
+
+The second step only reads the tiles. What the coarse level changes in them is done by the third.
+"""
 from __future__ import annotations
 
 import math
@@ -8,14 +17,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from carin.parser.iso import to_carin
-from carin.serializer.database import AREA_LAYERS, SECTOR, Box, Database, DonorConstants, bibliography_with_id
+from carin.serializer.database import AREA_LAYERS, SECTOR, Box, CountryRecord, Database, DonorConstants, bibliography_with_id
 from carin.serializer.iso9660 import build_iso
 from carin.serializer.numbers import NUMBERS, envelope, number_block, number_block_size, numbered_header
 from carin.serializer.poi import POI_LAYER, TOWN_CENTRE, Poi, PoiLists, Stretch, fitting_pois, poi_tiles, tie_pois
 from carin.serializer.scale_layer import build_scale_layer, line_count
 from carin.serializer.search import MAX_LINKS, Link, SearchChain, Street, Town, fitting
 
-from .coarse import COARSE, Coarse, build_coarse, link_coarse
+from .coarse import COARSE, Coarse, build_coarse, link_below, link_coarse_tiles
 from .extract import MapInput
 from .graph import LonLat, RoadGraph, give_back
 from .jobs import Aside, can_share
@@ -37,6 +46,30 @@ SCALE_WIDTH, SCALE_HEIGHT = 524_288, 262_144           # of a 0x16 tile, CARIN u
 
 Run = Tuple[Key, int, int]                             # tile, offset of the first segment, number of segments
 AreaLayers = Mapping[int, Sequence[Tuple[Box, bytes]]]
+
+
+@dataclass
+class CellTiles:
+    """Street tiles without links. Neither their sizes nor the offsets in them change any more."""
+    grid: TileGrid                                     # the one asked for, or with smaller tiles
+    tiles: Dict[Key, StreetTile]
+    placed: Placed                                     # what became of the bans and closed barriers
+
+
+@dataclass
+class JoinedTiles:
+    """What the street tiles of a map give together. Of `db` only the street tiles and the house numbers are still empty; the layers are missing."""
+    db: Database
+    block_ids: Dict[Key, int]                          # of the street tiles
+    number_blocks: Dict[Key, int]                      # BLOCK_ID of the house numbers of a street tile, where it has any
+    coarse: Coarse                                     # finished
+    coarse_ids: Dict[Key, int]                         # BLOCK_IDs of its tiles
+    lists: Dict[Town, Dict[Street, List[Link]]]        # this and the next four as in MapDatabase
+    centres: Dict[Town, Tuple[Key, int]]
+    links_left_out: Dict[Tuple[Town, Street], int]
+    pois: List[Poi]
+    pois_left_out: List[Tuple[Poi, str]]
+    symbols: List[Tuple[Box, bytes]]                   # finished tiles 0x06 of the points of interest
 
 
 @dataclass
@@ -105,11 +138,34 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
 
     `shared_cuts` is for tests in the emulator only: see `streets.cut_roads`.
     """
+    _country(constants, place)
+    cells = cell_tiles(graph, grid or grid_for(box or graph.extent()), constants, place, box=box, rules=rules, closed=closed, addresses=addresses,
+                       longest_numbered=longest_numbered, pois=pois, road_tolerance=road_tolerance, jobs=jobs, shared_cuts=shared_cuts)
+    if centre is None and disc_text(place.name) not in map(disc_text, centres or {}):
+        west, south, east, north = box or graph.extent()
+        centre = (west + east) / 2, (south + north) / 2
+    joined = join_tiles(cells, constants, place, centre=centre, centres=centres, coarse_level=area_layers is not None if coarse_level is None else coarse_level,
+                        pois=pois)
+    if area_layers is None:
+        root = (cells.grid.x0, cells.grid.y0, cells.grid.side)
+        area = tuple(f(c) for f, c in zip((min, min, max, max), zip(*map(cells.grid.box, cells.tiles))))
+        area_layers = _main_road_layer(graph, place, root, area)
+    return link_tiles(cells, joined, area_layers)
+
+
+def _country(constants: DonorConstants, place: Place) -> CountryRecord:
     country = constants.countries.get(place.country_id)
     if country is None:
         raise ValueError(f"the donor's country table has no {place.country} (COUNTRY_ID {place.country_id:#x})")
-    if grid is None:
-        grid = grid_for(box or graph.extent())
+    return country
+
+
+def cell_tiles(graph: RoadGraph, grid: TileGrid, constants: DonorConstants, place: Place, *,
+               box: Optional[Tuple[float, float, float, float]] = None, rules: Sequence[Ban] = (),
+               closed: Optional[Mapping[int, LonLat]] = None, addresses: Sequence[Address] = (),
+               longest_numbered: float = LONGEST_NUMBERED, pois: Sequence[Poi] = (), road_tolerance: float = ROAD_TOLERANCE,
+               jobs: int = 1, shared_cuts: bool = False) -> CellTiles:
+    """The street tiles of `graph` in `grid`, or in one of smaller tiles when one of them gets too large. The options are those of `build_database`."""
     limits = to_carin(box[0], box[1]) + to_carin(box[2], box[3]) if box else None
     beside = defaultdict(list)
     for poi in pois:
@@ -134,52 +190,49 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
             grid = smaller
     if not tiles:
         raise ValueError("there are no roads in the area")
-    # from here on neither the sizes of the tiles nor the offsets in them change
+    return CellTiles(grid, tiles, placed)
+
+
+def join_tiles(cells: CellTiles, constants: DonorConstants, place: Place, *, centre: Optional[LonLat] = None,
+               centres: Optional[Mapping[str, Sequence[LonLat]]] = None, coarse_level: bool = False, pois: Sequence[Poi] = ()) -> JoinedTiles:
+    """What needs all street tiles of a map. They stay as they are. The options are those of `build_database`; without a `centre` the town of
+    `place` is looked up in `centres` like any other."""
+    country, grid, tiles = _country(constants, place), cells.grid, cells.tiles
     stage("coarse road level")
-    if coarse_level is None:
-        coarse_level = area_layers is not None
     coarse = build_coarse(tiles, grid, constants.table, sector=SECTOR) if coarse_level else Coarse(grid.side, left_out="it was not asked for")
 
     stage("lists of streets")
     home = Town(disc_text(place.name), disc_text(place.region))
-    lists = town_lists((run.label, (key, run.offset, run.count)) for key, tile in tiles.items() for run in street_runs(tile))
-    everything = lists or {home: {}}
-    lists = {town: fitting(streets, lambda run: run[2]) for town, streets in everything.items()}
-    left_out = {(town, street): len(everything[town][street]) - len(runs) for town, streets in lists.items()
+    runs_of = town_lists((run.label, (key, run.offset, run.count)) for key, tile in tiles.items() for run in street_runs(tile))
+    everything = runs_of or {home: {}}
+    runs_of = {town: fitting(streets, lambda run: run[2]) for town, streets in everything.items()}
+    left_out = {(town, street): len(everything[town][street]) - len(runs) for town, streets in runs_of.items()
                 for street, runs in streets.items() if len(runs) < len(everything[town][street])}
     middles: Dict[str, List[LonLat]] = defaultdict(list)
     for name, at in (centres or {}).items():
         middles[disc_text(name)] += at
-    if centre is not None or home.name not in middles:
-        west, south, east, north = box or graph.extent()
-        middles[home.name] = [centre or ((west + east) / 2, (south + north) / 2)]
+    if centre is not None:
+        middles[home.name] = [centre]
     stage("centres of towns")
     own = _segments_by_town(tiles)
-    found = {town: _centre(own.get(town, ()), tiles, grid, middles.get(town.name, ())) for town in lists}
+    found = {town: _centre(own.get(town, ()), tiles, grid, middles.get(town.name, ())) for town in runs_of}
 
     stage("points of interest at their segments")
-    tied, without_place = _tied(pois, tiles, grid, lists)
-    tied, surplus = fitting_pois(tied, disc_text(place.country), (grid.x0, grid.y0, grid.side))
+    root = (grid.x0, grid.y0, grid.side)
+    tied, without_place = _tied(pois, tiles, grid, runs_of)
+    tied, surplus = fitting_pois(tied, disc_text(place.country), root)
     points = PoiLists(tied, disc_text(place.country)) if tied else None
 
     stage("search blocks")
     db = Database(constants, categories=points.categories if points else None)
-    search = SearchChain(db, {town: {street: len(runs) for street, runs in streets.items()} for town, streets in lists.items()}, pois=points)
+    search = SearchChain(db, {town: {street: len(runs) for street, runs in streets.items()} for town, streets in runs_of.items()}, pois=points)
     ids = {key: db.reserve(0x00, tile.size()) for key, tile in tiles.items()}
     number_ids = {key: db.reserve(NUMBERS, number_block_size(len(tile.numbers))) for key, tile in tiles.items()
                   if any(n.scheme != NO_NUMBERS for n in tile.numbers)}
     coarse_ids = {key: db.reserve(COARSE, t.size()) for key, t in coarse.tiles.items()}
-    stage("links between tiles")
-    link_coarse(coarse, coarse_ids, tiles, ids, grid)
+    link_coarse_tiles(coarse, coarse_ids, ids, grid)
     for key, t in coarse.tiles.items():
         db.fill(coarse_ids[key], t.block())
-    link_street_tiles(tiles, ids, grid)
-    for key, block_id in number_ids.items():
-        tiles[key].tile.prolog = numbered_header(tiles[key].tile.prolog, block_id)
-        db.fill(block_id, number_block(ids[key], tiles[key].numbers))
-    for key, tile in tiles.items():
-        db.fill(ids[key], tile.block())
-    stage("links of the lists, layers, database")
     position = {key: {offset: i for i, offset in enumerate(tile.tile.offsets()[0].values())} for key, tile in tiles.items()}
 
     def link(run: Run) -> Link:
@@ -188,25 +241,39 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
         first = position[key][offset]
         return Link((x0 + x1) // 2, (y0 + y1) // 2, ids[key], offset, count, envelope(tiles[key].numbers[first:first + count]))
 
-    links = {town: {street: list(map(link, runs)) for street, runs in streets.items()} for town, streets in lists.items()}
+    links = {town: {street: list(map(link, runs)) for street, runs in streets.items()} for town, streets in runs_of.items()}
     search.fill(db, disc_text(place.country), country, {town: (ids[key], offset) for town, (key, offset) in found.items()}, links, tile_ids=ids)
+    return JoinedTiles(db, ids, number_ids, coarse, coarse_ids, links, found, left_out, tied, without_place + surplus,
+                       poi_tiles(points, root) if points else [])
+
+
+def link_tiles(cells: CellTiles, joined: JoinedTiles, area_layers: AreaLayers) -> MapDatabase:
+    """The finished database: writes the links into the street tiles, fills the blocks that are still empty and adds the layers.
+    It does so in `cells` and `joined` themselves, so they serve once."""
+    db, grid, tiles, ids = joined.db, cells.grid, cells.tiles, joined.block_ids
+    stage("links between tiles")
+    link_below(joined.coarse, joined.coarse_ids, tiles, grid)
+    link_street_tiles(tiles, ids, grid)
+    for key, block_id in joined.number_blocks.items():
+        tiles[key].tile.prolog = numbered_header(tiles[key].tile.prolog, block_id)
+        db.fill(block_id, number_block(ids[key], tiles[key].numbers))
+    for key, tile in tiles.items():
+        db.fill(ids[key], tile.block())
+    stage("layers, database")
     root = (grid.x0, grid.y0, grid.side)
-    boxes = {ids[key]: grid.box(key) for key in tiles}
-    db.add_layer(STREET_LAYER, root, boxes)
-    if coarse.tiles:
-        db.add_layer(COARSE_LAYER, root, {coarse_ids[key]: t.box for key, t in coarse.tiles.items()})
-    if area_layers is None:
-        area = tuple(f(c) for f, c in zip((min, min, max, max), zip(*boxes.values())))
-        area_layers = _main_road_layer(graph, place, root, area)
+    db.add_layer(STREET_LAYER, root, {ids[key]: grid.box(key) for key in tiles})
+    if joined.coarse.tiles:
+        db.add_layer(COARSE_LAYER, root, {joined.coarse_ids[key]: t.box for key, t in joined.coarse.tiles.items()})
     lines = {}
     for index, ready in area_layers.items():
         ids_there = db.append_layer(index, root, ready)
         if index == AREA_LAYERS[ROAD_LINES]:
             lines = {block_id: line_count(data) for block_id, (_, data) in zip(ids_there, ready)}
-    if points:
-        db.append_layer(POI_LAYER, root, poi_tiles(points, root))
+    if joined.symbols:
+        db.append_layer(POI_LAYER, root, joined.symbols)
     stage("database in one piece")
-    return MapDatabase(db.build(), grid, tiles, ids, lines, links, found, number_ids, placed, coarse, left_out, tied, without_place + surplus)
+    return MapDatabase(db.build(), grid, tiles, ids, lines, joined.lists, joined.centres, joined.number_blocks, cells.placed, joined.coarse,
+                       joined.links_left_out, joined.pois, joined.pois_left_out)
 
 
 def build_map(data: MapInput, constants: DonorConstants, place: Place, *, box: Optional[Tuple[float, float, float, float]] = None,

@@ -1,10 +1,13 @@
 """Barriers, private streets, connectors and turn restrictions, on made-up elements (no disc, no OSM data)."""
+from types import SimpleNamespace
+
 import pytest
 
 from carin.osm.extract import read_extract
-from carin.osm.graph import build_graph
-from carin.osm.rules import (BLOCKED, DESTINATION, FREE, GATE, OPEN, PERMIT, PRIVATE, SHUT, TERTIARY_RULES, car_access, for_cars,
-                             restriction_word, verdict)
+from carin.osm.graph import Plane, build_graph, split_ways
+from carin.osm.rules import (BLOCKED, DESTINATION, FREE, GATE, NUMBERED, OPEN, PERMIT, PRIVATE, SHUT, TERTIARY_RULES, Slip, car_access, find_connectors,
+                             find_minor, find_restricted, find_slips, for_cars, mark_connectors, mark_minor, mark_restricted, mark_slips, restriction_word,
+                             verdict, with_marks, with_slips)
 from carin.osm.streets import attributes
 from tests.test_osm_extract import CROSS, node, piece, rel, way
 
@@ -363,3 +366,38 @@ def test_a_restriction_may_split_a_way_where_no_road_meets():
                          rel(1, [("w1", "from"), ("n2", "via"), ("w1", "to")], type="restriction", restriction="no_u_turn")])
     assert [(r.start, r.end) for r in data.graph.roads] == [(1, 2), (2, 3)]
     assert data.rules == () and "runs through" in data.rules_left_out[0][1]
+
+
+# ------------------------------------------------------------------ marks that are found in one place and set in another
+def lean(roads, plane=None):
+    """The roads as another record, one that has lost its points."""
+    return [SimpleNamespace(way=r.way, start=r.start, end=r.end, highway=r.highway, ref=r.ref, oneway=r.oneway, roundabout=r.roundabout, local=r.local,
+                            on_map=r.on_map, leaves=r.leaves, arrives=r.arrives, metres=plane and plane.length(r.points)) for r in roads]
+
+
+MARKED = CROSS + [
+    node(6, 30, 10, barrier="gate"), node(7, 40, 10), node(8, 50, 10), node(20, 10, 30), node(21, 10, 40), node(22, 20, 40), node(30, 0, 20), node(31, 0, 30), node(32, 0, 40),
+    way(13, [2, 6, 7], highway="residential", name="Gated Mews"), way(14, [7, 8], highway="residential", name="Inner Close"),
+    way(20, [4, 20], highway="service"), way(21, [20, 21], highway="residential", name="Far Road"), way(22, [21, 22], highway="tertiary", name="Farther Road"),
+    way(23, [4, 30], highway="service"), way(24, [30, 20], highway="service"), way(30, [1, 31], highway="trunk", name="Long Trunk"),
+    way(31, [31, 32], highway="trunk_link", oneway="yes")]
+
+
+def test_finding_on_one_record_and_setting_on_another_is_marking():
+    plain = split_ways([e for e in MARKED if e["type"] == "way"], {e["id"]: (e["lon"], e["lat"]) for e in MARKED if e["type"] == "node"}, (6,))
+    plane = Plane(51.4)
+    roads = mark_connectors(plain, {3}, plane)
+    found = find_connectors(lean(plain, plane), {3}, lambda r: r.metres)
+    assert {plain[i].way for i in found} == {20} and with_marks(plain, found, connector=True) == roads != list(plain)
+    assert find_connectors([], set(), None) == set() and mark_connectors([], set(), plane) == []
+    assert {plain[i].way for i in find_connectors(lean(plain, plane), {3}, lambda r: r.metres, avoid=[20])} == {23, 24}
+    minor = mark_minor(roads, NUMBERED)
+    found = find_minor(lean(roads), NUMBERED)
+    assert {roads[i].way for i in found} == {22} and with_marks(roads, found, minor=True) == minor != roads
+    slips = mark_slips(minor)
+    found = find_slips(lean(minor))
+    assert {minor[i].way: marks for i, marks in found.items()} == {31: Slip(2, True)} and with_slips(minor, found) == slips != minor
+    tags, verdicts = {r.way: {"access": "private"} if r.way == 21 else {} for r in slips}, {6: GATE}
+    restricted = mark_restricted(slips, tags, verdicts)
+    found = find_restricted(lean(slips), tags, verdicts)
+    assert {slips[i].way for i in found} == {13, 14, 21, 22} and with_marks(slips, found, restricted=True) == restricted != slips

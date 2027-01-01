@@ -662,3 +662,19 @@ def test_tiles_that_were_written_away_and_read_again_are_linked_like_any_other()
         link_street_tiles(tiles, {key: (5 + 32 * i) << 8 | 32 for i, key in enumerate(tiles)}, GRID)
         blocks.append([s.block() for s in tiles.values()])
     assert len(blocks[0]) > 1 and blocks[0] == blocks[1] and any(s.neighbour for s in tiles.values())
+
+
+def test_a_ban_into_another_tile_and_a_closed_gate_travel_with_their_tiles():
+    """Each tile goes through pickle alone, so nothing of it can hang on an object of its neighbour."""
+    nodes = {1: (1900, 500), 2: (W - 20, 500), 3: (W + 20, 520), 4: (2200, 500), 5: (W - 20, 400), 6: (W + 20, 700)}
+    ways = [(1, [1, 2], street("A")), (2, [2, 3], street("B")), (3, [3, 4], street("C")), (4, [5, 2], street("D")), (5, [3, 6], street("E"))]
+    g, found = build_graph(elements(nodes, ways)), []
+    for again in (lambda tile: tile, lambda tile: pickle.loads(pickle.dumps(tile))):
+        tiles = build_street_tiles(g, GRID, TABLE, PLACE)
+        place_rules(tiles, GRID, g.roads, [Ban(0, 2, 4, via=(1,)), Ban(4, 3, 3, via=(1,))], {2: lonlat(nodes[2])})
+        assert {there for s in tiles[0, 0].tile.segs for there, _, _ in s.turns} == {(0, 0), (1, 0)}
+        tiles = {key: again(tile) for key, tile in tiles.items()}
+        ids = {key: (5 + 32 * i) << 8 | 32 for i, key in enumerate(tiles)}
+        link_street_tiles(tiles, ids, GRID)
+        found.append((turns(tiles, ids), [s.block() for s in tiles.values()]))
+    assert found[0] == found[1] and {(1, 5, 1), (5, 4, 0), (1, 2, 3), (2, 1, 2)} <= set(found[0][0])

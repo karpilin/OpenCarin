@@ -1,10 +1,12 @@
 """The small map disc: database and ISO 9660 writers, with a made-up network and made-up donor constants (no disc)."""
+import pickle
 import struct
 from dataclasses import replace
 
 import pytest
 
-from carin.osm.disc import ATTRIBUTION, build_database, build_image, build_map, default_cd_id, town_lists
+from carin.osm.disc import (ATTRIBUTION, SCALE_HEIGHT, SCALE_WIDTH, build_database, build_image, build_map, cell_tiles, default_cd_id,
+                            join_tiles, link_tiles, town_lists)
 from carin.osm.extract import MapInput
 from carin.osm.graph import Filed, RoadGraph, build_graph
 from carin.osm.numbers import Address
@@ -456,6 +458,71 @@ def test_points_of_interest_outside_the_box_are_left_out(constants):
     west, south = lonlat((0, 0))
     m = build_map(replace(data, pois=PoisFound(pois)), with_poi_blocks(constants), PLACE, grid=GRID, box=(west, south, *lonlat((1000, 1000))))
     assert [p.name for p in m.pois] == ["the bell"] and [(p.name, reason) for p, reason in m.pois_left_out] == [("the swan", "its road is cut off before it")]
+
+
+def test_the_three_steps_of_a_database_take_what_was_written_away(constants):
+    """Pickle stands between them, and the last step gets the tiles as the first one left them: what the second one finds is in its answer.
+    The map has three tiles, a ban over a tile edge, a closed barrier, house numbers, points of interest and a coarse level."""
+    nodes = {**NODES, 2: (1990, 110), 3: (2100, 130)}
+    g = build_graph(elements(nodes))
+    index = {(r.way, r.start, r.end): i for i, r in enumerate(g.roads)}
+    data = MapInput(g)
+    given = dict(rules=(Ban(index[13, 2, 5], 2, index[11, 3, 4], (index[10, 2, 3],)), Ban(index[10, 1, 2], 2, index[13, 2, 5])), closed={4: lonlat(NODES[4])},
+                 addresses=tuple(Address("Zebra Road", n, *lonlat(xy)) for n, xy in ((3, (1030, 115)), (8, (1030, 95)), (11, (2060, 130)))))
+    pois = (poi_on(data, 13, 12, "bp", 1949, 400, brand="bp"), poi_on(data, 11, 57, "the bell", 2191, 400), poi_on(data, 10, 48, "testham", 1000, 105))
+    box = (GRID.x0, GRID.y0, GRID.x0 + SCALE_WIDTH, GRID.y0 + SCALE_HEIGHT)
+    layers = {AREA_LAYERS[0x16]: [(box, build_scale_layer(0x16, box, [], [], 223))]}
+    constants, centres = with_poi_blocks(constants), {"Testham": [lonlat(NODES[7])]}
+    whole = build_database(g, constants, PLACE, grid=GRID, pois=pois, centres=centres, area_layers=layers, **given)
+
+    again = lambda thing: pickle.loads(pickle.dumps(thing))
+    cells = pickle.dumps(cell_tiles(again(g), GRID, constants, PLACE, pois=pois, **given))
+    read_only = pickle.loads(cells)
+    before = pickle.dumps(read_only)
+    joined = again(join_tiles(read_only, again(constants), PLACE, centres=centres, coarse_level=True, pois=pois))
+    assert pickle.dumps(read_only) == before
+    m = link_tiles(pickle.loads(cells), joined, layers)
+    assert m.data == whole.data and m.placed == whole.placed == (2, 6, ()) and m.pois == whole.pois and len(m.pois) == 3
+    assert (m.lists, m.centres, m.block_ids, m.number_blocks) == (whole.lists, whole.centres, whole.block_ids, whole.number_blocks)
+    assert len(m.tiles) == 3 and len(m.number_blocks) == 2 and m.coarse.tiles
+    own = {block_id: turn[0] for key, block_id in m.block_ids.items() for s in m.tiles[key].tile.segs for turn in s.turns if turn[0] != block_id}
+    assert own == {m.block_ids[0, 0]: m.block_ids[1, 0]}
+
+
+def test_the_options_of_the_street_tiles_reach_them(constants):
+    """A road with a bend of about 1 m, and two roads that cross the edge of the tile at one point."""
+    nodes = {1: (100, 300), 2: (500, 302), 3: (900, 302), 4: (1948, 400), 5: (2148, 600), 6: (1948, 600), 7: (2148, 400)}
+    g = build_graph(elements(nodes, [(1, [1, 2, 3], {"highway": "residential", "name": "Bent Road"}), (2, [4, 5], {"highway": "residential", "name": "Up"}),
+                                     (3, [6, 7], {"highway": "residential", "name": "Down"})]))
+    house = Address("Bent Road", 1, *lonlat((300, 310)))
+
+    def shape(**options):
+        m = build_database(g, with_poi_blocks(constants), PLACE, grid=GRID, **options)
+        segs = m.tiles[0, 0].tile.segs
+        return len(segs), sum(len(s.shape) for s in segs), len(m.tiles[0, 0].neighbour)
+    usual = shape()
+    beside = poi_on(MapInput(g), 1, 57, "the bell", 400, 301)                              # between the road and the line without its bend
+    assert usual == (3, 0, 2) and shape(pois=(beside,)) == shape(road_tolerance=0) == (3, 1, 2)
+    assert shape(shared_cuts=True) == (3, 0, 1)
+    assert shape(addresses=(house,))[0] > shape(addresses=(house,), longest_numbered=1000.0)[0] == 3
+
+
+def test_the_centre_that_is_given_counts_before_the_place_of_that_name(constants):
+    def street(**options):
+        m = build_database(build_graph(elements()), constants, PLACE, grid=GRID, centres={"Testham": [lonlat((100, 100))]}, **options)
+        (key, offset), = m.centres.values()
+        return m.tiles[key].labels[list(m.tiles[key].tile.offsets()[0].values()).index(offset)].name
+    assert street() == "zebra road" and street(centre=lonlat((1900, 700))) == "main street"
+
+
+def test_without_a_place_the_centre_of_the_town_is_in_the_middle_of_the_map(constants):
+    """The middle of its segments would be at the western end, where most of them are."""
+    nodes = {1: (100, 100), 2: (200, 100), 3: (300, 100), 4: (400, 100), 5: (1000, 100), 6: (1800, 100)}
+    g = build_graph(elements(nodes, [(i, [i, i + 1], {"highway": "residential", "name": f"Street {i}"}) for i in range(1, 6)]))
+    m = build_database(g, constants, PLACE, grid=GRID)
+    (key, offset), = m.centres.values()
+    tile = m.tiles[key].tile
+    assert next(s for s in tile.segs if tile.offsets()[0][id(s)] == offset).a.xy == (400, 100)
 
 
 def test_ground_becomes_the_area_layers(constants):

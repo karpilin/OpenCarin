@@ -47,6 +47,10 @@ and is a restricted road then. Connectors must be marked before restricted roads
 Turn restrictions (`read_bans`). Every relation type=restriction becomes `Ban`s between pieces of the graph; `only_*` is a
 ban of every other way out. A relation that gives no ban is returned with the reason.
 
+Each `mark_*` is a `find_*`, that says which roads get the mark, by their index, and the step that sets it (`with_marks`, `with_slips`). The
+first looks at no points of a road, so it can be asked about a whole country in a leaner record than `Road`, and the answer be used for the
+roads of a part of it.
+
 On the disc (`place_rules`). Bans and closed barriers become entries of section 10 of the street tiles. A segment owns the
 entries for what must not follow it: the target segment and a flag, 0 / 1 for a ban where the owner is left at its start /
 end node, 2 / 3 for a passage that is closed there. A target that does not touch the owner is forbidden over the short roads
@@ -62,7 +66,7 @@ import math
 import re
 from collections import Counter, defaultdict
 from dataclasses import replace
-from typing import AbstractSet, Collection, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Callable, Collection, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from carin.parser.cf1.tile00 import Seg
 
@@ -207,19 +211,30 @@ def judge_barriers(roads: Sequence[Road], barriers: Mapping[int, Tuple[LonLat, T
             for n in order]
 
 
+# ------------------------------------------------------------------ marks
+def with_marks(roads: Sequence[Road], found: Collection[int], **marks: bool) -> List[Road]:
+    """The roads, with these marks set on those with an index in `found`."""
+    return [replace(r, **marks) if i in found else r for i, r in enumerate(roads)]
+
+
 # ------------------------------------------------------------------ connectors
 CONNECTOR_REACH = 1000.0               # metres
 
 
 def mark_connectors(roads: Sequence[Road], blocked: AbstractSet[int], plane: Plane, reach: float = CONNECTOR_REACH,
                     avoid: Collection[int] = ()) -> List[Road]:
-    """The roads, with `connector` set on the unnamed service roads of the shortest way from every separate group of streets
-    towards the largest group. No way leads through a node of `blocked` or over an OSM way of `avoid`. One-way directions are
-    not looked at."""
+    """The roads, with `connector` set on those of `find_connectors`."""
+    return with_marks(roads, find_connectors(roads, blocked, lambda road: plane.length(road.points), reach, avoid), connector=True)
+
+
+def find_connectors(roads: Sequence[Road], blocked: AbstractSet[int], length: Callable[[Road], float], reach: float = CONNECTOR_REACH,
+                    avoid: Collection[int] = ()) -> Set[int]:
+    """The unnamed service roads of the shortest way from every separate group of streets towards the largest group. No way leads
+    through a node of `blocked` or over an OSM way of `avoid`. One-way directions are not looked at. `length` gives the metres of a road."""
     ends = _ends(roads, blocked)
     streets = [i for i, r in enumerate(roads) if r.on_map]
     if not streets:
-        return list(roads)
+        return set()
     net = _groups(ends, streets)
     on_street = {e for i in streets for e in ends[i]}
     members: Dict[End, List[End]] = defaultdict(list)                 # top of a group -> its nodes
@@ -229,7 +244,7 @@ def mark_connectors(roads: Sequence[Road], blocked: AbstractSet[int], plane: Pla
     for i, r in enumerate(roads):
         if not r.on_map and r.way not in avoid:
             a, b = ends[i]
-            metres = plane.length(r.points)
+            metres = length(r)
             lanes[a].append((b, i, metres))
             lanes[b].append((a, i, metres))
 
@@ -263,7 +278,7 @@ def mark_connectors(roads: Sequence[Road], blocked: AbstractSet[int], plane: Pla
             most += fewer
             members[net.top(group)] = most
             marked.update(found[1])
-    return [replace(r, connector=True) if i in marked else r for i, r in enumerate(roads)]
+    return marked
 
 
 # ------------------------------------------------------------------ tertiary roads
@@ -273,18 +288,39 @@ TERTIARY = ("tertiary", "tertiary_link")
 
 
 def mark_minor(roads: Sequence[Road], rule: str) -> List[Road]:
-    """The roads, with `minor` set on the tertiary ones that are no main roads by the rule."""
+    """The roads, with `minor` set on those of `find_minor`."""
+    return with_marks(roads, find_minor(roads, rule), minor=True)
+
+
+def find_minor(roads: Sequence[Road], rule: str) -> Set[int]:
+    """The tertiary roads that are no main roads by the rule."""
     if rule not in TERTIARY_RULES:
         raise ValueError(f"{rule!r} is no rule for tertiary roads: {', '.join(TERTIARY_RULES)}")
-    return [replace(r, minor=True) if rule == NUMBERED and r.highway in TERTIARY and not (r.ref or "").strip() else r for r in roads]
+    return {i for i, r in enumerate(roads) if rule == NUMBERED and r.highway in TERTIARY and not (r.ref or "").strip()}
 
 
 # ------------------------------------------------------------------ slip roads
 SLIP_ROADS = {"motorway_link": ("motorway",), "trunk_link": ("motorway", "trunk")}          # and the main roads they belong to
 
 
+class Slip(NamedTuple):
+    """The marks of a slip road, as in `Road`."""
+    slip: int
+    trunks: bool
+
+
 def mark_slips(roads: Sequence[Road]) -> List[Road]:
-    """The roads, with `slip` and `trunks` set on the slip roads of motorways and trunk roads."""
+    """The roads, with `slip` and `trunks` set as `find_slips` says."""
+    return with_slips(roads, find_slips(roads))
+
+
+def with_slips(roads: Sequence[Road], found: Mapping[int, Slip]) -> List[Road]:
+    """The roads, with the marks of `found` by index."""
+    return [replace(r, slip=found[i].slip, trunks=found[i].trunks) if i in found else r for i, r in enumerate(roads)]
+
+
+def find_slips(roads: Sequence[Road]) -> Dict[int, Slip]:
+    """What the slip roads of motorways and trunk roads are for, by index."""
     leaving: Dict[int, List[int]] = defaultdict(list)
     arriving: Dict[int, List[int]] = defaultdict(list)
     for i, r in enumerate(roads):
@@ -309,7 +345,7 @@ def mark_slips(roads: Sequence[Road]) -> List[Road]:
                     seen.update(there)
         return [roads[k] for k in found]
 
-    out = list(roads)
+    out: Dict[int, Slip] = {}
     for i, r in enumerate(roads):
         main_roads = SLIP_ROADS.get(r.highway)
         if main_roads and r.on_map:
@@ -317,14 +353,18 @@ def mark_slips(roads: Sequence[Road]) -> List[Road]:
             ends = [joined(i, n, False) + joined(i, n, True) for n in (entry, exit_)]              # of a one-way road one of the two is empty
             comes, goes = (any(o.highway in main_roads and not o.roundabout for o in end) for end in ends)
             trunks = all(not end or any(o.highway in main_roads for o in end) for end in ends)
-            out[i] = replace(r, slip=BETWEEN if comes and goes else OFF if comes or not r.oneway else ON, trunks=trunks and r.highway == "trunk_link")
+            out[i] = Slip(BETWEEN if comes and goes else OFF if comes or not r.oneway else ON, trunks and r.highway == "trunk_link")
     return out
 
 
 # ------------------------------------------------------------------ restricted roads
-
 def mark_restricted(roads: Sequence[Road], tags_of_way: Mapping[int, Tags], verdicts: Mapping[int, str]) -> List[Road]:
-    """The roads of the map, with `restricted` set on private streets and on what is reached only over them or through gates.
+    """The roads, with `restricted` set on those of `find_restricted`."""
+    return with_marks(roads, find_restricted(roads, tags_of_way, verdicts), restricted=True)
+
+
+def find_restricted(roads: Sequence[Road], tags_of_way: Mapping[int, Tags], verdicts: Mapping[int, str]) -> Set[int]:
+    """The private streets of the map, and what is reached only over them or through gates.
     `verdicts` has the barrier nodes that are not OPEN. An area behind a gate that has a main road in it is left alone;
     a tertiary road that is a local street (`mark_minor`) is none."""
     mapped = [i for i, r in enumerate(roads) if r.on_map]
@@ -341,7 +381,7 @@ def mark_restricted(roads: Sequence[Road], tags_of_way: Mapping[int, Tags], verd
         centre = whole.top(ends[next(i for i in free if part[i] == main)][0])
         with_main_road = {part[i] for i in free if not roads[i].local}
         marked |= {i for i in free if part[i] != main and part[i] not in with_main_road and whole.top(ends[i][0]) == centre}
-    return [replace(r, restricted=True) if i in marked else r for i, r in enumerate(roads)]
+    return marked
 
 
 # ------------------------------------------------------------------ turn restrictions
@@ -493,6 +533,7 @@ class Placed(NamedTuple):
 class _Stop(NamedTuple):
     """An end of a segment."""
     key: Key
+    index: int                         # of the segment in its tile
     segment: Seg
     end: int                           # START or END
     road: Road
@@ -519,8 +560,8 @@ class _Net:
         self.at: Dict[Point, List[_Stop]] = defaultdict(list)
         self.other: Dict[Tuple[int, int], Tuple[Point, _Stop]] = {}        # (id of the segment, end) -> its other end
         for key, street in tiles.items():
-            for s, road in zip(street.tile.segs, street.roads):
-                stops = [((key[0] * w + n.u, key[1] * h + n.v), _Stop(key, s, end, road)) for end, n in ((START, s.a), (END, s.b))]
+            for i, (s, road) in enumerate(zip(street.tile.segs, street.roads)):
+                stops = [((key[0] * w + n.u, key[1] * h + n.v), _Stop(key, i, s, end, road)) for end, n in ((START, s.a), (END, s.b))]
                 for (point, stop), there in zip(stops, stops[::-1]):
                     self.at[point].append(stop)
                     self.other[id(s), stop.end] = there
@@ -548,11 +589,11 @@ class _Net:
 def _add_entry(owner: _Stop, target: _Stop, kind: int) -> str:
     """Why the entry cannot be written, or nothing. An entry that is there already for the same way is enough."""
     entries = [t for t in owner.segment.turns if t[2] & 1 == owner.end]
-    if any(t[1] is target.segment for t in entries):
+    if any((there, index) == (target.key, target.index) for there, index, _ in entries):
         return ""
     if len(entries) >= MOST_ENTRIES:
         return f"more than {MOST_ENTRIES} entries at one end of a road"
-    owner.segment.turns.append([target.key, target.segment, owner.end | kind])
+    owner.segment.turns.append([target.key, target.index, owner.end | kind])
     return ""
 
 
@@ -583,7 +624,8 @@ def _place_ban(net: _Net, roads: Sequence[Road], ban: Ban) -> str:
 def place_rules(tiles: Mapping[Key, StreetTile], grid: TileGrid, roads: Sequence[Road], bans: Iterable[Ban],
                 closed: Mapping[int, LonLat]) -> Placed:
     """Write bans between `roads`, the ones the tiles were made from, and the closed nodes into the tiles. Their sizes change, so
-    this comes before sectors are given out; `streets.link_street_tiles` completes the entries.
+    this comes before sectors are given out. An entry names its target by the key of the tile and the index of the segment in it, so that
+    a tile can be stored without its neighbours; `streets.link_street_tiles` completes the entries.
 
     At a closed node there is an entry each way between any two roads that end there. Pedestrian streets need none."""
     net = _Net(tiles, grid, roads)

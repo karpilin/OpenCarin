@@ -2,12 +2,13 @@
 import math
 import random
 from collections import Counter
+from types import SimpleNamespace
 
 import pytest
 
 from carin.osm.graph import Filed, Plane, Road
-from carin.osm.places import (Boundary, CityAddress, Gazetteer, PlacePoint, centres, file_roads, halfway, join_rings,
-                              postcode_district, signed_area, ADDRESS_REACH, NEAREST, Outline, _Boundaries, _Nearest)
+from carin.osm.places import (Boundary, CityAddress, Gazetteer, PlacePoint, centres, file_roads, find_places, halfway, join_rings,
+                              postcode_district, signed_area, with_places, ADDRESS_REACH, NEAREST, Outline, _Boundaries, _Nearest)
 
 PLANE = Plane(51.0)
 
@@ -160,3 +161,15 @@ def test_lines_that_could_make_rings_in_two_ways():
 
 def test_halfway():
     assert halfway([(0.0, 51.0), (0.0, 51.0), (0.001, 51.0), (0.004, 51.0)], PLANE) == pytest.approx((0.002, 51.0))
+
+
+def test_places_can_be_found_without_the_points_of_the_roads_and_set_elsewhere():
+    g = gazetteer([("town", "West", 0.0), ("town", "East", 0.02), ("suburb", "Wood", 0.012)], (), [Boundary("6", "Kent", box(-1, 1))])
+    roads = [road("C", 0.0, 0.0099), road("C", 0.0099, 0.0145, ids=(2, 3)), road(None, 0.019, 0.022, ids=(4, 5))]
+    filed = file_roads(roads, g)
+    assert filed == [Filed("West", "", "Kent"), Filed("East", "Wood", "Kent"), Filed("East", "", "Kent")]
+    lean = [SimpleNamespace(name=r.name, start=r.start, end=r.end) for r in roads]
+    middles, metres = [halfway(r.points, PLANE) for r in roads], [PLANE.length(r.points) for r in roads]
+    assert find_places(lean, middles, metres, g) == filed and find_places(lean, middles, metres, gazetteer()) == [None] * 3
+    once = with_places(roads, {2: filed[2], 0: filed[0]})
+    assert [r.filed for r in once] == [filed[0], None, filed[2]] and [r.filed for r in with_places(once, {1: filed[1]})] == [None, filed[1], None]

@@ -1,10 +1,11 @@
 """carin/osm/coarse.py: street tiles -> the coarse road level 0x03, with made-up networks (no disc)."""
+import pickle
 import struct
 
 import pytest
 
 from carin.osm import coarse as level
-from carin.osm.coarse import TOLERANCE, build_coarse, link_coarse
+from carin.osm.coarse import TOLERANCE, build_coarse, link_below, link_coarse_tiles
 from carin.osm.graph import build_graph
 from carin.osm.rules import INSIDE_JUNCTION, Ban, place_rules
 from carin.osm.streets import TileGrid, build_street_tiles, link_street_tiles, step_metres
@@ -33,7 +34,8 @@ def network(ways, nodes=NODES, bans=(), closed=None, grid=WIDE):
 def linked(tiles, coarse, grid=WIDE):
     ids = {key: (100 + i) << 8 | 2 for i, key in enumerate(tiles)}
     coarse_ids = {key: (50 + i) << 8 | 1 for i, key in enumerate(coarse.tiles)}
-    link_coarse(coarse, coarse_ids, tiles, ids, grid)
+    link_coarse_tiles(coarse, coarse_ids, ids, grid)
+    link_below(coarse, coarse_ids, tiles, grid)
     link_street_tiles(tiles, ids, grid)
     return ids, coarse_ids
 
@@ -124,6 +126,7 @@ def test_the_edge_of_a_coarse_tile_ends_a_chain():
 
 def test_node_flags_name_the_level():
     tiles, coarse, _ = network([(1, [1, 2, 3, 4], MAIN), (2, [2, 5], SIDE)])
+    linked(tiles, coarse)
     street = {(k[0] * 2048 + n.u, k[1] * 1024 + n.v): n.flags for k, t in tiles.items() for n in t.tile.nodes5 + t.tile.nodes6}
     assert {p: f >> 14 for p, f in street.items()} == {NODES[1]: 2, NODES[4]: 2, NODES[2]: 3, NODES[5]: 3, (2048, 151): 3}
     assert {n.xy: n.flags for n in coarse.tiles[0, 0].tile.nodes5} == {p: street[p] for p in (NODES[1], NODES[4])}
@@ -161,7 +164,7 @@ CROSS = [(1, [1, 2], MAIN), (2, [2, 3], {**MAIN, "name": "East Street"}), (3, [2
 def entries(coarse):
     """(owner's ends, end, target's ends, kind)"""
     at = lambda s: (s.a.xy, s.b.xy)
-    return [(at(s), f & 1, at(to), f & 2) for t in coarse.tiles.values() for s in t.tile.segs for _, to, f in s.turns]
+    return [(at(s), f & 1, at(coarse.tiles[there].tile.segs[i]), f & 2) for t in coarse.tiles.values() for s in t.tile.segs for there, i, f in s.turns]
 
 
 def test_a_ban_is_repeated():
@@ -187,6 +190,16 @@ def test_a_ban_over_a_road_in_between():
     assert [s.raw[0x11] for s in coarse.tiles[0, 0].tile.segs if s.a.xy == nodes[2] and s.b.xy == nodes[3]] == [INSIDE_JUNCTION]
 
 
+def test_every_banned_target_gets_one_entry():
+    """Two streets that are one segment of the level, each banned on its own way there, and a third one."""
+    nodes = {1: (100, 100), 2: (900, 100), 3: (1000, 100), 4: (950, 130), 5: (900, 400)}
+    ways = [(1, [1, 2], MAIN), (2, [2, 4], {**MAIN, "name": "First Part"}), (3, [4, 3], {**MAIN, "name": "Second Part"}), (4, [2, 3], {**MAIN, "name": "Gap"}),
+            (5, [2, 5], {**MAIN, "name": "North Street"})]
+    tiles, coarse, _ = network(ways, nodes, bans=[(1, 2, 2, ()), (1, 2, 3, (4,)), (1, 2, 5, ())])
+    assert sum(len(s.turns) for s in streets(tiles)) == 3
+    assert sorted(entries(coarse)) == [((nodes[1], nodes[2]), 1, (nodes[2], nodes[5]), 0), ((nodes[1], nodes[2]), 1, (nodes[2], nodes[3]), 0)]
+
+
 def test_a_ban_into_the_next_coarse_tile():
     """The junction is right beside the edge, and the ban is on a road beyond the piece that leads over it."""
     nodes = {1: (8000, 100), 2: (8190, 100), 3: (8230, 100), 4: (8230, 400), 5: (8500, 100), 6: (8190, 400)}
@@ -200,6 +213,37 @@ def test_a_ban_into_the_next_coarse_tile():
     assert (tile_id, flag) == (coarse_ids[1, 0], 1) and target.b.xy == (8230 - 8192, 400)
 
 
+def test_tiles_that_travel_get_the_same_links():
+    """Street tiles and level go through pickle, apart from each other, and the street tiles are finished one by one."""
+    nodes = {1: (8000, 100), 2: (8190, 100), 3: (8230, 100), 4: (8230, 400), 5: (8500, 100), 6: (8190, 400)}
+    ways = [(1, [1, 2], MAIN), (2, [2, 3], {**MAIN, "name": "Gap"}),
+            (3, [3, 4], {**MAIN, "name": "North Street"}), (4, [3, 5], MAIN), (5, [2, 6], MAIN)]
+    tiles, coarse, _ = network(ways, nodes, bans=[(1, 2, 3, (2,)), (1, 2, 5, ())])
+    again = lambda thing: pickle.loads(pickle.dumps(thing))
+    apart, level_apart = {key: again(t) for key, t in tiles.items()}, again(build_coarse(again(tiles), WIDE, TABLE))
+    entries = [entry for t in coarse.tiles.values() for s in t.tile.segs for entry in s.turns]
+    assert [there for there, _, _ in entries] == [(1, 0), (0, 0)] and entries[0][1] == entries[1][1]          # one index, in two tiles
+    ids, coarse_ids = linked(tiles, coarse)
+    link_coarse_tiles(level_apart, coarse_ids, ids, WIDE)
+    level_apart = again(level_apart)
+    for key, t in apart.items():
+        link_below(level_apart, coarse_ids, {key: t}, WIDE)
+    link_street_tiles(apart, ids, WIDE)
+    assert len(tiles) > 1 and [t.block() for t in apart.values()] == [t.block() for t in tiles.values()]
+    assert len(coarse.tiles) > 1 and [t.block() for t in level_apart.tiles.values()] == [t.block() for t in coarse.tiles.values()]
+
+
+def test_a_street_tile_alone_gets_the_distance_to_a_level_that_is_in_others():
+    """What `link_below` writes does not depend on which tiles it is given: the nearest node of the level is not in the last one."""
+    ways = [(1, [1, 2, 3], MAIN), (2, [3, 4], SIDE), (3, [4, 7], SIDE)]
+    (tiles, coarse, _), (alone, level_alone, _) = network(ways), network(ways)
+    _, coarse_ids = linked(tiles, coarse)
+    for key, tile in alone.items():
+        link_below(level_alone, coarse_ids, {key: tile}, WIDE)
+    away = lambda found: {key: struct.unpack_from(">I", t.tile.prolog, level.COARSE_AWAY) for key, t in found.items()}
+    assert len(tiles) > 1 and not any(u // 2048 == 1 for u, _ in coarse.nodes) and away(alone) == away(tiles)
+
+
 # ------------------------------------------------------------------ when there is none, and how large
 def test_no_level_without_main_roads_or_in_pieces():
     tiles, coarse, _ = network([(1, [1, 2], SIDE)])
@@ -208,7 +252,8 @@ def test_no_level_without_main_roads_or_in_pieces():
     tiles, coarse, _ = network([(1, [1, 2], MAIN), (2, [11, 12], MAIN), (3, [2, 11], SIDE)], far)
     assert not coarse.tiles and "only 50 %" in coarse.left_out
     before = [t.block() for t in tiles.values()]
-    link_coarse(coarse, {}, tiles, {}, WIDE)
+    link_coarse_tiles(coarse, {}, {}, WIDE)
+    link_below(coarse, {}, tiles, WIDE)
     assert [t.block() for t in tiles.values()] == before
     assert {n.flags >> 14 for t in tiles.values() for n in t.tile.nodes5 + t.tile.nodes6} == {3}
 

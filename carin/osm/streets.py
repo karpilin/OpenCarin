@@ -725,9 +725,9 @@ def _least_size(pieces: Sequence[Piece], table: dict) -> int:
 
 def link_street_tiles(tiles: Dict[Key, StreetTile], block_ids: Dict[Key, int], grid: TileGrid) -> None:
     """Write the BLOCK_IDs into the tiles, pair every edge node with its twin in the neighbour, and turn the entries of section
-    10 from [key of a tile, segment, flag], as `rules.place_rules` leaves them, into what the disc has."""
+    10 from [key of a tile, index of a segment in it, flag], as `rules.place_rules` leaves them, into what the disc has."""
     w, h = grid.steps
-    segments = {key: s.tile.offsets()[0] for key, s in tiles.items()}
+    segments = {key: list(s.tile.offsets()[0].values()) for key, s in tiles.items()}
     offsets = {key: s.tile.offsets()[2] for key, s in tiles.items()}
     twins = {(key, s.neighbour[n.xy], n.xy): offsets[key][id(n)] for key, s in tiles.items() for n in s.tile.nodes6}
     for key, s in tiles.items():
@@ -744,8 +744,8 @@ def link_street_tiles(tiles: Dict[Key, StreetTile], block_ids: Dict[Key, int], g
             struct.pack(">IHH", block_ids[beyond], {-1: 0, 0: w // 2, 1: w}[dx], {-1: 0, 0: h // 2, 1: h}[dy])
             for dx, dy in SIDES for beyond in [(key[0] + dx, key[1] + dy)] if beyond in used]
         for owner in s.tile.segs:
-            owner.turns = [[block_ids[there], target if there == key else segments[there][id(target)], flag]
-                           for there, target, flag in owner.turns]
+            owner.turns = [[block_ids[there], s.tile.segs[index] if there == key else segments[there][index], flag]
+                           for there, index, flag in owner.turns]
         s.refuse_faults()
 
 

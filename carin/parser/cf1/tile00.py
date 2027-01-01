@@ -115,6 +115,32 @@ class Tile00:
         self.frame = None                         # geometry.TileFrame
         self.zero_empty: set = set()
 
+    # ------------------------------------------------------------------ pickle
+    def __getstate__(self) -> dict:
+        """Segments and nodes name each other by their place in the tile. pickle follows references one inside the other, and the streets of a
+        tile hang together in chains of thousands, more than Python allows."""
+        seg_at = {id(s): i for i, s in enumerate(self.segs)}
+        node_at = {id(n): i for i, n in enumerate(self.nodes5 + self.nodes6)}
+        place = lambda at, thing: None if thing is None else at[id(thing)]
+        entries = lambda found: [[tid, (seg_at[id(to)],) if isinstance(to, Seg) else to, flag] for tid, to, flag in found]
+        segs = [{**vars(s), "a": place(node_at, s.a), "b": place(node_at, s.b), "nxt_a": place(seg_at, s.nxt_a), "nxt_b": place(seg_at, s.nxt_b),
+                 "turns": entries(s.turns), "tolls": entries(s.tolls)} for s in self.segs]
+        nodes5, nodes6 = ([{**vars(n), "first": place(seg_at, n.first)} for n in nodes] for nodes in (self.nodes5, self.nodes6))
+        return {**vars(self), "segs": segs, "nodes5": nodes5, "nodes6": nodes6}
+
+    def __setstate__(self, state: dict) -> None:
+        vars(self).update(state)
+        self.segs = [Seg.__new__(Seg) for _ in self.segs]
+        self.nodes5, self.nodes6 = ([Node.__new__(Node) for _ in nodes] for nodes in (self.nodes5, self.nodes6))
+        nodes = self.nodes5 + self.nodes6
+        place = lambda things, i: None if i is None else things[i]
+        entries = lambda found: [[tid, self.segs[to[0]] if isinstance(to, tuple) else to, flag] for tid, to, flag in found]
+        for s, v in zip(self.segs, state["segs"]):
+            vars(s).update(v, a=place(nodes, v["a"]), b=place(nodes, v["b"]), nxt_a=place(self.segs, v["nxt_a"]), nxt_b=place(self.segs, v["nxt_b"]),
+                           turns=entries(v["turns"]), tolls=entries(v["tolls"]))
+        for n, v in zip(nodes, state["nodes5"] + state["nodes6"]):
+            vars(n).update(v, first=place(self.segs, v["first"]))
+
     # ------------------------------------------------------------------ create
     @classmethod
     def new(cls, table: dict, bbox: tuple, *, tile_id: int = 0, levels: int = 7, words: bytes = b"",

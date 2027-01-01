@@ -15,14 +15,15 @@ What the level is, with the rules of docs/carindb/03-road-network.md 6.7 that it
 
 The header of a street tile also has the distance to each of the levels 0x01, 0x02 and 0x03 (+0x60, +0x64, +0x68). They decide whether the
 planner goes up: run in the emulator, a finite distance to a level that is not there made it refuse most trips of more than 6 km.
-`carin.serializer.database.read_constants` sets all three to NO_LEVEL, and `link_coarse` writes the one of the level 0x03.
+`carin.serializer.database.read_constants` sets all three to NO_LEVEL, and `link_below` writes the one of the level 0x03.
 
 A level in pieces is worse than none: run in the emulator, long trips were refused over a level of a few loose roads. So there is none when
 less than JOINED of its roads hang together. The levels 0x02 (classes 0 and 1) and 0x01 (class 0) are not written; on maps of
 up to 40 km, run in the emulator, 0x02 changed no route.
 
     coarse = build_coarse(tiles, grid, table)           # after rules.place_rules, before streets.link_street_tiles
-    link_coarse(coarse, coarse_ids, tiles, ids, grid)   # once all tiles have a BLOCK_ID
+    link_coarse_tiles(coarse, coarse_ids, ids, grid)    # once all tiles have a BLOCK_ID; of the street tiles it needs no more than that
+    link_below(coarse, coarse_ids, tiles, grid)         # for any of the street tiles
 """
 from __future__ import annotations
 
@@ -58,6 +59,7 @@ class _Street(NamedTuple):
     """A street segment of the level; points in steps from the corner of the grid."""
     seg: Seg
     key: Key
+    index: int                         # of the segment in its tile
     points: Tuple[Point, ...]
 
     def end(self, end: int) -> Point:
@@ -108,9 +110,9 @@ class Coarse:
 def build_coarse(tiles: Mapping[Key, StreetTile], grid: TileGrid, table: dict, *, sector: int = 2048,
                  limit: int = USUAL_LIMIT) -> Coarse:
     """The coarse tiles over `tiles`, without the links between the tiles; their sizes are final. The section 10 entries of the street
-    segments must still be [key of a tile, segment, flag], as `rules.place_rules` leaves them.
+    segments must still be [key of a tile, index of a segment in it, flag], as `rules.place_rules` leaves them.
 
-    Marks the nodes of the level in the street tiles, which changes no size. Tiles of more than `limit` bytes are made smaller, all of them."""
+    The street tiles stay as they are. Tiles of more than `limit` bytes are made smaller, all of them."""
     side = grid.side if grid.side % LARGEST_SIDE else LARGEST_SIDE
     while side // min(grid.width, grid.height) > MOST_CELLS:            # small street tiles
         side //= 2
@@ -135,9 +137,6 @@ def build_coarse(tiles: Mapping[Key, StreetTile], grid: TileGrid, table: dict, *
         side //= 2
     if largest > MAX_TILE:
         raise ValueError(f"a coarse tile needs {largest} bytes; offsets in a tile end at {MAX_TILE}")
-    for point, node in _street_nodes(tiles, grid):
-        if point in coarse.nodes:
-            node.flags = node.flags & ~LEVEL_BITS | ON_COARSE
     return coarse
 
 
@@ -145,9 +144,9 @@ def build_coarse(tiles: Mapping[Key, StreetTile], grid: TileGrid, table: dict, *
 def _streets(tiles: Mapping[Key, StreetTile], grid: TileGrid) -> Iterator[_Street]:
     w, h = grid.steps
     for key, street in tiles.items():
-        for s, points in zip(street.tile.segs, street.lines):
+        for i, (s, points) in enumerate(zip(street.tile.segs, street.lines)):
             if s.raw[0x10] & 15 <= MAIN_CLASS:
-                yield _Street(s, key, tuple((key[0] * w + u, key[1] * h + v) for u, v in points))
+                yield _Street(s, key, i, tuple((key[0] * w + u, key[1] * h + v) for u, v in points))
 
 
 def _street_nodes(tiles: Mapping[Key, StreetTile], grid: TileGrid) -> Iterator[Tuple[Point, Node]]:
@@ -173,10 +172,10 @@ def _joined(streets: Sequence[_Street]) -> float:
 
 def _bans(streets: Sequence[_Street], arms: Arms) -> Iterator[_Ban]:
     """The entries of section 10 between two streets of the level. The two meet, or roads of junction type 9 of the level lie between."""
-    of = {id(street.seg): street for street in streets}
+    of = {(street.key, street.index): street for street in streets}
     for owner in streets:
-        for _, segment, flag in owner.seg.turns:
-            target = of.get(id(segment))
+        for there, index, flag in owner.seg.turns:
+            target = of.get((there, index))
             if target is None:
                 continue
             todo, seen = [owner.end(flag & 1)], {owner.end(flag & 1)}
@@ -325,24 +324,24 @@ def _tiles(chains: Sequence[_Chain], bans: Iterable[_Ban], flags: Mapping[Point,
         separate_bearings(t)
         t.normalize()
         cells = side // min(grid.width, grid.height)
-        t.raw_sections[8] = [bytes(4)] * cells ** 2                      # filled in by link_coarse, like section 9
+        t.raw_sections[8] = [bytes(4)] * cells ** 2                      # filled in by link_coarse_tiles, like section 9
         t.raw_sections[9] = [bytes(8) for _ in set(out.neighbour.values())]
+    index = {id(s): i for t in coarse.tiles.values() for i, s in enumerate(t.tile.segs)}
     for (owner, end), (target, entered), kind in bans:
         (_, s, own_end), (key, to, _) = at[id(owner), end], at[id(target), entered]
-        if not any(x[1] is to and x[2] & 1 == own_end for x in s.turns):
-            s.turns.append([key, to, own_end | kind])
+        named = [key, index[id(to)]]
+        if not any(x[:2] == named and x[2] & 1 == own_end for x in s.turns):
+            s.turns.append([*named, own_end | kind])
     return coarse
 
 
 # ------------------------------------------------------------------ links
-def link_coarse(coarse: Coarse, coarse_ids: Mapping[Key, int], tiles: Mapping[Key, StreetTile], ids: Mapping[Key, int],
-                grid: TileGrid) -> None:
-    """Write the BLOCK_IDs into the coarse tiles, pair their edge nodes, turn their entries of section 10 into what the disc has, and
-    write the parent and the distance to the level into the headers of the street tiles."""
-    if not coarse.tiles:
-        return
+def link_coarse_tiles(coarse: Coarse, coarse_ids: Mapping[Key, int], ids: Mapping[Key, int], grid: TileGrid) -> None:
+    """Write the BLOCK_IDs into the coarse tiles, those of the street tiles (`ids`) too, pair their edge nodes, and turn their entries of
+    section 10 into what the disc has. Then they are finished."""
     side = coarse.side // STEP
     offsets = {key: t.tile.offsets() for key, t in coarse.tiles.items()}
+    segments = {key: list(found.values()) for key, (found, *_) in offsets.items()}
     twins = {(key, t.neighbour[n.xy], n.xy): offsets[key][2][id(n)] for key, t in coarse.tiles.items() for n in t.tile.nodes6}
     cell = min(grid.width, grid.height)
     for key, t in coarse.tiles.items():
@@ -357,8 +356,8 @@ def link_coarse(coarse: Coarse, coarse_ids: Mapping[Key, int], tiles: Mapping[Ke
             struct.pack(">I", ids.get(((key[0] * coarse.side + x) // grid.width, (key[1] * coarse.side + y) // grid.height), 0))
             for x in middles for y in middles]
         for owner in t.tile.segs:
-            owner.turns = [[coarse_ids[there], target if there == key else offsets[there][0][id(target)], flag]
-                           for there, target, flag in owner.turns]
+            owner.turns = [[coarse_ids[there], t.tile.segs[index] if there == key else segments[there][index], flag]
+                           for there, index, flag in owner.turns]
         t.tile.tile_id = coarse_ids[key]
         prolog = bytearray(t.tile.prolog)
         struct.pack_into(">I", prolog, 0, coarse_ids[key])
@@ -367,12 +366,23 @@ def link_coarse(coarse: Coarse, coarse_ids: Mapping[Key, int], tiles: Mapping[Ke
         broken = t.tile.check()
         if broken:
             raise ValueError(f"coarse tile {key}: {broken[0]}")
-        for below in t.below:
-            _set_word(tiles[below], PARENT, coarse_ids[key])
+
+
+def link_below(coarse: Coarse, coarse_ids: Mapping[Key, int], tiles: Mapping[Key, StreetTile], grid: TileGrid) -> None:
+    """Mark the nodes of the level in the street tiles, and write the parent and the distance to the level into their headers. This changes no
+    size. `tiles` can be some of those that the level was made from: each gets the same as among all of them."""
+    if not coarse.tiles:
+        return
+    for point, node in _street_nodes(tiles, grid):
+        if point in coarse.nodes:
+            node.flags = node.flags & ~LEVEL_BITS | ON_COARSE
+    parent = {below: coarse_ids[key] for key, t in coarse.tiles.items() for below in t.below}
     squares: Dict[Key, List[Point]] = defaultdict(list)                  # the nodes of the level by street tile
     for u, v in coarse.nodes:
         squares[u // grid.steps[0], v // grid.steps[1]].append((u, v))
     for key, street in tiles.items():
+        if key in parent:
+            _set_word(street, PARENT, parent[key])
         _set_word(street, COARSE_AWAY, _away(key, squares, grid))
 
 

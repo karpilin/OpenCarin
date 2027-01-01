@@ -136,7 +136,9 @@ def test_a_chain_halved_at_the_edge_of_a_street_tile(monkeypatch):
     monkeypatch.setattr(level, "MAX_LENGTH", 1000)
     graph, _ = source([([(-900, 300), (900, 300)], MAIN)], (W, H))
     tiles = build_street_tiles(graph, WIDE, TABLE, PLACE)
-    nodes = {n.xy: n.flags for n in level.build_coarse(tiles, WIDE, TABLE).tiles[0, 0].tile.nodes5}
+    coarse = level.build_coarse(tiles, WIDE, TABLE)
+    level.link_below(coarse, {key: 0x101 for key in coarse.tiles}, tiles, WIDE)
+    nodes = {n.xy: n.flags for n in coarse.tiles[0, 0].tile.nodes5}
     assert nodes[W, H + 300] == 0x8500 and {n.flags for t in tiles.values() for n in t.tile.nodes6} == {0xA500}
 
 
@@ -191,7 +193,8 @@ def test_rules_follow_a_node_that_moved():
     tiles = build_street_tiles(graph, WIDE, TABLE, PLACE)                     # a ban whose two roads meet there
     assert place_rules(tiles, WIDE, graph.roads, [Ban(ways[4], node, ways[5])], {}).left_out == ()
     (owner,) = [s for s in tiles[0, 0].tile.segs if s.turns]
-    assert (199, 200) in (owner.a.xy, owner.b.xy) and (199, 200) in (owner.turns[0][1].a.xy, owner.turns[0][1].b.xy)
+    target = tiles[0, 0].tile.segs[owner.turns[0][1]]
+    assert (199, 200) in (owner.a.xy, owner.b.xy) and (199, 200) in (target.a.xy, target.b.xy)
 
 
 def test_the_length_of_a_step_is_that_of_its_row():

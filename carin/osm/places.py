@@ -21,7 +21,8 @@ import heapq
 import math
 import re
 from collections import Counter, defaultdict
-from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
+from dataclasses import replace
+from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from .graph import Filed, Joined, LonLat, Plane, Road
 
@@ -292,8 +293,17 @@ def file_roads(roads: Sequence[Road], gazetteer: Gazetteer) -> List[Optional[Fil
     if not gazetteer:
         return [None] * len(roads)
     plane = gazetteer.plane
-    middles = [halfway(r.points, plane) for r in roads]
-    metres = [plane.length(r.points) for r in roads]
+    return find_places(roads, [halfway(r.points, plane) for r in roads], [plane.length(r.points) for r in roads], gazetteer)
+
+
+def with_places(roads: Sequence[Road], found: Mapping[int, Optional[Filed]]) -> List[Road]:
+    """The roads, filed under the places of `found` by index, the others under none."""
+    return [replace(r, filed=found.get(i)) for i, r in enumerate(roads)]
+
+
+def find_places(roads: Sequence[Road], middles: Sequence[LonLat], metres: Sequence[float], gazetteer: Gazetteer) -> List[Optional[Filed]]:
+    """`file_roads` with the point in the middle of every road and its length given: of a road only the name and the two ends are looked at."""
+    plane = gazetteer.plane
     at: List[Tuple[Optional[str], str]] = []
     for r, p in zip(roads, middles):
         town, district = gazetteer.town(p, r.name), gazetteer.district(p)

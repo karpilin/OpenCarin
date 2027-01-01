@@ -28,7 +28,7 @@ import re
 from array import array
 from bisect import bisect_left
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import islice
 from operator import lt
@@ -38,7 +38,7 @@ from .graph import CLASSES, LIMIT_KEYS, WALKWAYS, LonLat, Plane, Points, Road, R
 from .jobs import Aside, can_share
 from .numbers import Address, interpolated, numbered
 from .places import (KINDS, MAP_KINDS, REGION_LEVELS, Boundary, CityAddress, Gazetteer, Outline, PlacePoint, centres, file_roads,
-                     join_rings, signed_area)
+                     join_rings, signed_area, with_places)
 from .pois import CLOSED_DOWN, PoiObject, PoisFound, PoiTable, find_pois, may_be_poi, poi_categories
 from .rules import (ALL, BLOCKED, CAR_KEYS, HOURS, OPEN, RESTRICTION_KEYS, Ban, Barrier, for_cars, judge_barriers, mark_connectors, mark_minor, mark_restricted,
                     mark_slips, private_lane, read_bans, verdict)
@@ -323,14 +323,14 @@ def _strays(data: _Elements, table: PoiTable) -> Set[int]:
     return {i for i in members if not any(west <= x <= east and south <= y <= north for x, y in lines[i])}
 
 
-def _read_roads(data: _Elements, strays: Collection[int], tertiary: str, pedestrian: bool, notes: Counter) -> dict:
+def _read_roads(data: _Elements, strays: Collection[int], tertiary: str, pedestrian: bool, notes: Counter, latitude: Optional[float]) -> dict:
     """The road part of MapInput, not filed yet, without the ways of `strays`."""
     ways = [w for w in data.ways.values() if for_cars(_tags(w)) and w["id"] not in strays]
     if not ways:
         raise ValueError("there are no roads in the extract")
     lanes = {i: w for i, w in data.ways.items() if private_lane(_tags(w)) and data.line(w)}
     if lanes:                                                         # those that alone join a street to the rest are wanted
-        used = {r.way for r in _split_roads(data, ways + list(lanes.values()), lanes)[0] if r.connector}
+        used = {r.way for r in _split_roads(data, ways + list(lanes.values()), lanes, latitude)[0] if r.connector}
         ways += [w for i, w in lanes.items() if i in used]
     on_foot = [w for w in data.ways.values() if _tags(w).get("highway") in WALKWAYS] if pedestrian else []
     squares = sum(_tags(w).get("area") == "yes" for w in on_foot)
@@ -338,10 +338,16 @@ def _read_roads(data: _Elements, strays: Collection[int], tertiary: str, pedestr
     notes["pedestrian squares left out"] += squares
     notes["private pedestrian streets left out"] += len(on_foot) - squares - len(walkways)
     walkways = [w for w in walkways if len(set(w.get("nodes", ()))) > 1 and data.line(w)]
-    return _marked_roads(data, ways, lanes, tertiary, walkways, notes)
+    return _marked_roads(data, ways, lanes, tertiary, latitude, walkways, notes)
 
 
-def _split_roads(data: _Elements, ways: Sequence[dict], private: Collection[int]) -> Tuple[List[Road], dict, Dict[int, str], List[dict], Plane]:
+def _plane(roads: Sequence[Road], latitude: Optional[float]) -> Plane:
+    """For distances on this map: around the latitude, by default that of the first road."""
+    return Plane(roads[0].points[0][1] if latitude is None else latitude)
+
+
+def _split_roads(data: _Elements, ways: Sequence[dict], private: Collection[int], latitude: Optional[float]
+                 ) -> Tuple[List[Road], dict, Dict[int, str], List[dict], Plane]:
     """(the pieces of these ways with the connectors marked, the barriers on them, those that are not OPEN, all turn restrictions, the plane);
     the lanes of `private` become connectors only where no other lane joins a street."""
     of_node: Dict[int, List[int]] = defaultdict(list)
@@ -354,7 +360,7 @@ def _split_roads(data: _Elements, ways: Sequence[dict], private: Collection[int]
     vias = {m["ref"] for r in restrictions for m in r.get("members", ()) if m["type"] == "node" and m.get("role") == "via"}
 
     roads = split_ways(ways, data.at, set(shut) | vias & set(of_node))
-    plane = Plane(roads[0].points[0][1])
+    plane = _plane(roads, latitude)
     blocked = {n for n, v in shut.items() if v == BLOCKED}
     roads = mark_connectors(roads, blocked, plane, avoid=private)
     if any(w["id"] in private for w in ways):
@@ -362,10 +368,10 @@ def _split_roads(data: _Elements, ways: Sequence[dict], private: Collection[int]
     return roads, barriers, shut, restrictions, plane
 
 
-def _marked_roads(data: _Elements, ways: Sequence[dict], private: Collection[int], tertiary: str, walkways: Sequence[dict] = (),
+def _marked_roads(data: _Elements, ways: Sequence[dict], private: Collection[int], tertiary: str, latitude: Optional[float], walkways: Sequence[dict] = (),
                   notes: Optional[Counter] = None) -> dict:
     """The road part of MapInput, of these ways and `walkways`."""
-    roads, barriers, shut, restrictions, plane = _split_roads(data, ways, private)
+    roads, barriers, shut, restrictions, plane = _split_roads(data, ways, private, latitude)
     tags_of_way = {w["id"]: _tags(w) for w in ways}
     roads = mark_slips(mark_minor(roads, tertiary))
     roads = mark_restricted(roads, tags_of_way, shut)
@@ -555,11 +561,14 @@ def _read_pois(data: _Elements, roads: Sequence[Road], places: Sequence[PlacePoi
 
 # ------------------------------------------------------------------ all of it
 def read_extract(elements: Iterable[dict], poi_table: Optional[PoiTable] = None, tertiary: str = ALL, pedestrian: bool = True,
-                 jobs: int = 1) -> MapInput:
+                 jobs: int = 1, latitude: Optional[float] = None) -> MapInput:
     """The `elements` of an Overpass answer, in any order, as the input of the map. It has points of interest only when `poi_table`
     says which; then roads far away that only came with one of these are left out, and counted in `notes`. `tertiary` is the rule
     for the tertiary roads, one of `rules.TERTIARY_RULES`. Without `pedestrian` the map has no pedestrian streets. With `jobs` above 1 the towns
-    of the roads are searched in a process of its own."""
+    of the roads are searched in a process of its own.
+
+    Distances are measured by the length of a degree at `latitude`. It is that of the first road when none is given; whoever reads a map in parts
+    gives the same one for all of them."""
     stage("elements by id")
     data = _Elements(elements, _read_of(poi_table))
     notes: Counter = Counter()
@@ -568,9 +577,9 @@ def read_extract(elements: Iterable[dict], poi_table: Optional[PoiTable] = None,
     data.forget(wanted.at_all, ("way",))
     strays = _strays(data, poi_table) if poi_table else set()
     stage("roads, barriers, turn restrictions")
-    roads = _read_roads(data, strays, tertiary, pedestrian, notes)
+    roads = _read_roads(data, strays, tertiary, pedestrian, notes, latitude)
     graph: RoadGraph = roads.pop("graph")
-    plane = Plane(graph.roads[0].points[0][1])
+    plane = _plane(graph.roads, latitude)
     stage("places and addresses")
     places, boundaries = _read_places(data)
     addresses, cities = _read_addresses(data, plane, notes)
@@ -589,7 +598,7 @@ def read_extract(elements: Iterable[dict], poi_table: Optional[PoiTable] = None,
         if filing:
             filing.stop()
     if any(filed.values()):
-        graph = RoadGraph(tuple(replace(r, filed=filed.get(i)) for i, r in enumerate(graph.roads)))
+        graph = RoadGraph(tuple(with_places(graph.roads, filed)))
     stage("points of interest")
     data.forget(wanted.for_pois)
     pois = _read_pois(data, graph.roads, places, poi_table, plane, strays) if poi_table else PoisFound()
