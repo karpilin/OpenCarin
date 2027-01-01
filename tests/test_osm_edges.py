@@ -202,4 +202,4 @@ def test_the_length_of_a_step_is_that_of_its_row():
     assert south > 1.015 * middle[0] > 1.03 * north and high == same == middle[1]
     node = (0, (rows - 1) * tall.steps[1])                                    # of the coarse level, on the south-west corner of the tile
     w, h = tall.steps
-    assert level._away((0, rows - 1), [node], tall) == round(math.hypot(w * north, h * high))
+    assert level._away((0, rows - 1), {(0, rows - 1): [node]}, tall) == round(math.hypot(w * north, h * high))

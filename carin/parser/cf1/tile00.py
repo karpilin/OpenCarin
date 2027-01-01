@@ -148,6 +148,11 @@ class Tile00:
         t.s4_sentinel = bytes(t.rec4)
         return t
 
+    @classmethod
+    def record_sizes(cls, table: dict) -> dict:
+        """Section -> bytes of a record of it, in a street tile."""
+        return cls._records(table)[2]
+
     @staticmethod
     def _records(T: dict) -> tuple:
         """(S4 record size, offset of its street-record pointer, record size of every section) of a street tile."""
@@ -558,14 +563,20 @@ class Tile00:
             return None
         return members[(k + 1) % len(members)][3]
 
-    def rebuild_cycles(self, nodes=None) -> None:
-        """Set `first` of the given nodes (default all) and the next-segment links of their segments."""
+    def all_members(self) -> dict[int, list[tuple]]:
+        """id(node) -> `members` of it, for every node that has any."""
         by_node: dict[int, list] = {}
         for i, s in enumerate(self.segs):
             by_node.setdefault(id(s.a), []).append((s.raw[0x0E], i, "a", s))
             by_node.setdefault(id(s.b), []).append((s.raw[0x0F], i, "b", s))
+        nodes = {id(nd): nd for s in self.segs for nd in (s.a, s.b)}
+        return {i: self._in_order(nodes[i], found) if len(found) > 1 else found for i, found in by_node.items()}
+
+    def rebuild_cycles(self, nodes=None) -> None:
+        """Set `first` of the given nodes (default all) and the next-segment links of their segments."""
+        by_node = self.all_members()
         for nd in (self.nodes5 + self.nodes6) if nodes is None else nodes:
-            m = self._in_order(nd, by_node.get(id(nd), []))
+            m = by_node.get(id(nd))
             if not m:
                 nd.first = None
                 continue
@@ -603,6 +614,7 @@ class Tile00:
                         not {id(s.a), id(s.b)} & {id(tgt.a), id(tgt.b)} and not self._inside_junction(s, tgt, fl):
                     bad.append(f"S10 entry of S4[{i}] targets S4[{self.segs.index(tgt)}], no shared node "
                                f"and no way there over roads of junction type 9")
+        members = self.all_members()
         lo = 0
         for g, (ns, nn) in enumerate(self.groups):
             nodes = self.nodes5[lo:lo + nn]
@@ -616,11 +628,11 @@ class Tile00:
                     bad.append(f"S4[{i}] has class {self.segs[i].raw[0x10] & 15} but sits in level group {g}")
             a, b = self.node_slice(g)
             for nd in self.nodes5[a:b]:
-                cls = [s.raw[0x10] & 15 for s in self.segs if s.a is nd or s.b is nd]
+                cls = [s.raw[0x10] & 15 for *_, s in members.get(id(nd), ())]
                 if cls and min(cls) != g:
                     bad.append(f"S5 node {nd.xy} has lowest class {min(cls)} but sits in level group {g}")
         for nd in self.nodes5 + self.nodes6:
-            m = self.members(nd)
+            m = members.get(id(nd))
             if not m:
                 if nd.first is not None:
                     bad.append(f"node {nd.xy} has no segment but points at one")

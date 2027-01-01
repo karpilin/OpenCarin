@@ -23,17 +23,24 @@ Data from OpenStreetMap is (c) OpenStreetMap contributors, ODbL 1.0, https://www
 from __future__ import annotations
 
 import re
+from array import array
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
-from typing import Collection, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from functools import cached_property
+from itertools import islice
+from operator import lt
+from typing import Callable, Collection, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
-from .graph import CLASSES, WALKWAYS, LonLat, Plane, Road, RoadGraph, Tags, split_ways, walkway
+from .graph import CLASSES, LIMIT_KEYS, WALKWAYS, LonLat, Plane, Points, Road, RoadGraph, Tags, give_back, split_ways, walkway
+from .jobs import Aside, can_share
 from .numbers import Address, interpolated, numbered
-from .places import (KINDS, MAP_KINDS, REGION_LEVELS, Boundary, CityAddress, Gazetteer, PlacePoint, centres, file_roads, inside,
+from .places import (KINDS, MAP_KINDS, REGION_LEVELS, Boundary, CityAddress, Gazetteer, Outline, PlacePoint, centres, file_roads,
                      join_rings, signed_area)
-from .pois import PoiObject, PoisFound, PoiTable, find_pois, poi_categories
-from .rules import (ALL, BLOCKED, OPEN, Ban, Barrier, for_cars, judge_barriers, mark_connectors, mark_minor, mark_restricted,
+from .pois import CLOSED_DOWN, PoiObject, PoisFound, PoiTable, find_pois, may_be_poi, poi_categories
+from .rules import (ALL, BLOCKED, CAR_KEYS, HOURS, OPEN, RESTRICTION_KEYS, Ban, Barrier, for_cars, judge_barriers, mark_connectors, mark_minor, mark_restricted,
                     mark_slips, private_lane, read_bans, verdict)
+from .timing import stage
 from .walkways import add_walkways
 
 # ------------------------------------------------------------------ what the ground is made of
@@ -63,6 +70,8 @@ AREA_KINDS = {
 AREA_KEYS = ("natural", "waterway", "landuse", "leisure", "boundary", "amenity", "aeroway")
 BEFORE_OTHERS = ("water", "cemetery", "golf", "park")                 # a park tagged natural=wood too stays a park
 RAILWAYS = ("rail", "light_rail", "subway", "tram")
+ROADS = CLASSES.union(WALKWAYS)                                       # values of `highway`
+PLACED = ("place", "admin_level", "addr:housenumber", "addr:city", "addr:interpolation")     # what has one of these says where something is
 WATERWAYS = {"river": "river", "canal": "river", "stream": "stream"}
 
 
@@ -71,17 +80,17 @@ class Area(NamedTuple):
     osm: str                           # "w123" or "r123"
     kind: str                          # a value of AREA_KINDS
     name: Optional[str]
-    outer: Tuple[LonLat, ...]          # counter-clockwise, the first point not repeated
-    holes: Tuple[Tuple[LonLat, ...], ...]    # clockwise
+    outer: Sequence[LonLat]            # counter-clockwise, the first point not repeated
+    holes: Tuple[Sequence[LonLat], ...]      # clockwise
     size: float                        # square metres, without the holes
-    tags: Tags                         # all of them, for a finer choice than `kind`
+    tags: Tags                         # those of TAGS_READ, for a finer choice than `kind`
 
 
 class MapLine(NamedTuple):
     kind: str                          # rail, light_rail, subway, tram, river, stream
     name: Optional[str]
     tunnel: bool
-    points: Tuple[LonLat, ...]
+    points: Sequence[LonLat]
 
 
 class Ground(NamedTuple):
@@ -110,30 +119,147 @@ class MapInput:
 
 
 # ------------------------------------------------------------------ elements
-class _Elements:
-    """The elements by id. Where an object is in the answer twice, the two are put together."""
+# The tags that a rule reads, here and in the modules that get them from here; with those of the table of points of interest, all of an address,
+# and restrictions for certain hours. The others are dropped on reading. tests/test_osm_extract.py looks for keys that are missing.
+TAGS_READ = frozenset((
+    *AREA_KEYS, *CAR_KEYS, *HOURS, *LIMIT_KEYS, *RESTRICTION_KEYS, *CLOSED_DOWN, "admin_level", "area", "barrier", "basin", "bollard", "brand", "bridge",
+    "contact:phone", "entrance", "except", "foot", "highway", "historic", "junction", "location", "locked", "maxwidth", "maxwidth:physical", "name",
+    "oneway", "operator", "phone", "place", "population", "railway", "ref", "service", "shop", "tunnel", "type"))
 
-    def __init__(self, elements: Iterable[dict]):
+
+def _read_of(table: Optional[PoiTable]) -> Callable[[str], bool]:
+    """Whether a rule reads the tag with this key."""
+    rules = [rule for c in table.categories for rule in (*c.tags, *(() if isinstance(c.national, bool) else c.national))] if table else []
+    keys = TAGS_READ.union(*({rule.key, *(rule.with_ or ()), *(rule.unless or ())} for rule in rules))
+    return lambda key: key in keys or key.startswith("addr:") or key.endswith(":conditional")
+
+
+class _Positions(Mapping[int, LonLat]):
+    """node -> (lon, lat), in 24 bytes a node where a dict has 180. First `add` all nodes, then `close`."""
+
+    def __init__(self) -> None:
+        self.ids, self.lon, self.lat = array("q"), array("d"), array("d")
+
+    def add(self, node: int, lon: float, lat: float) -> None:
+        self.ids.append(node)
+        self.lon.append(lon)
+        self.lat.append(lat)
+
+    def close(self) -> None:
+        """In the order of the ids; of a node that came twice the first one stays."""
+        ids = self.ids
+        if not all(map(lt, ids, islice(ids, 1, None))):
+            order = sorted(range(len(ids)), key=ids.__getitem__)
+            order = [k for before, k in zip([None, *order], order) if before is None or ids[before] != ids[k]]
+            self.ids, self.lon, self.lat = (array(a.typecode, map(a.__getitem__, order)) for a in (ids, self.lon, self.lat))
+
+    def _index(self, node: int) -> int:
+        """-1 for a node that is not there."""
+        k = bisect_left(self.ids, node)
+        return k if k < len(self.ids) and self.ids[k] == node else -1
+
+    def __contains__(self, node: object) -> bool:
+        return self._index(node) >= 0
+
+    def __getitem__(self, node: int) -> LonLat:
+        k = self._index(node)
+        if k < 0:
+            raise KeyError(node)
+        return self.lon[k], self.lat[k]
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(self.ids)
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def line(self, nodes: Iterable[int]) -> Optional[List[LonLat]]:
+        """The positions of these nodes; None when one is missing. The nodes of a line often have ids that follow each other."""
+        ids, lon, lat, size, k, points = self.ids, self.lon, self.lat, len(self.ids), -1, []
+        for node in nodes:
+            k += 1
+            if k >= size or ids[k] != node:
+                k = bisect_left(ids, node)
+                if k == size or ids[k] != node:
+                    return None
+            points.append((lon[k], lat[k]))
+        return points
+
+
+class _Kept(dict):
+    """key -> whether it is kept, asked once for each."""
+
+    def __init__(self, read: Callable[[str], bool]):
+        self.read = read
+
+    def __missing__(self, key: str) -> bool:
+        self[key] = self.read(key)
+        return self[key]
+
+
+class _Elements:
+    """The elements by id. Where an object is in the answer twice, the two are put together. Of a node without tags only the position is kept."""
+
+    def __init__(self, elements: Iterable[dict], read: Callable[[str], bool]):
+        """`read` says which tags are kept, by the key."""
         self.by_type: Dict[str, Dict[int, dict]] = {"node": {}, "way": {}, "relation": {}}
+        self.at = _Positions()
+        share, kept = {}.setdefault, _Kept(read)
         for e in elements:
+            if e["type"] == "node":
+                self.at.add(e["id"], e["lon"], e["lat"])
+                if "tags" not in e:
+                    continue
             known = self.by_type.get(e["type"])
             if known is not None:
+                e = self._lean(e, share, kept)
                 known[e["id"]] = {**e, **known[e["id"]]} if e["id"] in known else e
         self.ways, self.relations = self.by_type["way"], self.by_type["relation"]
-        self.at: Dict[int, LonLat] = {i: (e["lon"], e["lat"]) for i, e in self.by_type["node"].items()}
+        self.at.close()
+        self._tagged: Optional[List[dict]] = None
+        give_back()
+
+    @staticmethod
+    def _lean(e: dict, share: Callable[[str, str], str], kept: Mapping[str, bool]) -> dict:
+        """What the rules read of an element, in a third of the memory: a text that many of them have is there once, and the nodes of a way
+        are an array."""
+        e = {key: e[key] for key in ("type", "id", "nodes", "tags", "members", "geometry", "center") if key in e}
+        e["type"] = share(e["type"], e["type"])
+        if e.get("nodes"):
+            e["nodes"] = array("q", e["nodes"])
+        if e.get("tags"):
+            e["tags"] = {share(key, key): share(value, value) for key, value in e["tags"].items() if kept[key]}
+        return e
 
     def __iter__(self):
-        """Nodes, ways, relations, each in the order of the ids."""
-        return (e for kind in ("node", "way", "relation") for _, e in sorted(self.by_type[kind].items()))
+        """Nodes, ways, relations that have tags, each in the order of the ids. Most nodes have none."""
+        if self._tagged is None:
+            self._tagged = [e for of_kind in (self.tagged_nodes, self.ways.values(), self.relations.values())
+                            for e in sorted((e for e in of_kind if e.get("tags")), key=lambda e: e["id"])]
+        return iter(self._tagged)
+
+    @cached_property
+    def tagged_nodes(self) -> List[dict]:
+        """The nodes that have tags, one in fifty, in the order of the answer."""
+        return [e for e in self.by_type["node"].values() if e.get("tags")]
+
+    def forget(self, wanted: Callable[[Tags], bool], kinds: Sequence[str] = ("node", "way")) -> None:
+        """Drop the nodes and ways that nobody asks for any more: all but those with `wanted` tags and the member ways of relations. The
+        positions stay."""
+        members = {m["ref"] for r in self.relations.values() for m in r.get("members", ()) if m["type"] == "way"}
+        for kind in kinds:
+            self.by_type[kind] = {i: e for i, e in self.by_type[kind].items() if (kind == "way" and i in members) or wanted(_tags(e))}
+        self.ways = self.by_type["way"]
+        self._tagged = None
+        self.__dict__.pop("tagged_nodes", None)
 
     def line(self, way: Optional[dict]) -> Optional[List[LonLat]]:
         """The points of a way or of a member with `geometry`; None when one is missing."""
         if way is None:
             return None
         if way.get("nodes"):
-            points = [self.at.get(n) for n in way["nodes"]]
-        else:
-            points = [p and (p["lon"], p["lat"]) for p in way.get("geometry", ())]
+            return self.at.line(way["nodes"])
+        points = [p and (p["lon"], p["lat"]) for p in way.get("geometry", ())]
         return points if points and None not in points else None
 
     def member_lines(self, relation: dict, inner: bool = False) -> List[Optional[List[LonLat]]]:
@@ -146,7 +272,7 @@ class _Elements:
         if e["type"] == "node":
             return self.at[e["id"]]
         label = next((m["ref"] for m in e.get("members", ()) if m["type"] == "node" and m.get("role") in ("label", "admin_centre")), None)
-        if label in self.at:
+        if label is not None and label in self.at:
             return self.at[label]
         if "center" in e:
             return e["center"]["lon"], e["center"]["lat"]
@@ -155,6 +281,17 @@ class _Elements:
             return None
         lon, lat = zip(*points)
         return (min(lon) + max(lon)) / 2, (min(lat) + max(lat)) / 2
+
+
+class _Wanted:
+    """Who asks for an object, by its tags. Members of relations are wanted whatever their tags are."""
+
+    def __init__(self, table: Optional[PoiTable]):
+        poi = may_be_poi(table) if table else lambda tags: False
+        self.for_pois = lambda tags: tags.get("highway") in ROADS or "entrance" in tags or poi(tags)        # footpaths are most of the highways
+        self.for_ground = lambda tags: (self.for_pois(tags) or tags.get("railway") in RAILWAYS or tags.get("waterway") in WATERWAYS
+                                        or area_kind(tags) is not None)
+        self.at_all = lambda tags: self.for_ground(tags) or any(key in tags for key in PLACED)
 
 
 def _tags(e: dict) -> Tags:
@@ -191,7 +328,7 @@ def _read_roads(data: _Elements, strays: Collection[int], tertiary: str, pedestr
         raise ValueError("there are no roads in the extract")
     lanes = {i: w for i, w in data.ways.items() if private_lane(_tags(w)) and data.line(w)}
     if lanes:                                                         # those that alone join a street to the rest are wanted
-        used = {r.way for r in _marked_roads(data, ways + list(lanes.values()), lanes, ALL)["graph"].roads if r.connector}
+        used = {r.way for r in _split_roads(data, ways + list(lanes.values()), lanes)[0] if r.connector}
         ways += [w for i, w in lanes.items() if i in used]
     on_foot = [w for w in data.ways.values() if _tags(w).get("highway") in WALKWAYS] if pedestrian else []
     squares = sum(_tags(w).get("area") == "yes" for w in on_foot)
@@ -202,15 +339,14 @@ def _read_roads(data: _Elements, strays: Collection[int], tertiary: str, pedestr
     return _marked_roads(data, ways, lanes, tertiary, walkways, notes)
 
 
-def _marked_roads(data: _Elements, ways: Sequence[dict], private: Collection[int], tertiary: str, walkways: Sequence[dict] = (),
-                  notes: Optional[Counter] = None) -> dict:
-    """The same, of these ways and `walkways`; the lanes of `private` become connectors only where no other lane joins a street."""
+def _split_roads(data: _Elements, ways: Sequence[dict], private: Collection[int]) -> Tuple[List[Road], dict, Dict[int, str], List[dict], Plane]:
+    """(the pieces of these ways with the connectors marked, the barriers on them, those that are not OPEN, all turn restrictions, the plane);
+    the lanes of `private` become connectors only where no other lane joins a street."""
     of_node: Dict[int, List[int]] = defaultdict(list)
     for w in ways:
         for n in set(w.get("nodes", ())):
             of_node[n].append(w["id"])
-    barriers = {n: (data.at[n], tags, of_node[n]) for n, e in data.by_type["node"].items()
-                for tags in [_tags(e)] if "barrier" in tags and n in of_node}
+    barriers = {n: (data.at[n], tags, of_node[n]) for e in data.tagged_nodes for n, tags in [(e["id"], _tags(e))] if "barrier" in tags and n in of_node}
     shut = {n: v for n, (_, tags, _) in barriers.items() for v in [verdict(tags)] if v != OPEN}
     restrictions = [r for r in data.relations.values() if _tags(r).get("type", "").startswith("restriction")]
     vias = {m["ref"] for r in restrictions for m in r.get("members", ()) if m["type"] == "node" and m.get("role") == "via"}
@@ -221,6 +357,13 @@ def _marked_roads(data: _Elements, ways: Sequence[dict], private: Collection[int
     roads = mark_connectors(roads, blocked, plane, avoid=private)
     if any(w["id"] in private for w in ways):
         roads = mark_connectors(roads, blocked, plane)
+    return roads, barriers, shut, restrictions, plane
+
+
+def _marked_roads(data: _Elements, ways: Sequence[dict], private: Collection[int], tertiary: str, walkways: Sequence[dict] = (),
+                  notes: Optional[Counter] = None) -> dict:
+    """The road part of MapInput, of these ways and `walkways`."""
+    roads, barriers, shut, restrictions, plane = _split_roads(data, ways, private)
     tags_of_way = {w["id"]: _tags(w) for w in ways}
     roads = mark_slips(mark_minor(roads, tertiary))
     roads = mark_restricted(roads, tags_of_way, shut)
@@ -251,9 +394,11 @@ def _read_areas(data: _Elements, plane: Plane, notes: Counter) -> Tuple[List[Are
         return signed_area([plane(p) for p in ring])
 
     def add(e: dict, kind: str, outer: Sequence[LonLat], holes: Sequence[Sequence[LonLat]]) -> None:
+        sizes = {id(ring): size(ring) for ring in (outer, *holes)}
+
         def turned(ring, sign):
-            return tuple(ring if size(ring) * sign > 0 else ring[::-1])
-        total = abs(size(outer)) - sum(abs(size(h)) for h in holes)
+            return Points(ring if sizes[id(ring)] * sign > 0 else ring[::-1])
+        total = abs(sizes[id(outer)]) - sum(abs(sizes[id(h)]) for h in holes)
         if total <= 0:                                                # a ring that crosses itself, or has holes larger than itself
             notes["areas left out, whose outline has no size"] += 1
         else:
@@ -276,10 +421,14 @@ def _read_areas(data: _Elements, plane: Plane, notes: Counter) -> Tuple[List[Are
         in_relation |= {m["ref"] for m in rel.get("members", ()) if m["type"] == "way" and m.get("role") != "inner"
                         and area_kind(_tags(data.ways.get(m["ref"], {}))) == kind}
         holes: Dict[int, List[List[LonLat]]] = defaultdict(list)
+        outlines = [Outline([outer]) for outer in rings[False]] if rings[True] else []
         for ring in rings[True]:
             # a hole can touch the outer ring: most of its corners and of the middles of its sides count
             points = [*ring, *(((a[0] + b[0]) / 2, (a[1] + b[1]) / 2) for a, b in zip(ring, [*ring[1:], ring[0]]))]
-            around = [i for i, outer in enumerate(rings[False]) if 2 * sum(inside(p, [outer]) for p in points) >= len(points)]
+            xs, ys = zip(*ring)
+            west, south, east, north = min(xs), min(ys), max(xs), max(ys)
+            near = [(i, o) for i, o in enumerate(outlines) if o.box[0] <= east and west <= o.box[2] and o.box[1] <= north and south <= o.box[3]]
+            around = [i for i, o in near if 2 * sum(map(o.holds, points)) >= len(points)]
             if around:
                 holes[min(around, key=lambda i: abs(size(rings[False][i])))].append(ring)
             else:
@@ -324,7 +473,7 @@ def _read_lines(data: _Elements) -> List[MapLine]:
                 k = follows[points[-1]]
                 done.add(k)
                 points += lines[k][1:]
-            out.append(MapLine(kind, name, tunnel, tuple(points)))
+            out.append(MapLine(kind, name, tunnel, Points(points)))
     return out
 
 
@@ -385,43 +534,65 @@ def _read_addresses(data: _Elements, plane: Plane, notes: Counter) -> Tuple[List
 # ------------------------------------------------------------------ points of interest
 def _read_pois(data: _Elements, roads: Sequence[Road], places: Sequence[PlacePoint], table: PoiTable, plane: Plane,
                strays: Collection[int]) -> PoisFound:
-    objects = []
-    for e in data:
-        position = data.position(e) if poi_categories(_tags(e), table) else None
-        if position is None:
-            continue
-        ways = [e] if e["type"] == "way" else [data.ways.get(m["ref"], m) for m in e.get("members", ())
-                                               if m["type"] == "way" and m.get("role") != "inner"]
-        lines = [(line, way.get("nodes", ())) for way in ways for line in [data.line(way)] if line]
-        objects.append(PoiObject(_osm(e), _tags(e), position, tuple(lines)))
+    def objects() -> Iterator[PoiObject]:                             # one at a time: `find_pois` keeps what it needs of them
+        for e in data:
+            position = data.position(e) if poi_categories(_tags(e), table) else None
+            if position is None:
+                continue
+            ways = [e] if e["type"] == "way" else [data.ways.get(m["ref"], m) for m in e.get("members", ())
+                                                   if m["type"] == "way" and m.get("role") != "inner"]
+            lines = [(line, way.get("nodes", ())) for way in ways for line in [data.line(way)] if line]
+            yield PoiObject(_osm(e), _tags(e), position, tuple(lines))
+
     ways = {i: w["nodes"] for i, w in data.ways.items() if w.get("nodes") and i not in strays
             and _tags(w).get("highway") in CLASSES and _tags(w).get("area") != "yes"}
     ways.update((r.way, data.ways[r.way]["nodes"]) for r in roads if r.on_foot)
-    doors = {i for i, e in data.by_type["node"].items() if _tags(e).get("entrance") == "main"}
-    return find_pois(objects, roads, ways, data.at, doors, places, table, plane)
+    doors = {e["id"] for e in data.tagged_nodes if _tags(e).get("entrance") == "main"}
+    return find_pois(objects(), roads, ways, data.at, doors, places, table, plane)
 
 
 # ------------------------------------------------------------------ all of it
-def read_extract(elements: Iterable[dict], poi_table: Optional[PoiTable] = None, tertiary: str = ALL, pedestrian: bool = True) -> MapInput:
+def read_extract(elements: Iterable[dict], poi_table: Optional[PoiTable] = None, tertiary: str = ALL, pedestrian: bool = True,
+                 jobs: int = 1) -> MapInput:
     """The `elements` of an Overpass answer, in any order, as the input of the map. It has points of interest only when `poi_table`
     says which; then roads far away that only came with one of these are left out, and counted in `notes`. `tertiary` is the rule
-    for the tertiary roads, one of `rules.TERTIARY_RULES`. Without `pedestrian` the map has no pedestrian streets."""
-    data = _Elements(elements)
+    for the tertiary roads, one of `rules.TERTIARY_RULES`. Without `pedestrian` the map has no pedestrian streets. With `jobs` above 1 the towns
+    of the roads are searched in a process of its own."""
+    stage("elements by id")
+    data = _Elements(elements, _read_of(poi_table))
     notes: Counter = Counter()
+    broken = sum(data.line(w) is None for w in data.ways.values())
+    wanted = _Wanted(poi_table)
+    data.forget(wanted.at_all, ("way",))
     strays = _strays(data, poi_table) if poi_table else set()
+    stage("roads, barriers, turn restrictions")
     roads = _read_roads(data, strays, tertiary, pedestrian, notes)
     graph: RoadGraph = roads.pop("graph")
     plane = Plane(graph.roads[0].points[0][1])
+    stage("places and addresses")
     places, boundaries = _read_places(data)
     addresses, cities = _read_addresses(data, plane, notes)
+    data.forget(wanted.for_ground)
+    stage("towns of the roads")
     mapped = [i for i, r in enumerate(graph.roads) if r.on_map]
-    filed = dict(zip(mapped, file_roads([graph.roads[i] for i in mapped], Gazetteer(places, boundaries, cities, plane))))
+    file = lambda: file_roads([graph.roads[i] for i in mapped], Gazetteer(places, boundaries, cities, plane))
+    filing = Aside(file) if jobs > 1 and can_share() else None
+    try:
+        filed = None if filing else file()
+        stage("areas")
+        areas, faults = _read_areas(data, plane, notes)
+        lines = _read_lines(data)
+        filed = dict(zip(mapped, filing.result() if filing else filed))
+    finally:
+        if filing:
+            filing.stop()
     if any(filed.values()):
         graph = RoadGraph(tuple(replace(r, filed=filed.get(i)) for i, r in enumerate(graph.roads)))
-    areas, faults = _read_areas(data, plane, notes)
+    stage("points of interest")
+    data.forget(wanted.for_pois)
     pois = _read_pois(data, graph.roads, places, poi_table, plane, strays) if poi_table else PoisFound()
-    notes["ways without all nodes"] = sum(data.line(w) is None for w in data.ways.values())
+    notes["ways without all nodes"] = broken
     notes["roads far from all others left out, that only came as parts of a point of interest or a historic route"] = len(strays)
     return MapInput(graph=graph, **roads, addresses=tuple(addresses), places=tuple(places), centres=centres(places),
-                    ground=Ground(tuple(areas), tuple(_read_lines(data)), tuple(faults)), pois=pois,
+                    ground=Ground(tuple(areas), tuple(lines), tuple(faults)), pois=pois,
                     notes=dict(+notes))

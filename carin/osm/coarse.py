@@ -369,17 +369,28 @@ def link_coarse(coarse: Coarse, coarse_ids: Mapping[Key, int], tiles: Mapping[Ke
             raise ValueError(f"coarse tile {key}: {broken[0]}")
         for below in t.below:
             _set_word(tiles[below], PARENT, coarse_ids[key])
+    squares: Dict[Key, List[Point]] = defaultdict(list)                  # the nodes of the level by street tile
+    for u, v in coarse.nodes:
+        squares[u // grid.steps[0], v // grid.steps[1]].append((u, v))
     for key, street in tiles.items():
-        _set_word(street, COARSE_AWAY, _away(key, coarse.nodes, grid))
+        _set_word(street, COARSE_AWAY, _away(key, squares, grid))
 
 
 def _set_word(street: StreetTile, at: int, value: int) -> None:
     street.tile.prolog = street.tile.prolog[:at] + struct.pack(">I", value) + street.tile.prolog[at + 4:]
 
 
-def _away(key: Key, nodes: Iterable[Point], grid: TileGrid) -> int:
-    """Metres from the corner of a street tile that is farthest from the level to the nearest node of it, by the length of a degree at the tile.
-    On the GB CD the value is near this one, how it is made exactly is not known."""
+def _away(key: Key, nodes: Mapping[Key, Sequence[Point]], grid: TileGrid) -> int:
+    """Metres from the corner of a street tile that is farthest from the level to the nearest node of it, by the length of a degree at the tile;
+    `nodes` by street tile. On the GB CD the value is near this one, how it is made exactly is not known."""
     (w, h), (east, north) = grid.steps, step_metres(grid, key[1])
-    return max(1, round(max(min(math.hypot((x - u) * east, (y - v) * north) for u, v in nodes)
-                            for x in (key[0] * w, key[0] * w + w) for y in (key[1] * h, key[1] * h + h))))
+
+    def nearest(x: int, y: int) -> float:
+        i, j, best, r = x // w, y // h, math.inf, 0
+        while best > (r - 1) * min(w * east, h * north) - 1:             # all nodes nearer than that are in the squares looked at
+            ring = [(a, b) for a in range(i - r, i + r + 1) for b in (range(j - r, j + r + 1) if abs(a - i) == r else (j - r, j + r))]
+            best = min([best, *(math.hypot((x - u) * east, (y - v) * north) for square in ring for u, v in nodes.get(square, ()))])
+            r += 1
+        return best
+
+    return max(1, round(max(nearest(x, y) for x in (key[0] * w, key[0] * w + w) for y in (key[1] * h, key[1] * h + h))))

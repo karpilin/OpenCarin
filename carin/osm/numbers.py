@@ -17,7 +17,7 @@ import re
 import unicodedata
 from collections import Counter, defaultdict
 from statistics import median
-from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 from .graph import LonLat, Plane, Road
 
@@ -100,7 +100,9 @@ def interpolated(osm: str, rule: str, first: Address, last: Address, points: Seq
 
 def spelling(name: str) -> str:
     """A street name for comparing: letters and digits only, without case and accents."""
-    return "".join(c for c in unicodedata.normalize("NFKD", name).lower() if c.isalnum())
+    if not name.isascii():
+        name = unicodedata.normalize("NFKD", name)
+    return "".join(filter(str.isalnum, name.lower()))
 
 
 # ------------------------------------------------------------------ on the streets
@@ -111,7 +113,8 @@ def nearest_on(p: XY, points: Sequence[XY]) -> Tuple[float, float, bool]:
         dx, dy, px, py = x1 - x0, y1 - y0, p[0] - x0, p[1] - y0
         n = math.hypot(dx, dy)
         if n:
-            t = min(1.0, max(0.0, (px * dx + py * dy) / (n * n)))
+            t = (px * dx + py * dy) / (n * n)
+            t = t if 0.0 < t < 1.0 else 1.0 if t >= 1.0 else 0.0
             d = math.hypot(px - t * dx, py - t * dy)
             if d < best[0] - 1e-9:
                 best = d, at + t * n, dx * py - dy * px
@@ -123,9 +126,15 @@ def without_strays(points: Sequence[Tuple[XY, Address]]) -> List[Tuple[XY, Addre
     """The addresses of one street without those whose number is far from the numbers of their neighbours of the same parity:
     slips of the mapper, which would stretch the range of a segment."""
     keep = []
+    side = STRAY_REACH + 1                                            # of a square: no neighbour is farther away than the next one
+    squares: Dict[Tuple[float, float, int], List[Tuple[XY, Address]]] = defaultdict(list)
+    for q, b in points:
+        squares[q[0] // side, q[1] // side, b.number % 2].append((q, b))
     for p, a in points:
-        near = sorted((math.dist(p, q), b.number) for q, b in points if b is not a and (a.number - b.number) % 2 == 0)
-        numbers = [n for d, n in near[:STRAY_NEIGHBOURS] if d <= STRAY_REACH]
+        i, j, parity = p[0] // side, p[1] // side, a.number % 2
+        near = sorted([(d, b.number) for x in (i - 1, i, i + 1) for y in (j - 1, j, j + 1) for q, b in squares.get((x, y, parity), ())
+                       if b is not a for d in [math.dist(p, q)] if d <= STRAY_REACH])
+        numbers = [n for _, n in near[:STRAY_NEIGHBOURS]]
         if len(numbers) >= 3:
             middle = median(numbers)
             if abs(a.number - middle) > 3 * median(abs(n - middle) for n in numbers) + 20:
@@ -139,31 +148,78 @@ def road_lines(roads: Iterable[Road], plane: Plane) -> List[Tuple[Optional[str],
     return [(r.name if r.on_map and not r.roundabout else None, [plane(p) for p in r.points]) for r in roads]
 
 
-def locate(addresses: Iterable[Address], lines: Sequence[Tuple[Optional[str], Sequence[XY]]], to_plane: Callable[[LonLat], XY],
+class Houses:
+    """The addresses of a map by street, on the plane of its lines, for more than one call of `locate`."""
+
+    def __init__(self, addresses: Iterable[Address], to_plane: Callable[[LonLat], XY]):
+        self.streets: Dict[str, List[Tuple[XY, Address]]] = defaultdict(list)
+        spelled: Dict[str, str] = {}
+        for a in addresses:
+            name = spelled.get(a.street)
+            if name is None:
+                name = spelled[a.street] = spelling(a.street)
+            self.streets[name].append((to_plane((a.lon, a.lat)), a))
+        self._kept: Dict[str, List[Tuple[XY, Address]]] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self.streets)
+
+    def kept(self, name: str) -> List[Tuple[XY, Address]]:
+        """Those of a street, `without_strays`."""
+        if name not in self._kept:
+            self._kept[name] = without_strays(self.streets[name])
+        return self._kept[name]
+
+
+class _Lines:
+    """The lines of one street, in order, by the squares from which they can be reached."""
+    SIDE = 500.0
+    FEW = 12                           # so many are looked at one by one
+
+    def __init__(self) -> None:
+        self.all: List[Tuple[int, Sequence[XY], Tuple[float, float, float, float]]] = []
+        self.at: Dict[Tuple[int, int], list] = {}
+
+    def near(self, p: XY, reach: float) -> Sequence[Tuple[int, Sequence[XY], Tuple[float, float, float, float]]]:
+        """All those whose box is at most so far away, and some others."""
+        if len(self.all) <= self.FEW:
+            return self.all
+        if not self.at:
+            self.at = defaultdict(list)
+            for line in self.all:
+                x0, y0, x1, y1 = line[2]
+                for x in range(int((x0 - reach - 1) // self.SIDE), int((x1 + reach + 1) // self.SIDE) + 1):
+                    for y in range(int((y0 - reach - 1) // self.SIDE), int((y1 + reach + 1) // self.SIDE) + 1):
+                        self.at[x, y].append(line)
+        return self.at.get((int(p[0] // self.SIDE), int(p[1] // self.SIDE)), ())
+
+
+def locate(addresses: Union[Houses, Iterable[Address]], lines: Sequence[Tuple[Optional[str], Sequence[XY]]], to_plane: Callable[[LonLat], XY],
            reach: float = REACH) -> Tuple[List[Located], Counter]:
     """Every address on the nearest line of its street, and how many were not used and why.
 
     `lines` are (street name, points in metres), and `to_plane` puts (lon, lat) on the same plane; a line without a name takes
-    no address."""
-    by_name: Dict[str, List[Tuple[int, Sequence[XY], Tuple[float, float, float, float]]]] = defaultdict(list)
+    no address. `Houses` made with the same `to_plane` can stand for the addresses."""
+    houses = addresses if isinstance(addresses, Houses) else Houses(addresses, to_plane)
+    by_name: Dict[str, _Lines] = defaultdict(_Lines)
+    of_street: Dict[str, _Lines] = {}                                 # the same by the name as it is written
     for i, (name, points) in enumerate(lines):
         if name:
+            if name not in of_street:
+                of_street[name] = by_name[spelling(name)]
             xs, ys = zip(*points)
-            by_name[spelling(name)].append((i, points, (min(xs), min(ys), max(xs), max(ys))))
-    streets: Dict[str, List[Tuple[XY, Address]]] = defaultdict(list)
-    for a in addresses:
-        streets[spelling(a.street)].append((to_plane((a.lon, a.lat)), a))
+            of_street[name].all.append((i, points, (min(xs), min(ys), max(xs), max(ys))))
     notes: Counter = Counter()
     located = []
-    for name, points in sorted(streets.items()):
+    for name, points in sorted(houses.streets.items()):
         if name not in by_name:
             notes["street not on the map"] += len(points)
             continue
-        kept = without_strays(points)
+        kept = houses.kept(name)
         notes["number far from its neighbours"] += len(points) - len(kept)
         for p, a in kept:
             best: Optional[Tuple[float, float, bool, int]] = None
-            for i, line, (x0, y0, x1, y1) in by_name[name]:
+            for i, line, (x0, y0, x1, y1) in by_name[name].near(p, reach):
                 limit = best[0] if best else reach
                 if max(x0 - p[0], p[0] - x1, y0 - p[1], p[1] - y1) > limit:
                     continue

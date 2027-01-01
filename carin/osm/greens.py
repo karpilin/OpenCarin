@@ -32,7 +32,7 @@ from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
 from .graph import Joined, Tags
-from .shapes import closed, parts, plain
+from .shapes import Large, closed, parts, plain
 
 PUBLIC = (("leisure", "park"), ("leisure", "common"), ("landuse", "village_green"))
 WITH_A_NAME = (("leisure", "garden"), ("landuse", "grass"))           # green only with a name, and then public
@@ -131,7 +131,7 @@ def join_nameless(greens: Sequence[Patch], gap: float = GAP) -> List[Tuple[Patch
 
 
 def _candidates(greens: Sequence[Patch], around: Around, limits: Limits, meadows: bool, left_out: Counter) -> List[Patch]:
-    schools = STRtree(around.schools)
+    schools, motorways = STRtree(around.schools), Large(around.motorways)
     out = []
     for g in greens:
         named = bool(g.tags.get("name"))
@@ -144,7 +144,7 @@ def _candidates(greens: Sequence[Patch], around: Around, limits: Limits, meadows
         elif is_a(g.tags, WITH_A_NAME) and _covered(g.shape, around.schools, schools):
             reason = "on the land of a school"
         elif not (limits.verges or named or is_a(g.tags, PUBLIC) or g.shape.area >= ALWAYS) and (
-                around.motorways.intersection(g.shape).area > g.shape.area / 2):
+                motorways.has_most(g.shape)):
             reason = "a wood or meadow beside a motorway"
         else:
             out.append(g)
@@ -193,7 +193,7 @@ def choose_greens(greens: Sequence[Patch], around: Around, limits: Limits = LIMI
     stay = _must_stay(pieces, large, limits)
     tree, sites = STRtree([g.shape for g in pieces]), STRtree(around.sites)
     small = [i for i in around.islands if i.area < ISLAND]
-    islands = STRtree(small)
+    islands, town = STRtree(small), Large(around.town)
     kept: Set[int] = set()
     for i, g in enumerate(pieces):
         size, public, reason = g.shape.area, _public(g), None
@@ -202,7 +202,7 @@ def choose_greens(greens: Sequence[Patch], around: Around, limits: Limits = LIMI
         elif size < ALWAYS and i not in stay:
             in_site = _covered(g.shape, around.sites, sites)
             ring = g.shape.buffer(EDGE_OF_TOWN).difference(g.shape)
-            in_town = around.town.intersection(ring).area > ring.area / 2
+            in_town = town.has_most(ring)
             least = limits.grass if is_a(g.tags, WITH_A_NAME[1:]) else limits.public if public else limits.wood_in_town if in_town else limits.wood
             apart = 0 if in_site else min(0.1, limits.apart) if public else limits.apart
             if size < least:

@@ -25,9 +25,10 @@ import math
 import struct
 import unicodedata
 from collections import Counter, defaultdict
+from contextlib import closing
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 from carin.parser.cf1.tile00 import Node, Seg, Tile00
 from carin.parser.geometry import VERTEX_SHIFT
@@ -36,9 +37,11 @@ from carin.serializer.scale_layer import MAIN_ROAD, ROAD, Box, Line, clip_line
 from carin.serializer.search import sort_key
 
 from .graph import BETWEEN, OFF, ON, WALKWAYS, Filed, Joined, LonLat, Plane, Road, RoadGraph
+from .jobs import shared_out
 from .names import road_numbers
-from .numbers import NO_NUMBERS, Address, Numbers, locate, nearest_on, number_ranges
+from .numbers import NO_NUMBERS, Address, Houses, Numbers, locate, nearest_on, number_ranges
 from .thin import RING_TOLERANCE, ROAD_TOLERANCE, Whole, thinned
+from .timing import stage
 
 STEP = 1 << VERTEX_SHIFT           # CARIN units per grid step
 MAX_SHAPE = 253                    # shape points of one segment (OpenLion's limit; 80 is the most in a sample of a GB CD)
@@ -157,6 +160,8 @@ STROKES = str.maketrans("\u0142\u0111\u0127\u0167\u0131", "ldhti")            # 
 def disc_text(text: str) -> str:
     """A name as the disc stores it: lower case Latin-1, single blanks. Curly quotes and long dashes become plain ones; other
     letters lose their accents, or become '?'. Nothing is left of a name in another script, else all of them would be '??'."""
+    if text.isascii():                                         # most names: nothing to take apart
+        return " ".join(text.lower().replace("\0", "").split())
     out = []
     for ch in text.lower().translate(PUNCTUATION).translate(STROKES):
         if ord(ch) > 0xFF:
@@ -369,18 +374,24 @@ def cut_roads(graph: RoadGraph, grid: TileGrid, *, shared_cuts: bool = False) ->
 LONGEST_NUMBERED = 100.0           # metres of a segment with house numbers
 
 
-def _found_numbers(tiles: Mapping[Key, Sequence[Piece]], addresses: Sequence[Address], grid: TileGrid) -> Dict[Tuple[Key, int], Numbers]:
-    """The numbers of the pieces that have any, by tile and index of the piece."""
+def houses_on(addresses: Sequence[Address], grid: TileGrid) -> Houses:
+    """The addresses in metres from the corner of the grid. They are the same for all grids over one root square, whatever the size of the tiles."""
     east, north = step_metres(grid)
-    where = [(key, i) for key, pieces in tiles.items() for i in range(len(pieces))]
-    lines = [(None if p.road.roundabout else p.road.name, [(u * east, v * north) for u, v in p.points])
-             for pieces in tiles.values() for p in pieces]
 
     def to_plane(lonlat: LonLat) -> Tuple[float, float]:
         x, y = to_carin(*lonlat)
         return (x - grid.x0) / STEP * east, (y - grid.y0) / STEP * north
 
-    located, _ = locate(addresses, lines, to_plane)
+    return Houses(addresses, to_plane)
+
+
+def _found_numbers(tiles: Mapping[Key, Sequence[Piece]], houses: Houses, grid: TileGrid) -> Dict[Tuple[Key, int], Numbers]:
+    """The numbers of the pieces that have any, by tile and index of the piece."""
+    east, north = step_metres(grid)
+    where = [(key, i) for key, pieces in tiles.items() for i in range(len(pieces))]
+    lines = [(None if p.road.roundabout else p.road.name, [(u * east, v * north) for u, v in p.points])
+             for pieces in tiles.values() for p in pieces]
+    located, _ = locate(houses, lines, None)
     return {where[line]: numbers for line, numbers in number_ranges(located).items()}
 
 
@@ -409,17 +420,19 @@ def _in_parts(piece: Piece, longest: float, grid: TileGrid, row: int, taken: Set
     return [piece._replace(points=tuple(run)) for run in runs]
 
 
-def number_pieces(tiles: Dict[Key, List[Piece]], addresses: Sequence[Address], grid: TileGrid,
+def number_pieces(tiles: Dict[Key, List[Piece]], addresses: Union[Houses, Sequence[Address]], grid: TileGrid,
                   longest: float = LONGEST_NUMBERED) -> Dict[Key, List[Piece]]:
-    """The pieces with the house numbers of `addresses`, those with houses along them cut to at most `longest` metres."""
-    numbered = _found_numbers(tiles, addresses, grid)
+    """The pieces with the house numbers of `addresses`, those with houses along them cut to at most `longest` metres.
+    `houses_on` can have made the addresses ready for the grid."""
+    houses = addresses if isinstance(addresses, Houses) else houses_on(addresses, grid)
+    numbered = _found_numbers(tiles, houses, grid)
     if not numbered:
         return tiles
     taken = {end for pieces in tiles.values() for p in pieces for end in (p.points[0], p.points[-1])}
     tiles = {key: [part for i, p in enumerate(pieces)
                    for part in (_in_parts(p, longest, grid, key[1], taken) if (key, i) in numbered else [p])]
              for key, pieces in tiles.items()}
-    numbered = _found_numbers(tiles, addresses, grid)
+    numbered = _found_numbers(tiles, houses, grid)
     return {key: [p._replace(numbers=numbered.get((key, i), p.numbers)) for i, p in enumerate(pieces)]
             for key, pieces in tiles.items()}
 
@@ -590,9 +603,10 @@ def _segment(piece: Piece, drawn: Sequence[Point], nodes: Dict[Point, Node], nam
 
 def separate_bearings(t: Tile00) -> None:
     """Move a bearing byte by a step or more where two segments leave a node with the same one."""
+    members = t.all_members()                                     # the bearings of a node are those of its own ends: no other node changes them
     for node in t.nodes5 + t.nodes6:
         used = set()
-        for bearing, _, end, seg in t.members(node):
+        for bearing, _, end, seg in members.get(id(node), ()):
             while bearing in used:
                 bearing = (bearing + 1) % 256
             used.add(bearing)
@@ -664,9 +678,10 @@ def _street_tile(key: Key, pieces: Sequence[Piece], present: AbstractSet[Key], g
 
 
 def build_street_tiles(graph: RoadGraph, grid: TileGrid, table: dict, place: Place, *, words: bytes = b"",
-                       sector: int = 2048, box: Optional[Box] = None, addresses: Sequence[Address] = (),
+                       sector: int = 2048, box: Optional[Box] = None, addresses: Union[Houses, Sequence[Address]] = (),
                        longest_numbered: float = LONGEST_NUMBERED, road_tolerance: float = ROAD_TOLERANCE,
-                       beside: Optional[Mapping[tuple, Sequence[Point]]] = None, shared_cuts: bool = False) -> Dict[Key, StreetTile]:
+                       beside: Optional[Mapping[tuple, Sequence[Point]]] = None, jobs: int = 1,
+                       shared_cuts: bool = False) -> Dict[Key, StreetTile]:
     """The street tiles of `graph` inside `grid`, by tile, without the links between them.
 
     `table` is the disc's RECORD_SIZE_TABLE, `words` the header bytes +0x54 on that every tile gets. With `box` (CARIN units)
@@ -676,18 +691,36 @@ def build_street_tiles(graph: RoadGraph, grid: TileGrid, table: dict, place: Pla
 
     The segments get only the shape points that keep their lines within `road_tolerance` metres of the full ones, roundabouts within
     RING_TOLERANCE (`thin.py`); with 0 they get all. `beside` are points in steps from the corner of the grid by `Road.key`: points of
-    interest, that have to stay on their side of that road. `shared_cuts`: see `cut_roads`.
+    interest, that have to stay on their side of that road. `jobs` processes share the thinning. `shared_cuts`: see `cut_roads`.
     """
     def wanted(key):
         x0, y0, x1, y1 = grid.box(key)
         return key in grid and (box is None or (x0 < box[2] and box[0] < x1 and y0 < box[3] and box[1] < y1))
 
+    stage("roads cut at the edges of the tiles")
     cut = cut_roads(graph, grid, shared_cuts=shared_cuts)
+    fullest_first = grid.smaller() is not None                # the caller has another try: say soon that it is needed
+    if fullest_first:
+        for key, found in cut.items():
+            if wanted(key) and _least_size(found, table) > MAX_TILE:
+                raise TileTooLarge(f"tile {key} with {len(found)} segments needs at least {_least_size(found, table)} bytes; "
+                                   f"offsets in a tile end at {MAX_TILE}")
     if addresses:
+        stage("house numbers at the roads")
         cut = number_pieces(cut, addresses, grid, longest_numbered)
     pieces = {key: found for key, found in sorted(cut.items()) if found and wanted(key)}
-    return {key: _street_tile(key, found, pieces.keys(), grid, table, words, place, sector, _drawn(found, grid, key[1], road_tolerance, beside or {}))
-            for key, found in pieces.items()}
+    stage("street tiles, points thinned")
+    order = sorted(pieces, key=lambda key: -len(pieces[key])) if fullest_first else pieces
+    order = list(order)
+    with closing(shared_out(lambda key: _drawn(pieces[key], grid, key[1], road_tolerance, beside or {}), order, jobs)) as lines:
+        tiles = {key: _street_tile(key, pieces[key], pieces.keys(), grid, table, words, place, sector, drawn) for key, drawn in zip(order, lines)}
+    return {key: tiles[key] for key in pieces}
+
+
+def _least_size(pieces: Sequence[Piece], table: dict) -> int:
+    """Bytes that the tile of these pieces needs at least, also when house numbers cut them further: a record for every segment and node."""
+    size = Tile00.record_sizes(table)
+    return size[4] * len(pieces) + min(size[5], size[6]) * len({end for p in pieces for end in (p.points[0], p.points[-1])})
 
 
 def link_street_tiles(tiles: Dict[Key, StreetTile], block_ids: Dict[Key, int], grid: TileGrid) -> None:
@@ -767,22 +800,22 @@ OFF_MAIN = 300                     # metres: a main road this much farther from 
 
 
 def centre_street(tiles: Dict[Key, StreetTile], grid: TileGrid, x: int, y: int,
-                  wanted: Callable[[Label], bool] = lambda label: True) -> Tuple[Key, int]:
-    """(tile, offset of the segment) of the centre of a town: of the named roads with a `wanted` label the one nearest to a
-    position in CARIN units, where a road that is no main road counts as OFF_MAIN farther away. A road without a name is taken
+                  wanted: Callable[[Label], bool] = lambda label: True, among: Optional[Iterable[Tuple[Key, int]]] = None) -> Tuple[Key, int]:
+    """(tile, offset of the segment) of the centre of a town: of the named roads with a `wanted` label, `among` these segments (tile, index) when they
+    are given, the one nearest to a position in CARIN units, where a road that is no main road counts as OFF_MAIN farther away. A road without a name is taken
     only when there is no other, and a pedestrian street only when there is nothing else, as on Sark: on CD 21462 26 of 35,576
     centres lie on one. Distances are measured to the points of a road."""
     best = None
-    for key, street in tiles.items():
+    for key, i in ((key, i) for key, street in tiles.items() for i in range(len(street.labels))) if among is None else among:
+        street, (x0, y0) = tiles[key], grid.box(key)[:2]
+        if not wanted(street.labels[i]):
+            continue
         east, north = step_metres(grid, key[1])
-        x0, y0 = grid.box(key)[:2]
-        for i, (points, label) in enumerate(zip(street.lines, street.labels)):
-            if not wanted(label):
-                continue
-            away = min(math.hypot((u - (x - x0) / STEP) * east, (v - (y - y0) / STEP) * north) for u, v in points)
-            road = street.roads[i]
-            rank = road.on_foot, not label.name, away + OFF_MAIN * (attributes(road).road_class > MAIN_CLASS), key, i
-            best = min(best, rank) if best else rank
+        px, py = (x - x0) / STEP, (y - y0) / STEP
+        away = min([math.hypot((u - px) * east, (v - py) * north) for u, v in street.lines[i]])
+        road = street.roads[i]
+        rank = road.on_foot, not street.labels[i].name, away + OFF_MAIN * (attributes(road).road_class > MAIN_CLASS), key, i
+        best = min(best, rank) if best else rank
     if best is None:
         raise ValueError("no road has the label asked for")
     *_, key, i = best

@@ -3,6 +3,7 @@ constants (no disc)."""
 import argparse
 import importlib.util
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -10,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from carin.osm.extract import read_extract
+from carin.osm.jobs import Aside, can_share, shared_out
 from carin.osm.pois import read_poi_table
 from tests.osm_fixture import NODES, elements, lonlat
 from tests.poi_fixture import with_poi_blocks
@@ -261,3 +263,24 @@ def test_the_query_has_only_the_two_placeholders():
     query = "\n".join(line for line in BOX_QUERY.read_text(encoding="utf-8").splitlines() if not line.startswith("//"))
     query = query.replace("{{box}}", "").replace("{{placebox}}", "")
     assert "{{" not in query and query.count("(") == query.count(")") and "out body" in query
+
+
+@pytest.mark.skipif(not can_share(), reason="processes are not shared out here")
+def test_several_processes_build_the_same_image(extract, tmp_path, monkeypatch, capsys):
+    pytest.importorskip("shapely")
+    images = []
+    for jobs in "1", "2", "5":
+        assert run(tmp_path, monkeypatch, capsys, extract, "--without", "pois", "--jobs", jobs)[0] == 0
+        images.append((tmp_path / "o" / "map.iso").read_bytes())
+    assert images[0] == images[1] == images[2]
+
+
+@pytest.mark.skipif(not can_share(), reason="processes are not shared out here")
+def test_work_that_is_shared_out():
+    assert list(shared_out(lambda x: x * x, range(9), 4)) == [x * x for x in range(9)]
+    with pytest.raises(ZeroDivisionError):
+        list(shared_out(lambda x: 1 // x, [1, 2, 0, 3], 2))
+    beside = Aside(lambda: {"a": 1})
+    assert beside.result() == beside.result() == {"a": 1}
+    with pytest.raises(RuntimeError, match="exit code 3"):
+        Aside(lambda: os._exit(3)).result()

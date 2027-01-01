@@ -1,12 +1,13 @@
 """Work on outlines, for the ground of the map: polygons in, a polygon or several as one shape out. Needs shapely."""
 from __future__ import annotations
 
-from typing import List, Sequence
+from typing import Iterator, List, Optional, Sequence
 
-from shapely import make_valid
-from shapely.geometry import MultiPolygon, Polygon
+from shapely import get_num_coordinates, make_valid, prepare
+from shapely.geometry import MultiPolygon, Polygon, box as rectangle
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
+from shapely.strtree import STRtree
 
 MITRE = 2                              # longest corner of a grown outline, in widths
 
@@ -20,6 +21,47 @@ def parts(shape: BaseGeometry, kind: str = "Polygon") -> List[BaseGeometry]:
 
 def together(polygons: Sequence[BaseGeometry]) -> BaseGeometry:
     return Polygon() if not polygons else polygons[0] if len(polygons) == 1 else MultiPolygon(polygons)
+
+
+class Large:
+    """A large shape that is asked about many small ones, in a few microseconds where it holds all or nothing of them."""
+
+    def __init__(self, shape: BaseGeometry):
+        self.shape = shape
+        self._tree: Optional[STRtree] = None
+        prepare(shape)
+
+    def part(self, of: BaseGeometry) -> BaseGeometry:
+        """What lies in it of an area or a line; for what it holds whole that itself, which has the same size."""
+        return Polygon() if not self.shape.intersects(of) else of if self.shape.contains_properly(of) else self.shape.intersection(of)
+
+
+    def has_most(self, of: BaseGeometry) -> bool:
+        """Whether more than half of an area lies in it. That is added up over pieces of the large shape; where rounding could decide, the whole
+        shape does."""
+        if not self.shape.intersects(of):
+            return False
+        if self.shape.contains_properly(of):
+            return True
+        if self._tree is None:
+            self._tree = STRtree(list(_pieces(self.shape)))
+        half = of.area / 2
+        inside = sum(self._tree.geometries[i].intersection(of).area for i in self._tree.query(of))
+        return inside > half if abs(inside - half) > 1e-6 * half else self.shape.intersection(of).area > half
+
+
+def _pieces(shape: BaseGeometry, most: int = 500) -> Iterator[BaseGeometry]:
+    """The polygons of a shape cut into pieces of at most so many corners."""
+    todo = parts(shape)
+    while todo:
+        p = todo.pop()
+        if get_num_coordinates(p) <= most:
+            yield p
+            continue
+        x0, y0, x1, y1 = p.bounds
+        x, y = (x0 + x1) / 2, (y0 + y1) / 2
+        halves = ((x0, y0, x, y1), (x, y0, x1, y1)) if x1 - x0 > y1 - y0 else ((x0, y0, x1, y), (x0, y, x1, y1))
+        todo += [part for half in halves for part in parts(p.intersection(rectangle(*half)))]
 
 
 def filled(shape: BaseGeometry, smallest: float) -> BaseGeometry:

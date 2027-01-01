@@ -17,6 +17,7 @@ Two post towns of one name are one for this module, with the region of most of t
 """
 from __future__ import annotations
 
+import heapq
 import math
 import re
 from collections import Counter, defaultdict
@@ -68,13 +69,24 @@ def join_rings(lines: Iterable[Sequence]) -> Tuple[List[list], int]:
         (rings if len(line) > 3 and line[0] == line[-1] else loose).append(list(line))
     rings = [r[:-1] for r in rings]
     left = 0
-    while loose:
-        chain, used = loose.pop(0), 1
+    ending: Dict[object, List[int]] = defaultdict(list)               # point -> the lines that end there, the last one first
+    for k in reversed(range(len(loose))):
+        for end in {loose[k][0], loose[k][-1]}:
+            ending[end].append(k)
+    done = [False] * len(loose)
+    for first in range(len(loose)):
+        if done[first]:
+            continue
+        chain, used = loose[first], 1
+        done[first] = True
         while chain[0] != chain[-1]:
-            k = next((k for k, line in enumerate(loose) if chain[-1] in (line[0], line[-1])), None)
-            if k is None:
+            there = ending[chain[-1]]
+            while there and done[there[-1]]:
+                there.pop()
+            if not there:
                 break
-            line = loose.pop(k)
+            k = there.pop()
+            line, done[k] = loose[k], True
             chain += line[1:] if line[0] == chain[-1] else line[-2::-1]
             used += 1
         if chain[0] == chain[-1] and len(chain) > 3:
@@ -100,6 +112,91 @@ def inside(p: LonLat, rings: Iterable[Sequence[LonLat]]) -> bool:
     return hit
 
 
+ROUNDING = 1e-7                        # far more than what rounding does to a coordinate, in degrees or metres
+
+
+class Outline:
+    """Rings made ready for many questions: `holds` answers as `inside` does, and looks only at the sides at the height of the point."""
+
+    def __init__(self, rings: Iterable[Sequence[LonLat]]):
+        sides = [(a[0], a[1], b[0], b[1]) for ring in rings for a, b in zip(ring, [*ring[1:], ring[0]]) if a[1] != b[1]]
+        self.box = (min((min(s[0], s[2]) for s in sides), default=0.0) - ROUNDING, min((min(s[1], s[3]) for s in sides), default=0.0),
+                    max((max(s[0], s[2]) for s in sides), default=0.0) + ROUNDING, max((max(s[1], s[3]) for s in sides), default=0.0))
+        height = self.box[3] - self.box[1]
+        up = sum(abs(s[3] - s[1]) for s in sides)
+        last = min(len(sides) // 4, int(len(sides) * height / up)) if up else 0      # so the bands have about twice as many sides as there are
+        self.scale = last / height if last else 0.0
+        self.bands: List[List[Tuple[float, float, float, float]]] = [[] for _ in range(last + 1)]
+        for s in sides:
+            low, high = self._band(s[1]), self._band(s[3])
+            for k in range(min(low, high), max(low, high) + 1):
+                self.bands[k].append(s)
+
+    def _band(self, y: float) -> int:
+        """It never goes down when y goes up, so a point and every side at its height share a band."""
+        return min(int((y - self.box[1]) * self.scale), len(self.bands) - 1)
+
+    def holds(self, p: LonLat) -> bool:
+        x, y = p
+        box = self.box
+        if not (box[0] <= x <= box[2] and box[1] <= y <= box[3]):
+            return False
+        hit = False
+        for x0, y0, x1, y1 in self.bands[self._band(y)]:
+            if (y0 > y) != (y1 > y) and x < (x1 - x0) * (y - y0) / (y1 - y0) + x0:
+                hit = not hit
+        return hit
+
+
+class _Boundaries:
+    """Boundaries in their order, by the squares of a grid that they touch."""
+    SIDE = 0.02                        # degrees
+
+    def __init__(self, boundaries: Sequence[Boundary]):
+        self.boundaries = boundaries
+        self.outlines: Dict[int, Outline] = {}
+        self.at: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        for i, b in enumerate(boundaries):
+            xs, ys = zip(*(p for ring in b.rings for p in ring))
+            x0, y0, x1, y1 = (int(v // self.SIDE) for v in (min(xs) - ROUNDING, min(ys), max(xs) + ROUNDING, max(ys)))
+            for x in range(x0, x1 + 1):
+                for y in range(y0, y1 + 1):
+                    self.at[x, y].append(i)
+
+    def name_at(self, p: LonLat) -> Optional[str]:
+        """The name of the first one that holds the point."""
+        for i in self.at.get((int(p[0] // self.SIDE), int(p[1] // self.SIDE)), ()):
+            if i not in self.outlines:
+                self.outlines[i] = Outline(self.boundaries[i].rings)
+            if self.outlines[i].holds(p):
+                return self.boundaries[i].name
+        return None
+
+
+class _Nearest:
+    """Names at points in metres, by the squares of a grid."""
+    SIDE = 2000.0
+
+    def __init__(self, points: Sequence[Tuple[Tuple[float, float], str]]):
+        self.points = points
+        self.at: Dict[Tuple[int, int], List[Tuple[Tuple[float, float], str]]] = defaultdict(list)
+        for q, name in points:
+            self.at[int(q[0] // self.SIDE), int(q[1] // self.SIDE)].append((q, name))
+
+    def name(self, p: Tuple[float, float]) -> Optional[str]:
+        """That of the nearest point, of several at one distance the first in the alphabet."""
+        i, j = int(p[0] // self.SIDE), int(p[1] // self.SIDE)
+        best = (math.inf, "")
+        for r in range(12):                                           # the squares around, ring after ring
+            for x in range(i - r, i + r + 1):
+                for y in range(j - r, j + r + 1) if abs(x - i) == r else {j - r, j + r}:
+                    for q, name in self.at.get((x, y), ()):
+                        best = min(best, (math.dist(p, q), name))
+            if best[0] < r * self.SIDE - 1:                           # what is farther out is farther away than that
+                return best[1]
+        return min(((math.dist(p, q), name) for q, name in self.points), default=(0, None))[1]
+
+
 # ------------------------------------------------------------------ the gazetteer
 def postcode_district(code: str) -> str:
     """The first half of a British postcode, whole or alone (`BR7 5AB`, `BR7` -> `BR7`); any other code as it is."""
@@ -116,6 +213,8 @@ class Gazetteer:
         self.nodes = [(plane(p.position), p) for p in places if p.kind in KINDS and p.osm[0] == "n"]
         self.areas = sorted((b for b in boundaries if b.kind in KINDS), key=lambda b: sum(abs(signed_area(r)) for r in b.rings))
         self.regions = sorted((b for b in boundaries if b.kind in REGION_LEVELS), key=lambda b: REGION_LEVELS.index(b.kind))
+        self._areas, self._regions = _Boundaries(self.areas), _Boundaries(self.regions)
+        self._nearest: Dict[Tuple[str, ...], _Nearest] = {}
         votes: Dict[str, Counter] = defaultdict(Counter)
         for a in addresses:
             votes[postcode_district(a.postcode)][a.city] += 1
@@ -139,26 +238,29 @@ class Gazetteer:
         p, (i, j) = self.plane(position), self._cell(position)
         near: List[Tuple[float, str, str]] = []
         for r in RINGS_OF_CELLS:
-            near = sorted((d, city, name) for x in range(i - r, i + r + 1) for y in range(j - r, j + r + 1)
-                          for q, city, name in self.cells.get((x, y), ()) for d in [math.dist(p, q)] if d <= ADDRESS_REACH)
+            near = [(d, city, name) for x in range(i - r, i + r + 1) for y in range(j - r, j + r + 1)
+                    for q, city, name in self.cells.get((x, y), ()) for d in [math.dist(p, q)] if d <= ADDRESS_REACH]
             if near:
                 break
-        own = [a for a in near if street and a[2] == street.lower()]
-        count = Counter(city for _, city, _ in (own or near)[:NEAREST])
+        street = street and street.lower()
+        own = [a for a in near if street and a[2] == street]
+        count = Counter(city for _, city, _ in heapq.nsmallest(NEAREST, own or near))
         return count.most_common(1)[0][0] if count else None
 
     def nearest(self, position: LonLat, kinds: Sequence[str] = KINDS) -> Optional[str]:
-        p = self.plane(position)
-        return min(((math.dist(p, q), n.name) for q, n in self.nodes if n.kind in kinds), default=(0, None))[1]
+        kinds = tuple(kinds)
+        if kinds not in self._nearest:
+            self._nearest[kinds] = _Nearest([(q, n.name) for q, n in self.nodes if n.kind in kinds])
+        return self._nearest[kinds].name(self.plane(position))
 
     def town(self, position: LonLat, street: Optional[str] = None) -> Optional[str]:
         return self.post_town(position, street) or self.nearest(position, TOWN_KINDS) or self.nearest(position)
 
     def district(self, position: LonLat) -> Optional[str]:
-        return next((b.name for b in self.areas if inside(position, b.rings)), None) or self.nearest(position)
+        return self._areas.name_at(position) or self.nearest(position)
 
     def region(self, position: LonLat) -> str:
-        return next((b.name for b in self.regions if inside(position, b.rings)), "")
+        return self._regions.name_at(position) or ""
 
 
 def centres(places: Iterable[PlacePoint]) -> Dict[str, Tuple[LonLat, ...]]:

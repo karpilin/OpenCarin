@@ -114,8 +114,11 @@ def tie_pois(pois: Iterable[Poi], stretches: Iterable[Stretch], root: Tuple[int,
     in x and in y."""
     of_road: Dict[Tuple[int, int, int], List[Tuple[Stretch, List[Tuple[float, float]]]]] = defaultdict(list)
     plane = lambda x, y: ((x - root[0]) * metres[0], (y - root[1]) * metres[1])
+    pois = tuple(pois)
+    wanted = {poi.road for poi in pois}
     for s in stretches:
-        of_road[s.road].append((s, [plane(*p) for p in s.line]))
+        if s.road in wanted:                                          # most roads of a map have none
+            of_road[s.road].append((s, [plane(*p) for p in s.line]))
     tied, left_out = [], []
     for poi in pois:
         x, y = (v - (v - o) % STEP for v, o in ((poi.x, root[0]), (poi.y, root[1])))

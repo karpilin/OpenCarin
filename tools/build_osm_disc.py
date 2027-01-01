@@ -4,9 +4,11 @@
     python tools/build_osm_disc.py OSM.json --donor DONOR.img --out build/osm_disc/map.iso
         [--box W,S,E,N] [--without FEATURE ...] [--centre LAT,LON] [--cd-id N]
         [--place NAME --region NAME --country NAME] [--poi-table FILE] [--tertiary RULE]
+    python tools/build_osm_disc.py OSM.pbf --box W,S,E,N --donor DONOR.img --out build/osm_disc/map.iso
 
 OSM.json is an Overpass answer: that of tools/build_osm_disc.overpassql for a full map, or an extract of roads alone (query in
-carin/osm/graph.py). DONOR is the image of a 2013/14 BMW CD (DB-REL 34, 2048-byte units, e.g. CD-ID 21462). Only constants
+carin/osm/graph.py). OSM.pbf is a piece of an OpenStreetMap file, a little larger than the box; carin/osm/pbf.py says how to cut it. That
+way is for large maps, and needs the package osmium. DONOR is the image of a 2013/14 BMW CD (DB-REL 34, 2048-byte units, e.g. CD-ID 21462). Only constants
 that nobody can compute yet are read from it, and the tool prints which; no road, name or map block of it goes on the new
 disc.
 
@@ -47,18 +49,23 @@ The image is for private use: it holds some bytes of the donor. Its map data is 
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import sys
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import replace
+from multiprocessing import get_context
 from pathlib import Path
 from typing import Collection, Dict, Iterable, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from carin.osm.disc import MapDatabase, build_image, build_map, default_cd_id  # noqa: E402
+from carin.osm import timing  # noqa: E402
 from carin.osm.extract import Ground, MapInput, read_extract  # noqa: E402
-from carin.osm.graph import Plane, RoadGraph, overpass_elements  # noqa: E402
+from carin.osm.graph import Plane, RoadGraph, stream_elements  # noqa: E402
 from carin.osm.numbers import NO_NUMBERS  # noqa: E402
 from carin.osm.pois import TABLE, PoisFound, PoiTable, read_poi_table  # noqa: E402
 from carin.osm.rules import (ALL, CLOSED_BLOCKED, CLOSED_THROUGH, OFF_MAP, PASSABLE, ROAD_END, TERTIARY, TERTIARY_RULES,  # noqa: E402
@@ -112,7 +119,7 @@ def amount(text: str) -> float:
 
 def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("osm", type=Path, metavar="OSM.json", help="Overpass JSON with ways and their nodes")
+    p.add_argument("osm", type=Path, metavar="OSM.json", help="Overpass JSON with ways and their nodes, or with --box a file in PBF (*.pbf)")
     p.add_argument("--donor", type=Path, required=True, help="image of a 2013/14 BMW CD, read for constants only")
     p.add_argument("--out", type=Path, required=True, help="the image to write")
     p.add_argument("--box", type=box_of, metavar="W,S,E,N",
@@ -154,7 +161,38 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
                         "(default: where the extract has the place, else the middle of the map)")
     p.add_argument("--cd-id", type=int, metavar="N",
                    help="CD-ID in /BIBLIOGR, up to five digits, not the donor's (default: 90000-99999, from the content)")
-    return p.parse_args(argv)
+    p.add_argument("--timing", action="store_true", help="print how many seconds and how much memory every stage took, behind the report")
+    p.add_argument("--jobs", type=int, default=1, metavar="N",
+                   help="how many processes work at a time, on Linux; each needs memory of its own. The image is the same (default %(default)s)")
+    a = p.parse_args(argv)
+    if a.jobs < 1:
+        p.error("--jobs: one process at least")
+    return a
+
+
+def elements_of(path: Path, box: Optional[Tuple[float, float, float, float]], table: Optional[PoiTable]) -> Iterable[dict]:
+    """The elements of an Overpass answer, or of a file in PBF for the box."""
+    if path.suffix != ".pbf":
+        return stream_elements(path)
+    if box is None:
+        raise ValueError(f"{path}: a file in PBF needs --box")
+    from carin.osm.pbf import pbf_elements                            # imports osmium when it is used
+    return pbf_elements(path, box, table)
+
+
+def read_apart(path: Path, *options) -> MapInput:
+    """`read_input` in a process of its own. Reading takes several times the memory of what it finds, and Python gives little of that back, so a
+    large map would be built on top of it."""
+    with ProcessPoolExecutor(1, get_context("spawn")) as other:
+        try:
+            return other.submit(read_input, path, *options).result()
+        except BrokenProcessPool:
+            raise ValueError(f"{path}: the process that reads the file was ended from outside; did it need too much memory?") from None
+
+
+def read_input(path: Path, box: Optional[Tuple[float, float, float, float]], table: Optional[PoiTable], tertiary: str, pedestrian: bool,
+               jobs: int = 1) -> MapInput:
+    return read_extract(elements_of(path, box, table), table, tertiary, pedestrian, jobs)
 
 
 def leave_out(data: MapInput, features: Collection[str]) -> MapInput:
@@ -379,10 +417,27 @@ def cut_off_report(built: MapDatabase) -> List[str]:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """`build` without Python's search for cyclic garbage: there is next to none here, and looking through millions of elements again and again
+    takes a seventh of the time."""
+    searching = gc.isenabled()
+    gc.disable()
+    try:
+        return build(argv)
+    finally:
+        if searching:
+            gc.enable()
+
+
+def build(argv: Optional[List[str]] = None) -> int:
     a = parse_args(argv)
+    if a.timing:
+        timing.watch()
+        timing.stage("OSM file and table of points of interest")
     try:
         table = None if "pois" in a.without else read_poi_table(a.poi_table)
-        data = leave_out(read_extract(overpass_elements(a.osm), table, a.tertiary, "pedestrian" not in a.without), a.without)
+        read = read_apart if a.osm.suffix == ".pbf" else read_input
+        data = leave_out(read(a.osm, a.box, table, a.tertiary, "pedestrian" not in a.without, a.jobs), a.without)
+        timing.stage("donor")
         west, south, east, north = a.box or data.graph.extent()
         image = open_image(str(a.donor))
         try:
@@ -398,12 +453,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             rules = GroundRules(a.area_tolerance, a.outline_tolerance, a.small_parks, a.meadows == "all", a.pond, a.old_ground)
         built = build_map(data, constants, place, box=a.box, centre=a.centre and (a.centre[1], a.centre[0]),
                           coarse_level=False if "coarse" in a.without else None, ground_rules=rules,
-                          road_tolerance=a.road_tolerance)
+                          road_tolerance=a.road_tolerance, jobs=a.jobs)
+        timing.stage("image file")
         cd_id = default_cd_id(built.data) if a.cd_id is None else a.cd_id
         iso = build_image(built.data, constants, a.place, cd_id)
         a.out.parent.mkdir(parents=True, exist_ok=True)
         a.out.write_bytes(iso)
     except ModuleNotFoundError as e:
+        if e.name == "osmium":
+            print("error: a file in PBF needs the package osmium; install it, or give an Overpass answer", file=sys.stderr)
+            return 1
         if e.name != "shapely":
             raise
         print("error: the ground needs the package shapely; install it or build --without ground", file=sys.stderr)
@@ -412,6 +471,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
 
+    timing.stage("report")
     print("taken from the donor:")
     for line in constants.taken:
         print(f"  {line}")
@@ -422,6 +482,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"note: in the extract, {', '.join(f'{n} {what}' for what, n in data.notes.items())}")
     print(f"/CARINDB: {len(built.data) // SECTOR} sectors, sha256 {hashlib.sha256(built.data).hexdigest()}")
     print(f"{a.out}: {len(iso)} bytes, CD-ID {cd_id}, sha256 {hashlib.sha256(iso).hexdigest()}")
+    for line in timing.report() if a.timing else ():
+        print(line)
     return 0
 
 

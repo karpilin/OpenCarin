@@ -221,7 +221,10 @@ def mark_connectors(roads: Sequence[Road], blocked: AbstractSet[int], plane: Pla
     if not streets:
         return list(roads)
     net = _groups(ends, streets)
-    nodes = sorted({e for i in streets for e in ends[i]})
+    on_street = {e for i in streets for e in ends[i]}
+    members: Dict[End, List[End]] = defaultdict(list)                 # top of a group -> its nodes
+    for n in on_street:
+        members[net.top(n)].append(n)
     lanes: Dict[End, List[Tuple[End, int, float]]] = defaultdict(list)
     for i, r in enumerate(roads):
         if not r.on_map and r.way not in avoid:
@@ -232,9 +235,8 @@ def mark_connectors(roads: Sequence[Road], blocked: AbstractSet[int], plane: Pla
 
     def way_out(group: End) -> Optional[Tuple[End, Tuple[int, ...]]]:
         """The nearest street of another group, and the lanes that lead to it."""
-        home = net.top(group)
-        heap: List[Tuple[float, End, Tuple[int, ...]]] = [(0.0, n, ()) for n in nodes if net.top(n) == home]
-        on_street, seen = set(nodes), set()
+        home, seen = net.top(group), set()
+        heap: List[Tuple[float, End, Tuple[int, ...]]] = [(0.0, n, ()) for n in sorted(members[home])]
         while heap:
             metres, n, path = heapq.heappop(heap)
             if n in seen:
@@ -242,7 +244,7 @@ def mark_connectors(roads: Sequence[Road], blocked: AbstractSet[int], plane: Pla
             seen.add(n)
             if n in on_street and net.top(n) != home:
                 return n, path
-            for m, i, more in lanes[n]:
+            for m, i, more in lanes.get(n, ()):
                 if metres + more <= reach:
                     heapq.heappush(heap, (metres + more, m, path + (i,)))
         return None
@@ -255,7 +257,11 @@ def mark_connectors(roads: Sequence[Road], blocked: AbstractSet[int], plane: Pla
             found = way_out(group)
             if found is None:
                 break
+            both = members.pop(net.top(group)), members.pop(net.top(found[0]))
             net.join(group, found[0])
+            fewer, most = sorted(both, key=len)
+            most += fewer
+            members[net.top(group)] = most
             marked.update(found[1])
     return [replace(r, connector=True) if i in marked else r for i, r in enumerate(roads)]
 

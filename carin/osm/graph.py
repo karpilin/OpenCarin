@@ -28,13 +28,16 @@ Data from OpenStreetMap is (c) OpenStreetMap contributors, ODbL 1.0, https://www
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import re
+from array import array
 from collections import Counter
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
-from typing import Collection, Dict, Hashable, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import Collection, Dict, Hashable, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
 
 LonLat = Tuple[float, float]
 Tags = Mapping[str, str]
@@ -70,7 +73,7 @@ class Road:
     way: int                          # OSM way id
     start: int                        # OSM node ids
     end: int
-    points: Tuple[LonLat, ...]        # start node, shape points, end node
+    points: Sequence[LonLat]          # start node, shape points, end node
     highway: str
     name: Optional[str] = None
     ref: Optional[str] = None
@@ -128,6 +131,39 @@ class RoadGraph:
 
 
 # ------------------------------------------------------------------ tools the readers share
+class Points(Sequence):
+    """The points of a line, (lon, lat), in 16 bytes each where a tuple of tuples has 120. It is equal to that tuple, and a part of it is one."""
+    __slots__ = ("numbers",)
+
+    def __init__(self, points: Iterable[LonLat]):
+        self.numbers = array("d", chain.from_iterable(points))
+
+    def __len__(self) -> int:
+        return len(self.numbers) // 2
+
+    def __iter__(self) -> Iterator[LonLat]:
+        numbers = iter(self.numbers)
+        return zip(numbers, numbers)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return tuple(self)[i]
+        k = range(0, len(self.numbers), 2)[i]
+        return self.numbers[k], self.numbers[k + 1]
+
+    def __add__(self, other: Sequence[LonLat]) -> Tuple[LonLat, ...]:
+        return tuple(self) + tuple(other)
+
+    def __eq__(self, other: object) -> bool:
+        return tuple(self) == tuple(other) if isinstance(other, (Points, tuple)) else NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(tuple(self))
+
+    def __repr__(self) -> str:
+        return repr(tuple(self))
+
+
 class Plane:
     """Degrees -> metres (east, north) around a latitude; good for a few tens of kilometres."""
 
@@ -141,6 +177,15 @@ class Plane:
         """Metres along a line given in degrees."""
         flat = [self(p) for p in points]
         return sum(map(math.dist, flat, flat[1:]))
+
+
+def give_back() -> None:
+    """Hand memory that is free again back to the system, between two stages of the work. The C library of Linux keeps it otherwise, and a large
+    map would take the sum of what its stages need. Elsewhere this does nothing."""
+    try:
+        ctypes.CDLL(None).malloc_trim(0)
+    except (AttributeError, OSError, TypeError):
+        pass
 
 
 class Joined:
@@ -238,14 +283,13 @@ def split_ways(ways: Iterable[dict], nodes: Mapping[int, LonLat], also: Collecti
         ids = [n for i, n in enumerate(w["nodes"]) if i == 0 or n != w["nodes"][i - 1]]
         cuts = [i for i, n in enumerate(ids) if i in (0, len(ids) - 1) or uses[n] > 1 or n in ends]
         tags = w["tags"]
+        same = dict(way=w["id"], highway=tags["highway"], name=tags.get("name"), ref=tags.get("ref"),
+                    oneway=0 if tags["highway"] in WALKWAYS else oneway(tags), limit_kmh=speed_limit(tags), roundabout=tags.get("junction") in RINGS,
+                    bridge=tags.get("bridge", "no") != "no")          # of all pieces of the way
         for i, j in zip(cuts, cuts[1:]):
             middle = [(i + j) // 2] if ids[i] == ids[j] else []
             for a, b in zip([i] + middle, middle + [j]):
-                roads.append(Road(
-                    way=w["id"], start=ids[a], end=ids[b], points=tuple(nodes[n] for n in ids[a:b + 1]),
-                    highway=tags["highway"], name=tags.get("name"), ref=tags.get("ref"), oneway=0 if tags["highway"] in WALKWAYS else oneway(tags),
-                    limit_kmh=speed_limit(tags), roundabout=tags.get("junction") in RINGS,
-                    bridge=tags.get("bridge", "no") != "no"))
+                roads.append(Road(start=ids[a], end=ids[b], points=Points(nodes[n] for n in ids[a:b + 1]), **same))
     return roads
 
 
@@ -267,6 +311,78 @@ def overpass_elements(path: Union[str, Path]) -> List[dict]:
     if not isinstance(data, dict) or "elements" not in data:
         raise ValueError(f"{path}: not an Overpass JSON answer (no 'elements')")
     return data["elements"]
+
+
+PORTION = 1 << 20                     # characters read at a time
+BEHIND = tuple(" \t\n\r,:]}")          # what can stand behind a JSON value
+
+
+def stream_elements(path: Union[str, Path]) -> Iterator[dict]:
+    """The elements of such a file one after the other. The file is never in memory as a whole, which takes ten times its size. What is wrong
+    with it is told when the reading gets there, with a ValueError."""
+    decode, blank = json.JSONDecoder().raw_decode, re.compile(r"[ \t\n\r]*").match
+    with open(path, encoding="utf-8") as file:
+        text, at = "", 0
+
+        def sign() -> str:
+            """The next character that is no blank, and nothing at the end of the file."""
+            nonlocal text, at
+            at = blank(text, at).end()
+            while at == len(text):
+                text, at = file.read(PORTION), 0
+                if not text:
+                    return ""
+                at = blank(text).end()
+            at += 1
+            return text[at - 1]
+
+        def value() -> object:
+            """The JSON value that begins at the next character."""
+            nonlocal text, at
+            while True:
+                fault = None
+                at = blank(text, at).end()
+                try:
+                    found, end = decode(text, at)
+                except ValueError as e:
+                    fault, end = e, len(text)
+                if text[end:end + 1] not in BEHIND:                   # it can go on in what is not read yet
+                    more = file.read(max(PORTION, len(text) - at))
+                    if more:
+                        text, at = text[at:] + more, 0
+                        continue
+                    fault = fault or ValueError("it goes on strangely behind a value")
+                if fault:
+                    raise ValueError(f"{path}: not a whole JSON file: {fault}")
+                at = end
+                return found
+
+        there, after = False, sign()
+        if after == "{":
+            after = sign()
+            while after == '"':
+                at -= 1
+                key = value()
+                if sign() != ":":
+                    break
+                if sign() == "[" and key == "elements" and not there:
+                    there, after = True, sign()
+                    at -= after != "]"
+                    while after != "]":
+                        yield value()
+                        after = sign()
+                        if after not in (",", "]"):
+                            raise ValueError(f"{path}: not a whole JSON file, it breaks off or is damaged in its elements")
+                else:
+                    at -= 1
+                    value()
+                after = sign()
+                if after == ",":
+                    after = sign()
+        if not there:
+            raise ValueError(f"{path}: not an Overpass JSON answer (no 'elements')")
+        if after != "}":
+            raise ValueError(f"{path}: not a whole JSON file, it breaks off or is damaged behind its elements")
 
 
 def load_overpass(path: Union[str, Path]) -> RoadGraph:

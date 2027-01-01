@@ -1,12 +1,15 @@
 """The reader of a rich OpenStreetMap extract, on made-up elements (no disc, no OSM data). One step of x or y is 10 m."""
 import json
 import math
+import re
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
-from carin.osm.extract import area_kind, read_extract
-from carin.osm.graph import Filed, Plane, build_graph, overpass_elements
+from carin.osm import extract as extract_module
+from carin.osm.extract import AREA_KINDS, TAGS_READ, _read_of, area_kind, read_extract
+from carin.osm.graph import Filed, Plane, Points, build_graph, overpass_elements, stream_elements
 from carin.osm.pois import read_poi_table
 from tests.osm_fixture import elements
 
@@ -95,6 +98,55 @@ def test_overpass_file(tmp_path):
     assert overpass_elements(good) == CROSS
     with pytest.raises(ValueError, match="not an Overpass"):
         overpass_elements(bad)
+
+
+@pytest.mark.parametrize("portion", (1, 7, 64, 1 << 20))
+def test_overpass_file_in_portions(tmp_path, monkeypatch, portion):
+    monkeypatch.setattr("carin.osm.graph.PORTION", portion)
+    path = tmp_path / "map.json"
+
+    def read(text):
+        path.write_text(text, encoding="utf-8")
+        return list(stream_elements(path))
+
+    things = CROSS + [node(6, 1, 1, name='Caf\u00e9 "[{\u4e2d}]" \\')]
+    for layout in (dict(), dict(indent=1), dict(ensure_ascii=False, separators=(",", ":"))):
+        whole = json.dumps({"version": 0.6, "osm3s": {"elements": [1]}, "elements": things, "remark": "x"}, **layout)
+        assert read(whole) == things == overpass_elements(path)
+    assert read('{"elements": [ ] }') == []
+    for none in ("", "[]", "{}", '{"remark": "elements"}', '{"elements": 3}', "no JSON"):
+        with pytest.raises(ValueError, match="not an Overpass"):
+            read(none)
+    for cut in (whole[:len(whole) // 2], whole[:-1], whole[:-len(',"remark":"x"}')], whole.replace("},{", "}{", 1)):
+        with pytest.raises(ValueError, match="not a whole JSON"):
+            read(cut)
+
+
+def test_no_rule_reads_a_tag_that_is_dropped():
+    """Every key that the source looks for in tags is kept: written there as a text, or in a list of keys."""
+    look = re.compile(r'''tags(?:\(\w*\))?(?:\.get\(|\[)"([^"]+)"|"([^"]+)" (?:not )?in (?:\w+\.)?_?tags\b''')
+    kept = _read_of(None)
+    for module in ("extract", "graph", "rules", "walkways", "places", "pois", "greens", "ground", "streets"):
+        text = Path(extract_module.__file__).with_name(module + ".py").read_text(encoding="utf-8")
+        found = {a or b for a, b in look.findall(text)}
+        assert all(map(kept, found)), (module, sorted(key for key in found if not kept(key)))
+    assert not kept("source") and not kept("building") and kept("addr:place") and kept("restriction:conditional")
+    asked = [rule for c in read_poi_table().categories for rule in c.tags]
+    assert all(map(_read_of(read_poi_table()), {key for rule in asked for key in (rule.key, *(rule.with_ or ()), *(rule.unless or ()))}))
+
+
+def test_no_rule_for_the_ground_reads_a_tag_that_is_dropped():
+    pytest.importorskip("shapely")
+    from carin.osm import greens, ground
+    pairs = [*ground.CATEGORIES, *ground.BUILT_UP_TAGS, *AREA_KINDS, *greens.WITH_A_NAME, *greens.MEADOWS, *greens.PUBLIC, *greens.SCHOOLS]
+    assert {key for key, _ in pairs} <= TAGS_READ
+
+
+def test_points_are_like_a_tuple():
+    plain = ((0.1, 51.5), (0.2, 51.25), (-0.3, 51.0))
+    line = Points(plain)
+    assert line == plain and plain == line and line == Points(list(plain)) and line != plain[:2] and hash(line) == hash(plain)
+    assert (len(line), line[1], line[-1], line[1:], list(line), line != 3) == (3, plain[1], plain[-1], plain[1:], list(plain), True)
 
 
 # ------------------------------------------------------------------ areas

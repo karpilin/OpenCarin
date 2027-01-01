@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import struct
 import unicodedata
+from functools import lru_cache
 from itertools import groupby
 from typing import TYPE_CHECKING, Callable, Dict, Hashable, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple, TypeVar
 
@@ -64,6 +65,7 @@ OWN_LETTERS = "äöü"                  # letters of their own in a tree, not an
 
 
 # ------------------------------------------------------------------ letters
+@lru_cache(maxsize=1024)
 def _plain(ch: str) -> str:
     """The letter without its accent, when that is one Latin-1 letter (the micro sign would become a Greek one)."""
     base = [c for c in unicodedata.normalize("NFKD", ch) if not unicodedata.combining(c)]
@@ -72,7 +74,7 @@ def _plain(ch: str) -> str:
 
 def sort_key(name: str) -> Tuple[str, str]:
     """The order of names on the disc: accents count only between names that are the same without them."""
-    return "".join(map(_plain, name)), name
+    return name if name.isascii() else "".join(map(_plain, name)), name
 
 
 class Item(NamedTuple):

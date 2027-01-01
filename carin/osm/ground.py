@@ -34,9 +34,10 @@ from collections import Counter, defaultdict
 from math import cos, radians
 from typing import Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
-from shapely import make_valid
+import numpy as np
+from shapely import get_coordinates, linestrings, make_valid, transform
 from shapely.affinity import affine_transform, scale
-from shapely.geometry import LineString, Point, Polygon, box as rectangle
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box as rectangle
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import linemerge, polygonize, unary_union
 from shapely.strtree import STRtree
@@ -47,12 +48,13 @@ from carin.serializer.scale_layer import (BUILT_UP, GREEN, MAIN_ROAD, METRES_PER
                                           USUAL_LIMIT, WATER, Area, BlockTooLarge, Box, Line, build_scale_layer)
 
 from .extract import RAILWAYS, Ground, MapLine
-from .graph import BETWEEN, Joined, LonLat, Road, RoadGraph, Tags
+from .graph import BETWEEN, Joined, LonLat, Road, RoadGraph, Tags, give_back
 from .greens import GAP as GAP_OF_NEIGHBOURS
 from .greens import LIMITS, SCHOOLS, WITH_A_NAME, Around, Patch, choose_greens, is_a, join_nameless
+from .jobs import shared_out
 from .names import PLACE_SIZES, place_size, road_numbers
 from .places import PlacePoint
-from .shapes import clean, closed, filled, grown, parts, plain, simpler, together
+from .shapes import MITRE, Large, clean, closed, filled, grown, parts, plain, simpler, together
 from .streets import DUAL, SINGLE, attributes, disc_text
 
 # ------------------------------------------------------------------ what is drawn as what
@@ -204,11 +206,30 @@ class _Metres:
     def of(self, shape: BaseGeometry) -> BaseGeometry:
         return scale(shape, self.kx, self.ky, origin=(0, 0))
 
+    def of_all(self, shapes: Sequence[BaseGeometry]) -> List[BaseGeometry]:
+        """`of` each of them, all at once."""
+        return _stretched(shapes, self.kx, self.ky)
+
     def back(self, shape: BaseGeometry) -> BaseGeometry:
         return scale(shape, 1 / self.kx, 1 / self.ky, origin=(0, 0))
 
     def area(self, shape: BaseGeometry) -> float:
         return shape.area * self.kx * self.ky
+
+
+def _stretched(shapes: Sequence[BaseGeometry], kx: float, ky: float, dx: float = 0.0, dy: float = 0.0) -> List[BaseGeometry]:
+    """What `affine_transform(shape, [kx, 0, 0, ky, dx, dy])` makes of each, by the same sums, in one go for all."""
+    def moved(at: np.ndarray) -> np.ndarray:
+        x, y = at.T
+        return np.column_stack((kx * x + 0.0 * y + dx, 0.0 * x + ky * y + dy))
+    return list(transform(np.array(shapes, dtype=object), moved)) if len(shapes) else []
+
+
+def _street_lines(graph: RoadGraph) -> List[BaseGeometry]:
+    """The roads of the map, in CARIN units."""
+    lines = [_units(r.points) for r in graph.roads if r.on_map and len(set(r.points)) > 1]
+    return list(linestrings(np.array([p for line in lines for p in line], dtype=float), indices=np.repeat(np.arange(len(lines)), list(map(len, lines))))) \
+        if lines else []
 
 
 def _units(points: Iterable[LonLat]) -> List[Tuple[int, int]]:
@@ -241,9 +262,35 @@ def _surfaces(ground: Ground, metres: _Metres, old: bool = False) -> List[Surfac
     return out + _built_up(built, metres)
 
 
+def _was_rounded(shape: BaseGeometry) -> bool:
+    """Whether `buffer` met a knot that it could not solve in full precision. It then rounds all points of its answer to some decimals (here five),
+    so one knot moves the outlines of all parts that were grown in the same call."""
+    at = get_coordinates(shape)
+    return bool((np.round(at, 7) == at).all())
+
+
+def _grown_by_groups(shape: BaseGeometry, by: float) -> BaseGeometry:
+    """`shape.buffer(by, join_style="mitre")`, made for each group of parts that grow together: of all parts at once it takes time that grows
+    faster than their number. The parts come in the order that `buffer` gives them, from the right edge to the left."""
+    pieces = parts(shape)
+    grown = [p.buffer(by, join_style="mitre") for p in pieces]
+    tree, groups, members = STRtree(grown), Joined(), {}
+    for i, g in enumerate(grown):
+        groups.top(i)
+        for j in tree.query(g, predicate="intersects"):
+            groups.join(i, int(j))
+    for i in range(len(pieces)):
+        members.setdefault(groups.top(i), []).append(i)
+    out = [p for m in members.values()
+           for p in parts(grown[m[0]] if len(m) == 1 else MultiPolygon([pieces[i] for i in m]).buffer(by, join_style="mitre"))]
+    if len(out) < 2 or len({p.bounds[2] for p in out}) < len(out) or any(map(_was_rounded, out)):
+        return shape.buffer(by, join_style="mitre")                         # nothing to put in order, an order that is not known, or see there
+    return MultiPolygon(sorted(out, key=lambda p: -p.bounds[2]))
+
+
 def _built_up(shapes: Sequence[BaseGeometry], metres: _Metres) -> List[Surface]:
     """The land with buildings as few large areas."""
-    town = unary_union([metres.of(s) for s in shapes]).buffer(GAP, join_style="mitre").buffer(-GAP, join_style="mitre")
+    town = _grown_by_groups(unary_union([metres.of(s) for s in shapes]), GAP).buffer(-GAP, join_style="mitre")
     shapes = [metres.back(filled(part, SMALLEST_HOLE)) for part in parts(town)]
     return [Surface(BUILT_UP, None, metres.area(shape), _label_point(shape), shape) for shape in shapes]
 
@@ -367,23 +414,31 @@ def _town_below(surfaces: Sequence[Surface], reach: float, hole: float, not_draw
     others = [s.shape for s in surfaces if s.category != BUILT_UP]
     trees = STRtree(others), STRtree(not_drawn)
 
+    def possible(town: BaseGeometry, by: float, shapes: Sequence[BaseGeometry], tree: STRtree, times: float = 1) -> bool:
+        """Whether `beside` can find anything once the town has grown by so much. Growing a large town takes long."""
+        x0, y0, x1, y1 = town.bounds
+        by = MITRE * by + 1                                           # as far as a corner goes
+        return any(times * shapes[i].area < town.area for i in tree.query(rectangle(x0 - by, y0 - by, x1 + by, y1 + by)))
+
     def beside(town: BaseGeometry, near: BaseGeometry, shapes: Sequence[BaseGeometry], tree: STRtree, times: float = 1) -> Dict[int, BaseGeometry]:
-        return {i: shapes[i] for i in tree.query(near) if times * shapes[i].area < town.area
-                and shapes[i].boundary.intersection(near).length >= shapes[i].length / 2}
+        near = Large(near)
+        return {i: shapes[i] for i in tree.query(near.shape) if times * shapes[i].area < town.area
+                and near.part(shapes[i].boundary).length >= shapes[i].length / 2}
 
     out = []
     for s in surfaces:
         if s.category == BUILT_UP:
             covered: Dict[int, BaseGeometry] = {}
             town = s.shape
-            while True:
+            while possible(town, COVERED_WITHIN, not_drawn, trees[1], COVERED_BY):
                 near = grown(town, COVERED_WITHIN)
                 more = {i: shape for i, shape in beside(town, near, not_drawn, trees[1], COVERED_BY).items() if i not in covered}
                 if not more:
                     break
                 covered.update(more)
                 town = clean(unary_union([town, *more.values()]))
-            s = s._replace(shape=filled(closed(unary_union([town, *beside(town, grown(town, reach), others, trees[0]).values()]), reach), hole))
+            around = beside(town, grown(town, reach), others, trees[0]) if possible(town, reach, others, trees[0]) else {}
+            s = s._replace(shape=filled(closed(unary_union([town, *around.values()]), reach), hole))
         out.append(s)
     return out
 
@@ -391,11 +446,14 @@ def _town_below(surfaces: Sequence[Surface], reach: float, hole: float, not_draw
 class _Drawing:
     """The areas of every layer, with the outline that is drawn."""
 
-    def __init__(self, ground: Ground, graph: RoadGraph, metres: _Metres, rules: GroundRules, edge: BaseGeometry):
+    def __init__(self, ground: Ground, graph: RoadGraph, metres: _Metres, rules: GroundRules, edge: BaseGeometry,
+                 streets: Sequence[BaseGeometry]):
+        """`streets` as `_street_lines` gives them."""
         self.ground, self.graph, self.metres, self.rules, self.edge = ground, graph, metres, rules, edge
         self.surfaces = [_visible(s, edge) for s in _surfaces(ground, metres, rules.old) if s.shape.intersects(edge)]
-        self.streets = [metres.of(LineString(_units(r.points))) for r in graph.roads if r.on_map and len(set(r.points)) > 1]
+        self.streets = metres.of_all(streets)
         self.street_tree = STRtree(self.streets)
+        self.waters: Optional[List[Surface]] = None                   # of the far layers, in metres
         self.sizes: List[int] = []                                    # of the green areas on 0x16
         self.left_out: Counter = Counter()                            # green areas
         self.others_left_out: Counter = Counter()
@@ -408,12 +466,14 @@ class _Drawing:
             # a filled hole counts for the size that is stored: it is that of what is drawn
             return [s._replace(size=self.metres.area(shape), shape=shape) for s in self.surfaces
                     if s.size >= smallest.get(s.category, float("inf")) for shape in [outline(s)]]
-        own = [s._replace(shape=clean(self.metres.of(s.shape))) for s in self.surfaces if s.category in layer.smallest]
-        found = self._close(layer, own) if block_type == 0x16 else self._far(layer, own)
+        found = self._close(layer, self._in_metres(lambda s: s.category in layer.smallest)) if block_type == 0x16 else self._far(layer)
         out = [s for s in map(self._drawn(layer, block_type == 0x16), found) if s.size > 0]
         if block_type == 0x16:
             self.sizes = sorted(round(s.size) for s in out if s.category == GREEN)
         return [_visible(s, self.edge) for s in out]
+
+    def _in_metres(self, wanted: Callable[[Surface], bool]) -> List[Surface]:
+        return [s._replace(shape=clean(self.metres.of(s.shape))) for s in self.surfaces if wanted(s)]
 
     def _close(self, layer: Layer, own: Sequence[Surface]) -> List[Surface]:
         of = lambda category: [s for s in own if s.category == category]
@@ -432,8 +492,12 @@ class _Drawing:
         ground += [Surface(GREEN, g.label, 0, (0, 0), g.shape, g.tags) for g in greens]
         return _town_below(_without_doubles(ground), 2.5 * (self.rules.area_tolerance or 10), TOWN_HOLE)
 
-    def _far(self, layer: Layer, own: Sequence[Surface]) -> List[Surface]:
-        own = [*(s for s in own if s.category != WATER), *_whole_waters([s for s in own if s.category == WATER])]
+    def _far(self, layer: Layer) -> List[Surface]:
+        if self.waters is None:                                       # the same on all far layers
+            self.waters = _whole_waters(self._in_metres(lambda s: s.category == WATER))
+        counts = lambda s: s.category != WATER and s.category in layer.smallest and (
+            s.size >= layer.smallest[s.category] or s.category == GREEN and 0 < layer.town_covers <= s.size)
+        own = [*self._in_metres(counts), *self.waters]
         ground = [s._replace(shape=filled(s.shape, layer.smallest[s.category])) for s in own if s.size >= layer.smallest[s.category]
                   and (s.label or s.category != GREEN or category_of(s.tags) == GREEN)]
         too_small = [s.shape for s in own if s.category == GREEN and 0 < layer.town_covers <= s.size < layer.smallest[GREEN]]
@@ -503,7 +567,7 @@ class _Tiles:
         plainer = lambda shape, tolerance: shape.simplify(tolerance) if tolerance else shape
         self.surfaces = [s._replace(label=s.label if layer.area_names else None, shape=make_valid(plainer(steps(s.shape), outline_steps(s.category))))
                          for s in surfaces]
-        streets = [steps(s) for s in streets]
+        streets = _stretched(streets, 1 / self.step, 1 / self.step, -root[0] / self.step, -root[1] / self.step)
         tree = STRtree(streets)
         line = lambda c: _beside_the_streets(steps(c.shape), layer.line_tolerance, streets, tree) if c.category == RIVER and streets \
             else steps(c.shape).simplify(layer.line_tolerance)
@@ -573,27 +637,33 @@ class DrawnGround(NamedTuple):
 
 
 def draw_ground(ground: Ground, places: Sequence[PlacePoint], graph: RoadGraph, root: Tuple[int, int, int], country_id: int, *,
-                rules: GroundRules = GroundRules(), limit: int = USUAL_LIMIT) -> DrawnGround:
+                rules: GroundRules = GroundRules(), limit: int = USUAL_LIMIT, jobs: int = 1) -> DrawnGround:
     """The tiles of all six scale layers over the root square `root` (west, south, side; CARIN units), by record of the layer
     directory: {index: [(box, block), ...]}, as `carin.osm.disc.build_database` takes them.
 
     The tiles of a layer cover the root square without gaps. `limit` is the most bytes in one; BlockTooLarge is raised when a
     tile of SMALLEST_TILE steps still has more. The ground has to reach over the whole root square, which is larger than the
-    box of the roads: where the extract ends, the map is bare. `country_id` is the country of the road numbers.
+    box of the roads: where the extract ends, the map is bare. `country_id` is the country of the road numbers. `jobs` processes share the
+    layers.
     """
     x, y, side = root
     edge = rectangle(x, y, x + side, y + side)
     metres = _Metres(to_wgs84(x, y + side // 2)[1])
-    drawing = _Drawing(ground, graph, metres, rules, edge)
+    streets = _street_lines(graph)
+    drawing = _Drawing(ground, graph, metres, rules, edge, streets)
+    give_back()
     courses = [*_railways(ground.lines, metres), *_rivers(ground.lines, metres), *_roads(graph, rules.old)]
-    streets = [] if rules.old else [LineString(_units(r.points)) for r in graph.roads if r.on_map and len(set(r.points)) > 1]
-    layers = {}
-    for block_type in LAYERS:
+
+    def layer(block_type: int) -> Tuple[List[Tuple[Box, bytes]], tuple]:
+        """Its tiles, and what 0x16 tells about the areas."""
         outline_steps = lambda category: OUTLINE_STEPS[block_type] if rules.old or not rules.tolerance(category) else 0
         lines = [c for c in courses if c.category != ROAD or c.label] if rules.old and block_type == 0x15 else courses
-        layers[AREA_LAYERS[block_type]] = _Tiles(block_type, root, country_id, limit, drawing.of(block_type), lines, places, outline_steps,
-                                                 streets if block_type == 0x16 else ()).tiles
-    return DrawnGround(layers, tuple(drawing.sizes), dict(drawing.left_out), dict(drawing.others_left_out))
+        tiles = _Tiles(block_type, root, country_id, limit, drawing.of(block_type), lines, places, outline_steps,
+                       streets if block_type == 0x16 and not rules.old else ()).tiles
+        return tiles, (tuple(drawing.sizes), dict(drawing.left_out), dict(drawing.others_left_out))
+
+    found = dict(zip(LAYERS, shared_out(layer, list(LAYERS), jobs)))
+    return DrawnGround({AREA_LAYERS[block_type]: tiles for block_type, (tiles, _) in found.items()}, *found[0x16][1])
 
 
 def ground_layers(*args, **options) -> Dict[int, List[Tuple[Box, bytes]]]:

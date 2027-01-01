@@ -64,8 +64,9 @@ def thinned(pieces: Sequence[Whole], step: Step) -> List[List[Point]]:
     old = [list(p.points) for p in pieces]
     tolerance = [p.tolerance for p in pieces]
     new = [simpler(p, step, t) if t > 0 else p for p, t in zip(old, tolerance)]
+    boxes, before = [_box(line) for line in old], _around(old, step)
     while True:
-        spoilt = {i for i in _spoilt(old, new, step) | _changed_sides(pieces, new, step) if new[i] != old[i]}
+        spoilt = {i for i in _spoilt(old, new, step, boxes, before) | _changed_sides(pieces, new, step) if new[i] != old[i]}
         if not spoilt:
             return new
         for i in spoilt:
@@ -74,24 +75,27 @@ def thinned(pieces: Sequence[Whole], step: Step) -> List[List[Point]]:
 
 
 # ------------------------------------------------------------------ what must not change
-def _spoilt(old: Sequence[Line], new: Sequence[Line], step: Step) -> Set[int]:
+def _spoilt(old: Sequence[Line], new: Sequence[Line], step: Step, boxes: Sequence[Tuple[int, int, int, int]], before: dict) -> Set[int]:
     """The pieces whose thinned lines meet others or themselves where the full ones do not, and those around a node where they come in
-    another order."""
+    another order. `boxes` are those of the full lines, and the thinned ones are inside them too; `before` is `_around` of the full ones."""
     out: Set[int] = set()
-    boxes = [_box(line) for line in old]                                     # the thinned lines are inside them too
+    thinner = [n != o for n, o in zip(new, old)]
     active: List[int] = []
     for i in sorted(range(len(old)), key=lambda i: boxes[i][0]):
         a = boxes[i]
         active = [j for j in active if boxes[j][2] >= a[0]]
         for j in active:
             b = boxes[j]
-            if b[1] > a[3] or a[1] > b[3] or (new[i] == old[i] and new[j] == old[j]):
+            if b[1] > a[3] or a[1] > b[3] or not (thinner[i] or thinner[j]):
                 continue
-            if _same(new[i], new[j]) and not _same(old[i], old[j]) or _meetings(new[i], new[j]) > _meetings(old[i], old[j]):
+            if _same(new[i], new[j]) and not _same(old[i], old[j]):
+                out |= {i, j}
+                continue
+            meetings = _meetings(new[i], new[j])
+            if meetings and meetings > _meetings(old[i], old[j]):            # mostly there are none
                 out |= {i, j}
         active.append(i)
-    out |= {i for i, line in enumerate(new) if len(line) < len(old[i]) and _loops(line) > _loops(old[i])}
-    before = _around(old, step)
+    out |= {i for i, line in enumerate(new) if len(line) < len(old[i]) for loops in [_loops(line)] if loops and loops > _loops(old[i])}
     for node, arms in _around(new, step).items():
         if arms != before[node]:
             out |= {i for i, _ in arms}
@@ -140,7 +144,9 @@ def _side(a: Point, b: Point, p: Point) -> int:
 
 def _apart(a: Point, b: Point, c: Point, d: Point) -> bool:
     """The boxes around the lines a-b and c-d have no point in common."""
-    return any(max(a[k], b[k]) < min(c[k], d[k]) or max(c[k], d[k]) < min(a[k], b[k]) for k in (0, 1))
+    (ax, ay), (bx, by), (cx, cy), (dx, dy) = a, b, c, d
+    return (ax < cx and ax < dx and bx < cx and bx < dx or cx < ax and cx < bx and dx < ax and dx < bx
+            or ay < cy and ay < dy and by < cy and by < dy or cy < ay and cy < by and dy < ay and dy < by)
 
 
 def _meet(a: Point, b: Point, c: Point, d: Point) -> bool:
@@ -157,7 +163,13 @@ def _meet(a: Point, b: Point, c: Point, d: Point) -> bool:
 
 def _meetings(one: Line, two: Line) -> int:
     x0, y0, x1, y1 = _box(two)
-    return sum(_meet(a, b, c, d) for a, b in zip(one, one[1:]) if not _apart(a, b, (x0, y0), (x1, y1)) for c, d in zip(two, two[1:]))
+    low, high, legs, found = (x0, y0), (x1, y1), list(zip(two, two[1:])), 0
+    for a, b in zip(one, one[1:]):
+        if not _apart(a, b, low, high):
+            for c, d in legs:
+                if _meet(a, b, c, d):
+                    found += 1
+    return found
 
 
 def _loops(line: Line) -> int:

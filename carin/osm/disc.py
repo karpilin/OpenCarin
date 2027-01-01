@@ -17,12 +17,14 @@ from carin.serializer.search import MAX_LINKS, Link, SearchChain, Street, Town, 
 
 from .coarse import COARSE, Coarse, build_coarse, link_coarse
 from .extract import MapInput
-from .graph import LonLat, RoadGraph
+from .graph import LonLat, RoadGraph, give_back
+from .jobs import Aside, can_share
 from .numbers import NO_NUMBERS, Address
 from .rules import Ban, Placed, place_rules
 from .streets import (LONGEST_NUMBERED, OFF_MAIN, STEP, Key, Label, Place, StreetTile, TileGrid, TileTooLarge, build_street_tiles,
-                      centre_street, disc_text, grid_for, link_street_tiles, main_road_lines, step_metres, street_runs)
+                      centre_street, disc_text, grid_for, houses_on, link_street_tiles, main_road_lines, step_metres, street_runs)
 from .thin import ROAD_TOLERANCE
+from .timing import stage
 
 if TYPE_CHECKING:                                      # it needs shapely
     from .ground import DrawnGround, GroundRules
@@ -77,7 +79,7 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
                    closed: Optional[Mapping[int, LonLat]] = None, addresses: Sequence[Address] = (),
                    longest_numbered: float = LONGEST_NUMBERED, area_layers: Optional[AreaLayers] = None,
                    coarse_level: Optional[bool] = None, pois: Sequence[Poi] = (), road_tolerance: float = ROAD_TOLERANCE,
-                   shared_cuts: bool = False) -> MapDatabase:
+                   jobs: int = 1, shared_cuts: bool = False) -> MapDatabase:
     """The database of a map of `graph`, or of its street tiles that touch `box` (west, south, east, north in degrees).
 
     `grid` overrides the choice of the tile grid; when a street tile gets too large all of them are made smaller. Every named street can be entered as a destination in the town and the
@@ -99,7 +101,7 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
     `pois` are points of interest at pieces of road of the graph (`carin.osm.pois`). Those at a road that is not on this map are
     left out. Without any the disc has neither their blocks nor their layer, and the list of categories is the donor's.
 
-    `road_tolerance` is by how many metres the line of a road can move for having fewer points (`thin.py`); 0 keeps all points.
+    `road_tolerance` is by how many metres the line of a road can move for having fewer points (`thin.py`); 0 keeps all points. `jobs` processes share the work on the street tiles.
 
     `shared_cuts` is for tests in the emulator only: see `streets.cut_roads`.
     """
@@ -113,11 +115,14 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
     for poi in pois:
         if poi.category != TOWN_CENTRE:                                 # that one lies on its road
             beside[poi.road].append(((poi.x - grid.x0) // STEP, (poi.y - grid.y0) // STEP))
+    stage("house numbers by street")
+    houses = houses_on(addresses, grid) if addresses else ()            # smaller tiles have the same root
     while True:
         try:
             tiles = build_street_tiles(graph, grid, constants.table, place, words=constants.street_words, sector=SECTOR, box=limits,
-                                       addresses=addresses, longest_numbered=longest_numbered, road_tolerance=road_tolerance, beside=beside,
-                                       shared_cuts=shared_cuts)
+                                       addresses=houses, longest_numbered=longest_numbered, road_tolerance=road_tolerance, beside=beside,
+                                       jobs=jobs, shared_cuts=shared_cuts)
+            stage("turn bans and closed barriers")
             placed = place_rules(tiles, grid, graph.roads, rules, closed or {})
             for tile in tiles.values():
                 tile.refuse_size()
@@ -130,10 +135,12 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
     if not tiles:
         raise ValueError("there are no roads in the area")
     # from here on neither the sizes of the tiles nor the offsets in them change
+    stage("coarse road level")
     if coarse_level is None:
         coarse_level = area_layers is not None
     coarse = build_coarse(tiles, grid, constants.table, sector=SECTOR) if coarse_level else Coarse(grid.side, left_out="it was not asked for")
 
+    stage("lists of streets")
     home = Town(disc_text(place.name), disc_text(place.region))
     lists = town_lists((run.label, (key, run.offset, run.count)) for key, tile in tiles.items() for run in street_runs(tile))
     everything = lists or {home: {}}
@@ -146,18 +153,23 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
     if centre is not None or home.name not in middles:
         west, south, east, north = box or graph.extent()
         middles[home.name] = [centre or ((west + east) / 2, (south + north) / 2)]
-    found = {town: _centre(town, tiles, grid, middles.get(town.name, ())) for town in lists}
+    stage("centres of towns")
+    own = _segments_by_town(tiles)
+    found = {town: _centre(own.get(town, ()), tiles, grid, middles.get(town.name, ())) for town in lists}
 
+    stage("points of interest at their segments")
     tied, without_place = _tied(pois, tiles, grid, lists)
     tied, surplus = fitting_pois(tied, disc_text(place.country), (grid.x0, grid.y0, grid.side))
     points = PoiLists(tied, disc_text(place.country)) if tied else None
 
+    stage("search blocks")
     db = Database(constants, categories=points.categories if points else None)
     search = SearchChain(db, {town: {street: len(runs) for street, runs in streets.items()} for town, streets in lists.items()}, pois=points)
     ids = {key: db.reserve(0x00, tile.size()) for key, tile in tiles.items()}
     number_ids = {key: db.reserve(NUMBERS, number_block_size(len(tile.numbers))) for key, tile in tiles.items()
                   if any(n.scheme != NO_NUMBERS for n in tile.numbers)}
     coarse_ids = {key: db.reserve(COARSE, t.size()) for key, t in coarse.tiles.items()}
+    stage("links between tiles")
     link_coarse(coarse, coarse_ids, tiles, ids, grid)
     for key, t in coarse.tiles.items():
         db.fill(coarse_ids[key], t.block())
@@ -167,6 +179,7 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
         db.fill(block_id, number_block(ids[key], tiles[key].numbers))
     for key, tile in tiles.items():
         db.fill(ids[key], tile.block())
+    stage("links of the lists, layers, database")
     position = {key: {offset: i for i, offset in enumerate(tile.tile.offsets()[0].values())} for key, tile in tiles.items()}
 
     def link(run: Run) -> Link:
@@ -192,27 +205,59 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
             lines = {block_id: line_count(data) for block_id, (_, data) in zip(ids_there, ready)}
     if points:
         db.append_layer(POI_LAYER, root, poi_tiles(points, root))
+    stage("database in one piece")
     return MapDatabase(db.build(), grid, tiles, ids, lines, links, found, number_ids, placed, coarse, left_out, tied, without_place + surplus)
 
 
 def build_map(data: MapInput, constants: DonorConstants, place: Place, *, box: Optional[Tuple[float, float, float, float]] = None,
               grid: Optional[TileGrid] = None, centre: Optional[LonLat] = None,
               longest_numbered: float = LONGEST_NUMBERED, coarse_level: Optional[bool] = None,
-              ground_rules: Optional[GroundRules] = None, road_tolerance: float = ROAD_TOLERANCE, shared_cuts: bool = False) -> MapDatabase:
+              ground_rules: Optional[GroundRules] = None, road_tolerance: float = ROAD_TOLERANCE, jobs: int = 1,
+              shared_cuts: bool = False) -> MapDatabase:
     """The database of everything `carin.osm.extract.read_extract` found; the options are those of `build_database`, and which parks and
-    ponds the map gets and how simple their outlines are. A map with ground (areas, railways, water) needs shapely."""
+    ponds the map gets and how simple their outlines are. A map with ground (areas, railways, water) needs shapely.
+
+    With `jobs` above 1 so many processes work at a time, where the system allows it: the ground is drawn beside the roads. The bytes are the same."""
     grid = grid or grid_for(box or data.graph.extent())
-    drawn = None
+    stage("ground")
+    drawn = drawing = None
     if data.ground:
         from .ground import GroundRules, draw_ground                  # imports shapely
-        drawn = draw_ground(data.ground, data.places, data.graph, (grid.x0, grid.y0, grid.side), place.country_id,
-                            rules=ground_rules or GroundRules())
-    built = build_database(data.graph, constants, place, box=box, grid=grid, centre=centre, centres=data.centres, rules=data.rules,
-                           closed=data.closed, addresses=data.addresses, longest_numbered=longest_numbered,
-                           area_layers=drawn and drawn.layers, coarse_level=coarse_level, pois=data.pois.pois,
-                           road_tolerance=road_tolerance, shared_cuts=shared_cuts)
-    built.ground = drawn
+
+        def draw() -> DrawnGround:
+            return draw_ground(data.ground, data.places, data.graph, (grid.x0, grid.y0, grid.side), place.country_id,
+                               rules=ground_rules or GroundRules(), jobs=jobs // 2)
+        if jobs > 1 and can_share():
+            drawing = Aside(draw)
+        else:
+            drawn = draw()
+            give_back()
+    try:
+        built = build_database(data.graph, constants, place, box=box, grid=grid, centre=centre, centres=data.centres, rules=data.rules,
+                               closed=data.closed, addresses=data.addresses, longest_numbered=longest_numbered,
+                               area_layers=_LayersLater(drawing) if drawing else drawn and drawn.layers, coarse_level=coarse_level, pois=data.pois.pois,
+                               road_tolerance=road_tolerance, jobs=jobs - jobs // 2 if drawing else jobs, shared_cuts=shared_cuts)
+        built.ground = drawing.result() if drawing else drawn
+    finally:
+        if drawing:
+            drawing.stop()
     return built
+
+
+class _LayersLater(Mapping[int, Sequence[Tuple[Box, bytes]]]):
+    """The layers of a ground that another process draws. Whoever looks at them waits for it."""
+
+    def __init__(self, drawing: Aside):
+        self.drawing = drawing
+
+    def __getitem__(self, index: int) -> Sequence[Tuple[Box, bytes]]:
+        return self.drawing.result().layers[index]
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(self.drawing.result().layers)
+
+    def __len__(self) -> int:
+        return len(self.drawing.result().layers)
 
 
 # ------------------------------------------------------------------ towns
@@ -236,16 +281,22 @@ def town_lists(runs: Iterable[Tuple[Label, Run]]) -> Dict[Town, Dict[Street, Lis
     return dict(lists)
 
 
-def _centre(town: Town, tiles: Dict[Key, StreetTile], grid: TileGrid, middles: Sequence[LonLat]) -> Tuple[Key, int]:
-    """The segment at the centre of a town or district. `middles` are the places of its name, the most important first: the first one
-    that is about as near to its segments as any is taken. Without one it is the middle of the segments."""
-    def inside(label: Label) -> bool:
-        return town in (Town(label.town, label.region), Town(label.district, label.town))
+def _segments_by_town(tiles: Mapping[Key, StreetTile]) -> Dict[Town, List[Tuple[Key, int]]]:
+    """(tile, index) of the segments of every town and district."""
+    found: Dict[Town, List[Tuple[Key, int]]] = defaultdict(list)
+    for key, street in tiles.items():
+        for i, label in enumerate(street.labels):
+            for town in {Town(label.town, label.region), Town(label.district, label.town)}:
+                found[town].append((key, i))
+    return found
 
+
+def _centre(own: Sequence[Tuple[Key, int]], tiles: Dict[Key, StreetTile], grid: TileGrid, middles: Sequence[LonLat]) -> Tuple[Key, int]:
+    """The segment at the centre of a town or district, one of its `own`. `middles` are the places of its name, the most important first: the
+    first one that is about as near to its segments as any is taken. Without one it is the middle of the segments."""
     places = [to_carin(*middle) for middle in middles]
     if len(places) != 1:
-        starts = [(box[0] + STEP * s.a.u, box[1] + STEP * s.a.v) for key, street in tiles.items() for box in [grid.box(key)]
-                  for s, label in zip(street.tile.segs, street.labels) if inside(label)]
+        starts = [(box[0] + STEP * s.a.u, box[1] + STEP * s.a.v) for key, i in own for box, s in [(grid.box(key), tiles[key].tile.segs[i])]]
         if places:
             east, north = (metres / STEP for metres in step_metres(grid))
             away = [min(math.hypot((x - u) * east, (y - v) * north) for u, v in starts) for x, y in places]
@@ -253,7 +304,7 @@ def _centre(town: Town, tiles: Dict[Key, StreetTile], grid: TileGrid, middles: S
         else:
             places = [tuple(sorted(values)[len(values) // 2] for values in zip(*starts))]
     x, y = places[0]
-    return centre_street(tiles, grid, x, y, inside)
+    return centre_street(tiles, grid, x, y, among=own)
 
 
 # ------------------------------------------------------------------ points of interest

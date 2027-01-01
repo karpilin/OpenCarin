@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Iterable, List, Mapping, Sequence, Tuple
 
-from .graph import Joined, LonLat, Road, split_ways
+from .graph import Joined, LonLat, Points, Road, split_ways
 
 
 def add_walkways(roads: Sequence[Road], ways: Iterable[dict], of_cars: Iterable[dict], at: Mapping[int, LonLat]) -> Tuple[List[Road], int]:
@@ -44,4 +44,4 @@ def _cut(road: Road, cuts: Mapping[LonLat, int]) -> List[Road]:
     points = road.points
     at = [0, *(i for i in range(1, len(points) - 1) if points[i] in cuts), len(points) - 1]
     nodes = [road.start, *(cuts[points[i]] for i in at[1:-1]), road.end]
-    return [replace(road, start=nodes[k], end=nodes[k + 1], points=points[a:b + 1]) for k, (a, b) in enumerate(zip(at, at[1:]))]
+    return [replace(road, start=nodes[k], end=nodes[k + 1], points=Points(points[a:b + 1])) for k, (a, b) in enumerate(zip(at, at[1:]))]
