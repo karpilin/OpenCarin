@@ -7,7 +7,7 @@ import pytest
 from carin.osm.graph import Filed, RoadGraph, build_graph, drivable, limit_kmh, oneway, speed_limit
 from carin.osm.numbers import NONE, Address, Numbers
 from carin.osm.rules import Ban, place_rules
-from carin.osm.streets import (LONGEST_NUMBERED, MAX_SHAPE, SMALLEST_ROOT, STEP, _cut, _open_parts, attributes, build_street_tiles,
+from carin.osm.streets import (LONGEST_NUMBERED, MAX_SHAPE, SMALLEST_ROOT, STEP, Ends, _cut, _open_parts, attributes, build_street_tiles,
                                centre_street, cut_off_streets, disc_text, grid_for, label_of, link_street_tiles, main_road_lines, step_metres, street_runs)
 from carin.parser.cf1.tile00 import Node, Seg, Tile00
 from carin.parser.geometry import road_segments
@@ -91,14 +91,19 @@ def test_incomplete_extract_is_an_error():
 
 # ------------------------------------------------------------------ cutting
 def test_cut_at_a_tile_edge_shares_the_point():
-    parts = list(_cut([(2000, 100), (2100, 200)], (W, H)))
+    line, cuts = [(2000, 100), (2100, 200)], set()
+    parts = list(_cut(line, (W, H), cuts))
     assert parts == [((0, 0), [(2000, 100), (2048, 148)]), ((1, 0), [(2048, 148), (2100, 200)])]
+    assert [list(_cut(line, (W, H), cuts))[0][1][-1] for _ in range(3)] == [(2048, 149), (2048, 147), (2048, 150)]      # the next ones give way
+    assert list(_cut(line, (W, H), None)) == parts
+    low = [[(2040, 1), (2056, 1)]] * 3                                       # never onto the corner of the tile
+    assert [list(_cut(p, (W, H), cuts))[0][1][-1][1] for p in low] == [1, 2, 3]
 
 
 @pytest.mark.parametrize("a, b", [((2040, 1016), (2056, 1032)), ((2056, 1032), (2040, 1016)), ((2040, 1032), (2056, 1016)),
                                   ((2047, 1023), (2049, 1025)), ((100, 100), (6000, 3500)), ((1, 1), (3, 3 * H + 5))])
 def test_cut_stays_inside_the_tiles_also_at_a_corner(a, b):
-    parts = list(_cut([a, b], (W, H)))
+    parts = list(_cut([a, b], (W, H), set()))
     assert parts[0][1][0] == a and parts[-1][1][-1] == b
     for (key, run), (nxt, following) in zip(parts, parts[1:]):
         assert run[-1] == following[0] and abs(key[0] - nxt[0]) + abs(key[1] - nxt[1]) == 1
@@ -109,12 +114,19 @@ def test_cut_stays_inside_the_tiles_also_at_a_corner(a, b):
 
 def test_loops_and_long_lines_are_split():
     loop = [(0, 0), (5, 0), (9, 9), (0, 5), (0, 0)]
-    parts = _open_parts(loop)
+    parts = _open_parts(loop, Ends((), GRID))
     assert [p[0] for p in parts] + [parts[-1][-1]] == [(0, 0), (9, 9), (0, 0)]
     long = [(i, i % 7) for i in range(1000)]
-    parts = _open_parts(long)
+    parts = _open_parts(long, Ends((), GRID))
     assert all(len(p) <= MAX_SHAPE + 2 for p in parts) and sum(len(p) - 1 for p in parts) == 999
-    assert _open_parts([(1, 1), (1, 1)]) == []
+    assert _open_parts([(1, 1), (1, 1)], Ends((), GRID)) == []
+
+
+def test_a_line_is_not_split_where_another_road_ends():
+    ends = Ends((), GRID)
+    ends.taken.add((99, 99))
+    (a, b), loop = _open_parts([(50, 50), (99, 99), (50, 50)], ends), _open_parts([(50, 50), (99, 99), (50, 50)], ends)
+    assert a == [(50, 50), (98, 99)] and b == a[::-1] and loop[0][-1] not in ((99, 99), (98, 99))       # once more, and the next one is taken too
 
 
 # ------------------------------------------------------------------ tiles
@@ -219,9 +231,9 @@ def test_a_road_that_only_dips_into_the_next_tile():
     nodes = {1: (2000, 100), 2: (2100, 500), 3: (2000, 900)}
     tiles, _ = linked(build_graph(elements(nodes, [(1, [1, 2, 3], {"highway": "residential"})])))
     assert [len(tiles[k].tile.nodes6) for k in ((0, 0), (1, 0))] == [2, 2]
-    nodes[1] = nodes[3] = (2000, 500)                                        # there and back over the same edge point
+    nodes[1] = nodes[3] = (2000, 500)                                        # there and back over the same place: two edge points
     tiles, _ = linked(build_graph(elements(nodes, [(1, [1, 2, 3], {"highway": "residential"})])))
-    assert [len(tiles[k].tile.nodes6) for k in ((0, 0), (1, 0))] == [1, 1]
+    assert [sorted(n.v for n in tiles[k].tile.nodes6) for k in ((0, 0), (1, 0))] == [[500, 501], [500, 501]]
     assert all(s.tile.check() == [] for s in tiles.values())
 
 
@@ -243,9 +255,12 @@ def test_node_flags():
     flags = lambda tile: {n.xy: n.flags for n in tile.nodes5 + tile.nodes6}
     found = flags(linked(build_graph(elements(nodes, ways)))[0][0, 0].tile)
     assert found == {(400, 500): 0xD100, (500, 500): 0xD500, (600, 600): 0xD100, (1948, 500): 0xD100, (W, 500): 0xE500}
-    ways += [(4, [2, 4], {"highway": "residential"}), (5, [7, 8], {"highway": "residential"})]     # both cross the edge at one point
-    found = flags(linked(build_graph(elements(nodes, ways)))[0][0, 0].tile)
-    assert found[500, 500] == 0xD000 and found[W, 500] == 0xF000
+    ways += [(4, [2, 4], {"highway": "residential"}), (5, [7, 8], {"highway": "residential"})]     # both cross the edge at one place
+    graph = build_graph(elements(nodes, ways))
+    found = flags(linked(graph)[0][0, 0].tile)
+    assert found[500, 500] == 0xD000 and found[W, 500] == found[W, 501] == 0xE500
+    shared = flags(linked(graph, shared_cuts=True)[0][0, 0].tile)
+    assert shared[W, 500] == 0xF000 and (W, 501) not in shared
 
 
 def test_neighbours_and_where_they_lie():
@@ -272,6 +287,15 @@ def test_a_slip_road_has_the_form_of_what_it_is_for(highway, form):
             s, = tiles[0, 0].tile.segs
             assert (s.raw[0x0B], s.raw[0x18]) == (form + slip - 1, slip)
             assert s.raw[0x10] == (0 if highway == "motorway_link" else 1 if trunks else 2)
+
+
+@pytest.mark.parametrize("highway, road_class", [("motorway", 0), ("motorway_link", 0), ("trunk", 1), ("trunk_link", 2), ("primary", 2), ("secondary", 3)])
+def test_a_roundabout_never_has_the_form_of_a_slip_road_or_a_motorway(highway, road_class):
+    """Form 12 on all 77,870 of them on the GB CD GBR_IR_13_14, in the classes 0 to 2 too."""
+    road = build_graph(elements(ways=[(1, [1, 11], {"highway": highway, "junction": "roundabout"})])).roads[0]
+    for slip in (0, 1, 2, 3):
+        s, = linked(RoadGraph((replace(road, slip=slip),)))[0][0, 0].tile.segs
+        assert (s.raw[0x10], s.raw[0x0B] & 15, s.raw[0x18], s.raw[0x11]) == (road_class, 12, 0, 0x26)
 
 
 def test_streets_in_another_script_have_no_name():

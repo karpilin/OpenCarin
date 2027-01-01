@@ -67,7 +67,7 @@ from typing import AbstractSet, Collection, Dict, Iterable, List, Mapping, Named
 from carin.parser.cf1.tile00 import Seg
 
 from .graph import BETWEEN, OFF, ON, Joined, LonLat, Plane, Road, Tags, drivable, road_kind
-from .streets import AGAINST_FLOW, WITH_FLOW, Key, Point, StreetTile, TileGrid, snap
+from .streets import AGAINST_FLOW, WITH_FLOW, Ends, Key, Point, StreetTile, TileGrid
 
 # ------------------------------------------------------------------ who may pass
 SHUT, PERMIT, DESTINATION, FREE = "shut", "permit", "destination", "free"
@@ -505,10 +505,10 @@ class _Stop(NamedTuple):
 
 
 class _Net:
-    """The segments of all tiles, by the points where they end."""
+    """The segments of all tiles, by the points where they end. `roads` are the ones the tiles were made from."""
 
-    def __init__(self, tiles: Mapping[Key, StreetTile], grid: TileGrid):
-        self.grid = grid
+    def __init__(self, tiles: Mapping[Key, StreetTile], grid: TileGrid, roads: Sequence[Road]):
+        self.ends = Ends(roads, grid)
         w, h = grid.steps
         self.at: Dict[Point, List[_Stop]] = defaultdict(list)
         self.other: Dict[Tuple[int, int], Tuple[Point, _Stop]] = {}        # (id of the segment, end) -> its other end
@@ -520,7 +520,7 @@ class _Net:
                     self.other[id(s), stop.end] = there
 
     def point(self, road: Road, node: int) -> Point:
-        return snap(road.points[0] if road.start == node else road.points[-1], self.grid)
+        return self.ends.point(node, road.points[0] if road.start == node else road.points[-1])
 
     def meet(self, road: Road, node: int) -> List[_Stop]:
         """The ends of the road's segments at one of its nodes: one, when the road is on the disc and no loop."""
@@ -580,14 +580,14 @@ def place_rules(tiles: Mapping[Key, StreetTile], grid: TileGrid, roads: Sequence
     this comes before sectors are given out; `streets.link_street_tiles` completes the entries.
 
     At a closed node there is an entry each way between any two roads that end there. Pedestrian streets need none."""
-    net = _Net(tiles, grid)
+    net = _Net(tiles, grid, roads)
     left_out: List[Tuple[str, str]] = []
 
     def entries() -> int:
         return sum(len(s.turns) for street in tiles.values() for s in street.tile.segs)
 
     for node, position in sorted(closed.items()):
-        here = [s for s in net.at.get(snap(position, grid), ()) if node in (s.road.start, s.road.end) and not s.road.on_foot]
+        here = [s for s in net.at.get(net.ends.point(node, position), ()) if node in (s.road.start, s.road.end) and not s.road.on_foot]
         reasons = [_add_entry(s, t, PHYSICAL) for s in here for t in here if t.segment is not s.segment]
         left_out += [(f"n{node}", reason) for reason in reasons if reason]
     walls = entries()

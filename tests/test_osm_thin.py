@@ -187,5 +187,7 @@ def digest(tolerance):
 
 
 def test_without_a_tolerance_the_bytes_are_those_of_the_first_maps():
-    """The digest was taken from the code that kept every point (commit 489aaf8)."""
-    assert digest(0) == "7929ff8f1055bace" != digest(ROAD_TOLERANCE)
+    """The digest was taken from the code that kept every point (commit 489aaf8), 7929ff8f1055bace. It changed twice since: by
+    the word of the closing segment record of the coarse tiles (`Tile00.build`), and by 1 or 2 m in the distance to the coarse level at +0x68 of two street
+    tiles, which is measured at the latitude of the tile now (`step_metres`)."""
+    assert digest(0) == "717b5c7177960d39" != digest(ROAD_TOLERANCE)

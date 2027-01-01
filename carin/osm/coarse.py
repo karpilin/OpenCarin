@@ -8,7 +8,7 @@ What the level is, with the rules of docs/carindb/03-road-network.md 6.7 that it
   the full roads, whether the street segments have them or not (`thin.py`).
 - A chain ends where the number of roads of the level is not two, where one of those attributes changes, and at the edge of a coarse
   tile; not at the edge of a street tile, nor where a smaller road joins. So every coarse node is a street node. Bits 15-14 of the node
-  flags name the highest level that has the node, on both levels alike.
+  flags name the highest level that has the node, on both levels alike. Bit 13 says that the node is at the edge of its own tile.
 - Banned turns and closed passages between two roads of the level are repeated on it. Here a chain ends at each of them.
 - Section 8 of a coarse tile is a grid of cells, each with the BLOCK_ID of the street tile under its middle, and the header of a street
   tile names the coarse tile above it (+0x58).
@@ -48,6 +48,7 @@ MAX_LENGTH = 0xFFFF                   # metres of a segment
 JOINED = 0.9                          # share of the street segments of the level that must hang together
 TOLERANCE = 8.0                       # metres that the line of a coarse segment may be off the streets
 LEVEL_BITS, ON_COARSE = 0xC000, 0x8000                                   # node flags: the highest level is 0x03 (0xC000: the street level)
+AT_EDGE = 0x2000                                                         # and: an edge node (section 6)
 PARENT, CELL_SIDE, COARSE_AWAY = 0x58, 0x5C, 0x68                        # header words
 WORDS = struct.pack(">8I", 0, 0, 0, NO_LEVEL, NO_LEVEL, NO_LEVEL, 0, 0x00010000)      # +0x54 on, as on every coarse tile of the GB CD
 OTHER_WAY = {0: 0, 1: 2, 2: 1, 3: 3}                                     # one-way bits seen from the other end
@@ -213,7 +214,7 @@ class _Chain:
         points = [self.ends[0]]
         for street, entered in self.parts:
             points += (street.points[::-1] if entered else street.points)[1:]
-        return simpler(points, step_metres(grid), TOLERANCE)[1:-1]
+        return simpler(points, step_metres(grid, self.parts[0][0].key[1]), TOLERANCE)[1:-1]
 
 
 def _chains(arms: Arms, bans: Iterable[_Ban], side: int, grid: TileGrid) -> List[_Chain]:
@@ -309,6 +310,7 @@ def _tiles(chains: Sequence[_Chain], bans: Iterable[_Ban], flags: Mapping[Point,
             beyond = next(iter(ending[point] - {key}), None)
             nodes[point] = node = Node(5 if beyond is None else 6, point[0] - corner[0], point[1] - corner[1], flags[point], ext=(0, 0, 0))
             if beyond is None:
+                node.flags &= ~AT_EDGE                                   # can be set when a chain is halved at the edge of a street tile
                 t.insert_node(node, road_class)
             else:
                 t.nodes6.append(node)
@@ -376,8 +378,8 @@ def _set_word(street: StreetTile, at: int, value: int) -> None:
 
 
 def _away(key: Key, nodes: Iterable[Point], grid: TileGrid) -> int:
-    """Metres from the corner of a street tile that is farthest from the level to the nearest node of it. On the GB CD the value is
-    near this one, how it is made exactly is not known."""
-    (w, h), (east, north) = grid.steps, step_metres(grid)
+    """Metres from the corner of a street tile that is farthest from the level to the nearest node of it, by the length of a degree at the tile.
+    On the GB CD the value is near this one, how it is made exactly is not known."""
+    (w, h), (east, north) = grid.steps, step_metres(grid, key[1])
     return max(1, round(max(min(math.hypot((x - u) * east, (y - v) * north) for u, v in nodes)
                             for x in (key[0] * w, key[0] * w + w) for y in (key[1] * h, key[1] * h + h))))

@@ -76,7 +76,8 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
                    rules: Sequence[Ban] = (),
                    closed: Optional[Mapping[int, LonLat]] = None, addresses: Sequence[Address] = (),
                    longest_numbered: float = LONGEST_NUMBERED, area_layers: Optional[AreaLayers] = None,
-                   coarse_level: Optional[bool] = None, pois: Sequence[Poi] = (), road_tolerance: float = ROAD_TOLERANCE) -> MapDatabase:
+                   coarse_level: Optional[bool] = None, pois: Sequence[Poi] = (), road_tolerance: float = ROAD_TOLERANCE,
+                   shared_cuts: bool = False) -> MapDatabase:
     """The database of a map of `graph`, or of its street tiles that touch `box` (west, south, east, north in degrees).
 
     `grid` overrides the choice of the tile grid; when a street tile gets too large all of them are made smaller. Every named street can be entered as a destination in the town and the
@@ -99,6 +100,8 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
     left out. Without any the disc has neither their blocks nor their layer, and the list of categories is the donor's.
 
     `road_tolerance` is by how many metres the line of a road can move for having fewer points (`thin.py`); 0 keeps all points.
+
+    `shared_cuts` is for tests in the emulator only: see `streets.cut_roads`.
     """
     country = constants.countries.get(place.country_id)
     if country is None:
@@ -113,7 +116,8 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
     while True:
         try:
             tiles = build_street_tiles(graph, grid, constants.table, place, words=constants.street_words, sector=SECTOR, box=limits,
-                                       addresses=addresses, longest_numbered=longest_numbered, road_tolerance=road_tolerance, beside=beside)
+                                       addresses=addresses, longest_numbered=longest_numbered, road_tolerance=road_tolerance, beside=beside,
+                                       shared_cuts=shared_cuts)
             placed = place_rules(tiles, grid, graph.roads, rules, closed or {})
             for tile in tiles.values():
                 tile.refuse_size()
@@ -194,7 +198,7 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
 def build_map(data: MapInput, constants: DonorConstants, place: Place, *, box: Optional[Tuple[float, float, float, float]] = None,
               grid: Optional[TileGrid] = None, centre: Optional[LonLat] = None,
               longest_numbered: float = LONGEST_NUMBERED, coarse_level: Optional[bool] = None,
-              ground_rules: Optional[GroundRules] = None, road_tolerance: float = ROAD_TOLERANCE) -> MapDatabase:
+              ground_rules: Optional[GroundRules] = None, road_tolerance: float = ROAD_TOLERANCE, shared_cuts: bool = False) -> MapDatabase:
     """The database of everything `carin.osm.extract.read_extract` found; the options are those of `build_database`, and which parks and
     ponds the map gets and how simple their outlines are. A map with ground (areas, railways, water) needs shapely."""
     grid = grid or grid_for(box or data.graph.extent())
@@ -206,7 +210,7 @@ def build_map(data: MapInput, constants: DonorConstants, place: Place, *, box: O
     built = build_database(data.graph, constants, place, box=box, grid=grid, centre=centre, centres=data.centres, rules=data.rules,
                            closed=data.closed, addresses=data.addresses, longest_numbered=longest_numbered,
                            area_layers=drawn and drawn.layers, coarse_level=coarse_level, pois=data.pois.pois,
-                           road_tolerance=road_tolerance)
+                           road_tolerance=road_tolerance, shared_cuts=shared_cuts)
     built.ground = drawn
     return built
 

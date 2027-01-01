@@ -3,7 +3,8 @@
 Steps, with the rules of docs/carindb/03-road-network.md 6.7 that they keep:
 
 1. `cut_roads`: every point is rounded to the grid of the tiles (steps of 64 CARIN units, 0.8 m x 1.3 m in England), and
-   every road is cut where it crosses a tile edge. Only cut points lie on an edge.
+   every road is cut where it crosses a tile edge. Only cut points lie on an edge, and no two cuts share a point: the second road
+   at a point takes the next free one along the edge. Ends of roads that are not one node in OpenStreetMap stay apart too.
 2. `number_pieces`, for a map with addresses: long pieces with houses along them are cut, because the software leads to a
    whole segment and not to a house on it (run in the emulator), and every piece gets the numbers of its houses.
 3. `build_street_tiles`: one `Tile00` per tile. The start node of a segment is its end with the lower (x, y), and the
@@ -25,6 +26,7 @@ import struct
 import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from carin.parser.cf1.tile00 import Node, Seg, Tile00
@@ -33,7 +35,7 @@ from carin.parser.iso import to_carin, to_wgs84
 from carin.serializer.scale_layer import MAIN_ROAD, ROAD, Box, Line, clip_line
 from carin.serializer.search import sort_key
 
-from .graph import BETWEEN, OFF, ON, WALKWAYS, Filed, LonLat, Plane, Road, RoadGraph
+from .graph import BETWEEN, OFF, ON, WALKWAYS, Filed, Joined, LonLat, Plane, Road, RoadGraph
 from .names import road_numbers
 from .numbers import NO_NUMBERS, Address, Numbers, locate, nearest_on, number_ranges
 from .thin import RING_TOLERANCE, ROAD_TOLERANCE, Whole, thinned
@@ -124,8 +126,10 @@ def attributes(road: Road) -> Attributes:
         form = (MOTORWAY_SLIP if road.highway == "motorway_link" else OTHER_SLIP) + road.slip
     if road.trunks:
         road_class = TRUNKS_CLASS
-    if road.oneway and road.highway in DUAL_WHEN_ONEWAY and not road.roundabout:
+    if road.oneway and road.highway in DUAL_WHEN_ONEWAY:
         form = DUAL
+    if road.roundabout:
+        form = SINGLE                                                 # whatever road it is part of: all 77,870 on the GB CD GBR_IR_13_14
     flags = NARROW if road.oneway and road_class > MAIN_CLASS else WIDE
     return Attributes(RESTRICTED_CLASS if road.restricted else road_class, speed, form,
                       ROUNDABOUT if road.roundabout else ORDINARY, flags | (BRIDGE if road.bridge else 0))
@@ -213,9 +217,11 @@ def grid_for(box: Tuple[float, float, float, float]) -> TileGrid:
     return TileGrid(corner[0], corner[1], side)
 
 
-def step_metres(grid: TileGrid) -> Tuple[float, float]:
-    """Length of a grid step in x and in y, in metres, in the middle of the root."""
-    x, y = grid.x0, grid.y0 + grid.side // 2
+@lru_cache(maxsize=4096)
+def step_metres(grid: TileGrid, row: Optional[int] = None) -> Tuple[float, float]:
+    """Length of a grid step in x and in y, in metres: in the middle of a row of tiles, or of the root. A step in x is shorter farther north, by
+    a fifth from the south of England to the north of Scotland."""
+    x, y = grid.x0, grid.y0 + (grid.side // 2 if row is None else row * grid.height + grid.height // 2)
     (lon0, lat0), (lon1, lat1) = to_wgs84(x, y), to_wgs84(x + STEP, y + STEP)
     plane = Plane(lat0)
     return (lon1 - lon0) * plane.kx, (lat1 - lat0) * plane.ky
@@ -235,21 +241,80 @@ def snap(lonlat: LonLat, grid: TileGrid) -> Point:
     return u + (u % w == 0), v + (v % h == 0)
 
 
-def _open_parts(run: Sequence[Point]) -> List[Sequence[Point]]:
+NEAR = sorted(((du, dv) for du in range(-4, 5) for dv in range(-4, 5)), key=lambda d: (d[0] ** 2 + d[1] ** 2, d))
+
+
+def _free_inside(point: Point, taken: AbstractSet[Point], steps: Tuple[int, int]) -> Point:
+    """The nearest grid point to `point`, itself to begin with, that is not in `taken`, in the same tile and not on its edge."""
+    (u, v), (w, h) = point, steps
+    for du, dv in NEAR:
+        if 0 < u % w + du < w and 0 < v % h + dv < h and (u + du, v + dv) not in taken:
+            return u + du, v + dv
+    raise ValueError(f"too many roads end at the grid point {point}")
+
+
+class Ends:
+    """Where the ends of roads lie: each at the grid point nearest to its node of OpenStreetMap (`snap`), but two nodes get one point
+    only when roads too short for the grid join them. Otherwise the disc would have a junction that does not exist. The node
+    that comes first in the order of the roads keeps its point, the other ones take the nearest free one."""
+
+    def __init__(self, roads: Iterable[Road], grid: TileGrid):
+        self.grid = grid
+        self.moved: Dict[int, Point] = {}                    # OSM node -> its point, where that is not the nearest one
+        at: Dict[Point, Dict[int, None]] = defaultdict(dict)                   # its nodes, in order
+        joined = Joined()
+        for road in roads:
+            if on_disc(road):
+                for node, position in ((road.start, road.points[0]), (road.end, road.points[-1])):
+                    at[snap(position, grid)][node] = None
+                if self.vanishes(road):
+                    joined.join(road.start, road.end)
+        self.taken: Set[Point] = set(at)
+        for point, nodes in at.items():
+            if len(nodes) > 1:
+                places = {joined.top(next(iter(nodes))): point}
+                for node in nodes:
+                    top = joined.top(node)
+                    if top not in places:
+                        places[top] = _free_inside(point, self.taken, grid.steps)
+                        self.taken.add(places[top])
+                    if places[top] != point:
+                        self.moved[node] = places[top]
+
+    def vanishes(self, road: Road) -> bool:
+        """The road is shorter than a grid step: it lies on one grid point."""
+        first = snap(road.points[0], self.grid)
+        return all(snap(p, self.grid) == first for p in road.points[1:])
+
+    def point(self, node: int, position: LonLat) -> Point:
+        return self.moved.get(node) or snap(position, self.grid)
+
+    def split(self, point: Point) -> Point:
+        """A free point at or beside `point`, for a cut inside a road, where no other road may begin."""
+        free = _free_inside(point, self.taken, self.grid.steps)
+        self.taken.add(free)
+        return free
+
+
+def _open_parts(run: List[Point], ends: Ends) -> List[List[Point]]:
     """`run` cut into parts whose ends differ and that have at most MAX_SHAPE points between the ends."""
     if len(run) < 2:
         return []
     if run[0] == run[-1]:
-        far = max(range(len(run)), key=lambda i: abs(run[i][0] - run[0][0]) + abs(run[i][1] - run[0][1]))
-        return _open_parts(run[:far + 1]) + _open_parts(run[far:]) if run[far] != run[0] else []
-    if len(run) > MAX_SHAPE + 2:
-        half = len(run) // 2
-        return _open_parts(run[:half + 1]) + _open_parts(run[half:])
-    return [run]
+        at = max(range(len(run)), key=lambda i: abs(run[i][0] - run[0][0]) + abs(run[i][1] - run[0][1]))
+        if run[at] == run[0]:
+            return []
+    elif len(run) > MAX_SHAPE + 2:
+        at = len(run) // 2
+    else:
+        return [run]
+    cut = ends.split(run[at])
+    return _open_parts([p for p in run[:at] if p != cut] + [cut], ends) + _open_parts([cut] + [p for p in run[at + 1:] if p != cut], ends)
 
 
-def _cut(points: Sequence[Point], steps: Tuple[int, int]) -> Iterable[Tuple[Key, List[Point]]]:
-    """(tile, points) of a polyline whose points are not on tile edges; neighbouring parts share the point on the edge."""
+def _cut(points: Sequence[Point], steps: Tuple[int, int], cuts: Optional[Set[Point]]) -> Iterable[Tuple[Key, List[Point]]]:
+    """(tile, points) of a polyline whose points are not on tile edges; neighbouring parts share the point on the edge. `cuts` are
+    the points on edges where a road is cut already: a cut takes the nearest free one along the edge and is added. None: cuts can share a point."""
     tile = [points[0][0] // steps[0], points[0][1] // steps[1]]
     run = [points[0]]
     for a, b in zip(points, points[1:]):
@@ -261,8 +326,13 @@ def _cut(points: Sequence[Point], steps: Tuple[int, int]) -> Iterable[Tuple[Key,
         for t, k, edge in sorted(crossings):
             j = 1 - k
             other = round(a[j] + t * (b[j] - a[j]))
-            other = min(max(other, tile[j] * steps[j] + 1), (tile[j] + 1) * steps[j] - 1)        # never a tile corner
+            lowest, highest = tile[j] * steps[j] + 1, (tile[j] + 1) * steps[j] - 1               # never a tile corner
+            other = min(max(other, lowest), highest)
             point = (edge, other) if k == 0 else (other, edge)
+            if cuts is not None:
+                places = (p for d in range(steps[j]) for p in (other + d, other - d) if lowest <= p <= highest)
+                point = next(p for p in ((edge, q) if k == 0 else (q, edge) for q in places) if p not in cuts)
+                cuts.add(point)
             if point != run[-1]:
                 run.append(point)
             yield (tile[0], tile[1]), run
@@ -273,19 +343,24 @@ def _cut(points: Sequence[Point], steps: Tuple[int, int]) -> Iterable[Tuple[Key,
     yield (tile[0], tile[1]), run
 
 
-def cut_roads(graph: RoadGraph, grid: TileGrid) -> Dict[Key, List[Piece]]:
-    """The pieces of the roads that go on the disc, per tile. Tiles outside the grid can be among them."""
+def cut_roads(graph: RoadGraph, grid: TileGrid, *, shared_cuts: bool = False) -> Dict[Key, List[Piece]]:
+    """The pieces of the roads that go on the disc, per tile. Tiles outside the grid can be among them.
+
+    No two roads are cut at one point of a tile edge, nor is one road cut there twice: at an edge node the software goes on in the
+    neighbour tile, and one with two roads would join them although they do not meet. The roads are cut in the order of the graph, the later one gives way.
+    `shared_cuts` leaves that out, to show in the emulator what it is good for (evidence/checks/osm_disc.py)."""
     tiles: Dict[Key, List[Piece]] = defaultdict(list)
+    ends = Ends(graph.roads, grid)
+    cuts: Optional[Set[Point]] = None if shared_cuts else set()
     for road in graph.roads:
-        if not on_disc(road):
+        if not on_disc(road) or ends.vanishes(road):
             continue
-        points: List[Point] = []
-        for p in road.points:
-            q = snap(p, grid)
-            if not points or q != points[-1]:
+        points = [ends.point(road.start, road.points[0])]
+        for q in [snap(p, grid) for p in road.points[1:-1]] + [ends.point(road.end, road.points[-1])]:
+            if q != points[-1]:
                 points.append(q)
-        for key, run in _cut(points, grid.steps):
-            for part in _open_parts(run):
+        for key, run in _cut(points, grid.steps, cuts):
+            for part in _open_parts(run, ends):
                 tiles[key].append(Piece(tuple(part), road))
     return dict(tiles)
 
@@ -309,10 +384,10 @@ def _found_numbers(tiles: Mapping[Key, Sequence[Piece]], addresses: Sequence[Add
     return {where[line]: numbers for line, numbers in number_ranges(located).items()}
 
 
-def _in_parts(piece: Piece, longest: float, grid: TileGrid, taken: Set[Point]) -> List[Piece]:
+def _in_parts(piece: Piece, longest: float, grid: TileGrid, row: int, taken: Set[Point]) -> List[Piece]:
     """`piece` in equal parts of at most `longest` metres. A cut is left out where it would meet a tile edge or a point of
     `taken`, the ends of all pieces: roads that only pass each other must not meet there."""
-    (w, h), (east, north) = grid.steps, step_metres(grid)
+    (w, h), (east, north) = grid.steps, step_metres(grid, row)
     points = piece.points
     legs = [math.hypot((b[0] - a[0]) * east, (b[1] - a[1]) * north) for a, b in zip(points, points[1:])]
     parts = math.ceil(sum(legs) / longest)
@@ -342,7 +417,7 @@ def number_pieces(tiles: Dict[Key, List[Piece]], addresses: Sequence[Address], g
         return tiles
     taken = {end for pieces in tiles.values() for p in pieces for end in (p.points[0], p.points[-1])}
     tiles = {key: [part for i, p in enumerate(pieces)
-                   for part in (_in_parts(p, longest, grid, taken) if (key, i) in numbered else [p])]
+                   for part in (_in_parts(p, longest, grid, key[1], taken) if (key, i) in numbered else [p])]
              for key, pieces in tiles.items()}
     numbered = _found_numbers(tiles, addresses, grid)
     return {key: [p._replace(numbers=numbered.get((key, i), p.numbers)) for i, p in enumerate(pieces)]
@@ -524,11 +599,11 @@ def separate_bearings(t: Tile00) -> None:
             seg.raw[0x0E if end == "a" else 0x0F] = bearing
 
 
-def _drawn(pieces: Sequence[Piece], grid: TileGrid, tolerance: float, beside: Mapping[tuple, Sequence[Point]]) -> List[Sequence[Point]]:
-    """The points that the segments of the pieces of a tile get. `beside`: see `build_street_tiles`."""
+def _drawn(pieces: Sequence[Piece], grid: TileGrid, row: int, tolerance: float, beside: Mapping[tuple, Sequence[Point]]) -> List[Sequence[Point]]:
+    """The points that the segments of the pieces of a tile of this row get. `beside`: see `build_street_tiles`."""
     if tolerance <= 0:
         return [p.points for p in pieces]
-    east, north = step_metres(grid)
+    east, north = step_metres(grid, row)
     at: Dict[int, List[Point]] = defaultdict(list)            # piece -> what lies beside it
     of_road = defaultdict(list)
     for i, p in enumerate(pieces):
@@ -591,7 +666,7 @@ def _street_tile(key: Key, pieces: Sequence[Piece], present: AbstractSet[Key], g
 def build_street_tiles(graph: RoadGraph, grid: TileGrid, table: dict, place: Place, *, words: bytes = b"",
                        sector: int = 2048, box: Optional[Box] = None, addresses: Sequence[Address] = (),
                        longest_numbered: float = LONGEST_NUMBERED, road_tolerance: float = ROAD_TOLERANCE,
-                       beside: Optional[Mapping[tuple, Sequence[Point]]] = None) -> Dict[Key, StreetTile]:
+                       beside: Optional[Mapping[tuple, Sequence[Point]]] = None, shared_cuts: bool = False) -> Dict[Key, StreetTile]:
     """The street tiles of `graph` inside `grid`, by tile, without the links between them.
 
     `table` is the disc's RECORD_SIZE_TABLE, `words` the header bytes +0x54 on that every tile gets. With `box` (CARIN units)
@@ -601,17 +676,17 @@ def build_street_tiles(graph: RoadGraph, grid: TileGrid, table: dict, place: Pla
 
     The segments get only the shape points that keep their lines within `road_tolerance` metres of the full ones, roundabouts within
     RING_TOLERANCE (`thin.py`); with 0 they get all. `beside` are points in steps from the corner of the grid by `Road.key`: points of
-    interest, that have to stay on their side of that road.
+    interest, that have to stay on their side of that road. `shared_cuts`: see `cut_roads`.
     """
     def wanted(key):
         x0, y0, x1, y1 = grid.box(key)
         return key in grid and (box is None or (x0 < box[2] and box[0] < x1 and y0 < box[3] and box[1] < y1))
 
-    cut = cut_roads(graph, grid)
+    cut = cut_roads(graph, grid, shared_cuts=shared_cuts)
     if addresses:
         cut = number_pieces(cut, addresses, grid, longest_numbered)
     pieces = {key: found for key, found in sorted(cut.items()) if found and wanted(key)}
-    return {key: _street_tile(key, found, pieces.keys(), grid, table, words, place, sector, _drawn(found, grid, road_tolerance, beside or {}))
+    return {key: _street_tile(key, found, pieces.keys(), grid, table, words, place, sector, _drawn(found, grid, key[1], road_tolerance, beside or {}))
             for key, found in pieces.items()}
 
 
@@ -697,9 +772,9 @@ def centre_street(tiles: Dict[Key, StreetTile], grid: TileGrid, x: int, y: int,
     position in CARIN units, where a road that is no main road counts as OFF_MAIN farther away. A road without a name is taken
     only when there is no other, and a pedestrian street only when there is nothing else, as on Sark: on CD 21462 26 of 35,576
     centres lie on one. Distances are measured to the points of a road."""
-    east, north = step_metres(grid)
     best = None
     for key, street in tiles.items():
+        east, north = step_metres(grid, key[1])
         x0, y0 = grid.box(key)[:2]
         for i, (points, label) in enumerate(zip(street.lines, street.labels)):
             if not wanted(label):
