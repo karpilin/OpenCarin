@@ -21,7 +21,7 @@ its `NOTES.md` at that commit. `flash_image.py` was ported from the mk4-nav-re w
 version just before it, whose sources of the processor, the drive, the flash, the sensors and the picture are the same. "An earlier version" below is an older one that can give other results.
 
 **Another commit of mk4emu:** change it in `requirements.txt`, and `VERSION` in `mk4emu_dep.py` with it. The numbers in this file, `KNOWN_MAPS` in `edit_roundtrip.py`, the digests in
-`unit_disc.py` and the claims FW-0073 to FW-0116 must then be measured again (`evidence run --only FW`, `accept_matrix.py --twice`, the commands below).
+`unit_disc.py` and the claims FW-0073 to FW-0117 must then be measured again (`evidence run --only FW`, `accept_matrix.py --twice`, the commands below).
 `evidence` is the runner of the claims; how to build it is in [`evidence/README.md`](../../evidence/README.md), section Runner. That needs cargo, which the image of `Dockerfile` does not have. Another installed version gives a warning.
 
 ## Requirements

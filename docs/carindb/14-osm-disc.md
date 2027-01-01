@@ -2,7 +2,7 @@
 
 > **Status: run in the emulator only.** The unmodified V32 software of the RoadRunner takes the disc in
 > [`tools/unit_emulator`](../../tools/unit_emulator/README.md), draws it, finds towns, streets, house numbers and points of interest, and guides along routes.
-> **Nothing was tried on a real unit**, and no disc was burned. FW-0089 to FW-0116 in the registry, all `verified` as runs in the emulator,
+> **Nothing was tried on a real unit**, and no disc was burned. FW-0089 to FW-0117 in the registry, all `verified` as runs in the emulator,
 > are about small discs with made-up maps. What was seen on the map of Chislehurst only is marked "no claim" and names its command.
 
 `tools/build_osm_disc.py` makes a whole CD image from an Overpass extract. The test map is 80 km² of south-east London around
@@ -305,13 +305,43 @@ Around Kidbrooke it is 7.4 points per km (37.5 before), at the M25 8.5 (29.8). T
 **The look of the first maps** comes back with `--road-tolerance 0 --old-ground`. The checker has no option for `--old-ground`: it reports faults for all that the rules of 3.4 changed. For the made-up maps of section 4.1 this gives the bytes of before (`tests/test_osm_disc_check.py`). For a map from OSM it does not quite: slip roads and the reading of speed limits (3.1) have no such option, from 1 km up roads of class 3 come back only where there is ground,
 pedestrian streets go with `--without pedestrian`, and the garages of all makes with a changed table (`only_brand = "BMW"`).
 
+### 3.6 Roads at tile edges
+
+A road that leaves a street tile is cut at the edge. Each half ends at a node of section 6, and the two nodes of a place name each other. Each segment also names the next one at its node (`+0x06`, `+0x08`).
+Inside a tile these links go round and come back to the first segment; **at an edge node the last one is 0, however many segments there are** (CD 21462 and DVD 21729, ROAD-0064; [`03-road-network.md`](03-road-network.md) section 6.7).
+
+Until now the tool put two roads that crossed an edge within about a metre of each other on one node and closed the links to a ring. On a map of the main roads around Luton that was so at two places, one of them
+the M1 and a slip road beside it north of the junction with the A5 (51.9281,-0.4957). Two things go wrong there, each shown in the emulator on a made-up map of a bridge that stands on a tile edge (FW-0117; `evidence/checks/osm_disc.py`, `--map edge edges`):
+
+| The two roads at the edge | Route |
+|---|---|
+| a node each | 89 km, the only way there is |
+| one node, links in a ring | none |
+| one node, last link 0 | 45 km, by a turn from the road below to the one on the bridge |
+
+Near Luton a trip of 99 km along the M1 was shown as 105 km, the way around that piece of motorway; with the rules below as 100 km. The map looked the same, so nothing on the screen warns of it. A short trip need not show it either.
+
+The tool keeps these rules (`osm/streets.py`, `osm/coarse.py`, `parser/cf1/tile00.py`):
+
+- **One road, one edge node.** A road that would be cut where another one is already takes the next free grid step along the edge, 0.8 m on a level edge, 1.3 m on an upright one. Roads that share a node in OSM meet at that node, inside a tile.
+- Roads do not meet inside a tile either when only the rounding to the grid puts their ends on one point: the later one moves by a step. On the three test areas this never happened.
+- The links at an edge node end with 0 and begin with the road that points straight out of the tile.
+- A node on the edge of a street tile, but inside a coarse one, has no edge bit (`0x2000`) in the coarse tile (ROAD-0065).
+- Word 0 of the closing record of section 4 is 0 in a street tile; in a coarse tile it is the start node of the last segment (ROAD-0066).
+- A roundabout has the form of way 12, never that of a motorway or a slip road (ROAD-0067).
+
+The checker tests each from the bytes of the disc, with code of its own: "node chains", "edge nodes", "false junctions" (needs `--osm`), "edge bit", "closing record", "roundabouts". With `--chains` it looks at the road tiles alone, for any disc, in
+about 3 minutes for a CD: CD 21462 has no fault, and 7,572 edge nodes with more than one segment (whether the roads meet there was not looked at). With `--junctions` it does the same for
+a map of this tool, where such a node is a fault, and with `--osm` it also looks for false junctions, and names the segments whose road it does not find ("road shapes"); that is for large maps, on which the whole check takes long. "Unusual, no fault" counts what the discs do not have or hardly have but the software was not seen to mind: street tiles of more than 16 KB, nodes
+that can only be entered or only be left, two segments with the same ends and bearings, segments of 1 m, nodes of more than 7 segments, dead ends of the coarse level where streets go on.
+
 ## 4. What the software does with it
 
 ### 4.1 Claims
 
 The checks build discs of their own from made-up maps in the North Sea with the same code and donor (`evidence/checks/osm_disc.py`; FW-0089 mostly uses original
-discs). FW-0090 to FW-0095 are about 13 roads and nothing else, FW-0096 to FW-0116 about the maps of `evidence/checks/invented_map.py`: one with ground, two towns, house
-numbers and a street for every rule about driving, the same with points of interest and a slow road, two long ones, and one road whose class is changed from disc to disc. For a rule the check compares the length of the route with that on the same map without the rule.
+discs). FW-0090 to FW-0095 are about 13 roads and nothing else, FW-0096 to FW-0117 about the maps of `evidence/checks/invented_map.py`: one with ground, two towns, house
+numbers and a street for every rule about driving, the same with points of interest and a slow road, two long ones, one road whose class is changed from disc to disc, and a bridge on a tile edge. For a rule the check compares the length of the route with that on the same map without the rule.
 
 | Fact | Claim |
 |---|---|
@@ -343,6 +373,7 @@ numbers and a street for every rule about driving, the same with points of inter
 | The colour and width of a road at 100 to 500 m follow its class (3.1) | FW-0114 |
 | At 1, 2 and 5 km the roads are the lines of `0x16` and `0x15`, in the look of their category; the class of the street does not matter | FW-0115 |
 | **Roads and roundabouts of class 0 and 1 are missing at 100 to 500 m when `0x16` has no line for them**; class 2 and lower come from the street tiles | FW-0116 |
+| **Links that form a ring at an edge node cost a trip of 89 km its route.** When they end with 0 there is one, but two roads on one edge node are then joined, also when they only cross: 45 instead of 89 km (3.6) | FW-0117 |
 
 `evidence run --only FW-0089` runs one of them (`evidence/README.md`); the commands are in `evidence/claims/firmware.toml`. When a map gets new
 block types, `evidence/checks/osm_disc.py` ends with an error (code 3) until its `TYPES`, `expected_types` and the claims fit again.
@@ -425,11 +456,22 @@ What the software does with points of interest in general is FW-0107 to FW-0112 
   **Three forbid turning back into the same road (`no_u_turn` with one way as `from` and `to`). Two of these were tried and changed neither route nor arrow.** The car stood on that
   road itself, so this may be a turn in the middle of the road; that this form works was never seen.
 - The coarse levels `0x02` and `0x01`, packing (`COMPRESSION_FLAG` 1), and maps larger than one grid (about 52 x 84 km by calculation).
+- On a map that is tall, house numbers and points of interest are measured with the width of a degree in its middle; 1 degree farther north or south that is about 2 % off, so a point near two streets could go to the
+  other one. On the test areas (up to 0.08 degrees) it makes no difference. The distance to the coarse level (`+0x68`) and the thinning of lines use the width at the tile.
+- The checker needs much memory for a large map: 6 GB and 4 minutes for the main roads of Great Britain and Ireland with `--osm`, 2 minutes with `--junctions`. Its test of the service roads
+  (`Extract._lanes`) grows with the square of their number and was not tried on a country with all its small roads. On a map of a few hundred metres its tolerance of 0.5 % for the length of all roads is too narrow: a few grid steps exceed it.
+- The checker takes two roads for a false junction only where more segments end than the larger of the two junctions of OSM has roads, because two roads within a metre of each other cannot be told apart otherwise.
+  Where a road of that junction is missing on the disc too, it can miss one; the missing road is then reported.
+  The checks of directions, road numbers and slip roads have no such guard, so for two roads that lie that close together they can report a fault that is none.
 - Offsets in a street tile end at 64 KB, about 1,700 segments on a made-up street grid. Where one tile has more, all street tiles of the map are made smaller, down to 100 x 160 m; each halving
   of their height halves the largest map too.
 - An entry of a street list holds 255 pieces of a street, and all entries of one name in a town have 16 KB together. Of a longer list the smallest pieces are left out; the tool names them.
   The test map has at most a few dozen.
 - Values from other sources than OSM: road class, speed and form of way come from a table fitted to CD 21462 (`carin/osm/streets.py`); of the speed limits only fast trunk roads and slow streets (3.1) are used. Road numbers are read in their British form only.
+
+- Header of a street tile: no disc shows what belongs in `+0x60` and `+0x64`, the distances to the levels `0x01` and `0x02`, when these levels are missing, since every original has all three. This map has the value `0x20C49B`
+  there, more than any distance found on the discs, which the software takes as "none" (FW-0105). The bytes `+0x59` and `+0x5B` belong to the BLOCK_ID of the coarse tile above (`+0x58`), its sector and its length; those of this map are inside the range of CD 21462.
+- At four places of the test map, and 15 around Kidbrooke, the coarse level ends where streets go on. On CD 21462 it never does.
 
 Open: whether a real unit takes such a disc. The emulator knows no medium, no copy protection and no read errors.
 
