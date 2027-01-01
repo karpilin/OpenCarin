@@ -686,8 +686,37 @@ impl Tile00 {
                 out.push((s.raw[0x0F], i, 1u8, i));
             }
         }
-        out.sort_by_key(|x| (x.0, x.1, x.2));
+        self.sort_cycle(id, &mut out);
         out
+    }
+
+    /// The bearing with which the cycle of a node begins: out of the tile at an edge node (S6), else 0 (north).
+    fn outward(&self, id: usize) -> u8 {
+        let n = &self.nodes[id];
+        if n.sec != 6 {
+            return 0;
+        }
+        if n.u == 0 {
+            return 192;
+        }
+        if self.frame.is_some_and(|f| n.u as i64 == f.width >> VERTEX_SHIFT) {
+            return 64;
+        }
+        if n.v == 0 { 128 } else { 0 }
+    }
+
+    /// (bearing, position, side, segment) of the segments at a node, in the order of its cycle.
+    fn sort_cycle(&self, id: usize, members: &mut [(u8, usize, u8, usize)]) {
+        let start = self.outward(id);
+        members.sort_by_key(|x| (x.0.wrapping_sub(start), x.1, x.2));
+    }
+
+    /// What member k of a node's cycle names as the next segment: a ring at an inner node, an open end at an edge node.
+    fn after(&self, id: usize, members: &[(u8, usize, u8, usize)], k: usize) -> Option<usize> {
+        if self.nodes[id].sec == 6 && k == members.len() - 1 {
+            return None;
+        }
+        Some(members[(k + 1) % members.len()].3)
     }
 
     fn rebuild_cycles(&mut self) {
@@ -699,7 +728,7 @@ impl Tile00 {
         let ids: Vec<usize> = self.order5.iter().chain(&self.order6).copied().collect();
         for id in ids {
             let mut m = by_node.get(&id).cloned().unwrap_or_default();
-            m.sort_by_key(|x| (x.0, x.1, x.2));
+            self.sort_cycle(id, &mut m);
             if m.is_empty() {
                 self.nodes[id].first = None;
                 continue;
@@ -708,10 +737,7 @@ impl Tile00 {
             for k in 0..m.len() {
                 let side = m[k].2;
                 let s = m[k].3;
-                let mut nxt = Some(m[(k + 1) % m.len()].3);
-                if self.nodes[id].sec == 6 && m.len() == 1 {
-                    nxt = None;
-                }
+                let nxt = self.after(id, &m, k);
                 if side == 0 { self.segs[s].nxt_a = nxt } else { self.segs[s].nxt_b = nxt }
             }
         }
@@ -737,6 +763,23 @@ impl Tile00 {
     }
 
     /// Violations of the layout rules, as messages (empty = the tile follows all of them).
+    /// Roads of junction type 9 lead from the end of `owner` that a section 10 flag names to `target`. A way over such roads that reaches the edge
+    /// of the tile counts too, because it can come back in.
+    fn inside_junction(&self, owner: &Seg, target: &Seg, flag: usize) -> bool {
+        let (mut todo, mut seen) = (vec![if flag & 1 == 1 { owner.b } else { owner.a }], BTreeSet::new());
+        while let Some(node) = todo.pop() {
+            let onward: Vec<usize> =
+                self.segs.iter().filter(|s| s.raw[0x11] & 15 == 9 && (s.a == node || s.b == node)).flat_map(|s| [s.a, s.b]).collect();
+            if node == target.a || node == target.b || (self.nodes[node].sec == 6 && !onward.is_empty()) {
+                return true;
+            }
+            if seen.insert(node) {
+                todo.extend(onward);
+            }
+        }
+        false
+    }
+
     pub fn check(&self) -> Vec<String> {
         let mut bad = Vec::new();
         let n_s = self.segs.len();
@@ -764,12 +807,12 @@ impl Tile00 {
                     bad.push(format!("S4[{i}] points at a segment that is not in the tile"));
                 }
             }
-            for (_tid, tgt, _) in &s.turns {
+            for (_tid, tgt, flag) in &s.turns {
                 if let Tgt::Seg(j) = tgt {
                     if *j < n_s {
                         let t = &self.segs[*j];
-                        if ![s.a, s.b].iter().any(|n| *n == t.a || *n == t.b) {
-                            bad.push(format!("S10 entry of S4[{i}] targets S4[{j}], no shared node"));
+                        if ![s.a, s.b].iter().any(|n| *n == t.a || *n == t.b) && !self.inside_junction(s, t, *flag) {
+                            bad.push(format!("S10 entry of S4[{i}] targets S4[{j}], no shared node and no way there over roads of junction type 9"));
                         }
                     }
                 }
@@ -818,13 +861,10 @@ impl Tile00 {
                 continue;
             }
             if nd.first != Some(m[0].3) {
-                bad.push(format!("node ({}, {}): first segment is not the smallest bearing", xy.0, xy.1));
+                bad.push(format!("node ({}, {}): first segment is not the one the cycle begins with", xy.0, xy.1));
             }
             for (k, &(_, _, side, s)) in m.iter().enumerate() {
-                let mut want = Some(m[(k + 1) % m.len()].3);
-                if nd.sec == 6 && m.len() == 1 {
-                    want = None;
-                }
+                let want = self.after(id, &m, k);
                 let have = if side == 0 { self.segs[s].nxt_a } else { self.segs[s].nxt_b };
                 if have != want {
                     bad.push(format!("node ({}, {}): next-segment link of S4[{s}] breaks the cycle", xy.0, xy.1));
@@ -941,6 +981,63 @@ mod tests {
         let mut e = vec![0u8; 8];
         e[7] = 1;
         assert_eq!(text_end(&e, 2), 7); // clamped to len - 1
+    }
+
+    /// An empty tile of 2048 x 1024 steps with the nodes (section, u, v) and, per segment, (start, end, bearing there, bearing here).
+    fn made_up(nodes: &[(u8, usize, usize)], segs: &[(usize, usize, u8, u8)]) -> Tile00 {
+        let segs = segs
+            .iter()
+            .map(|&(a, b, out, back)| {
+                let mut raw = vec![0u8; 32];
+                (raw[0x0E], raw[0x0F]) = (out, back);
+                Seg {
+                    raw, a, b, nxt_a: None, nxt_b: None, shape: vec![], turns: vec![], tmc: vec![], tolls: vec![], signs: vec![], name: 0,
+                }
+            })
+            .collect::<Vec<_>>();
+        let of = |sec: u8| (0..nodes.len()).filter(|&i| nodes[i].0 == sec).collect::<Vec<_>>();
+        Tile00 {
+            table: HashMap::new(), prolog: vec![], tile_id: 0, groups: vec![[segs.len(), of(5).len()]], segs, s4_sentinel: vec![],
+            order5: of(5), order6: of(6),
+            nodes: nodes.iter().map(|&(sec, u, v)| Node { sec, u, v, flags: 0, first: None, ext: None }).collect(),
+            passive: BTreeMap::new(), raw_sections: BTreeMap::new(), gaps: BTreeMap::new(), blob: vec![], extra_sectors: 0,
+            zero_empty: BTreeSet::new(), frame: Some(Frame { x0: 0, y0: 0, width: 2048 << VERTEX_SHIFT, height: 1024 << VERTEX_SHIFT }), rec: [0; 15],
+        }
+    }
+
+    /// The links of an edge node end with none, however many segments it has; those of an inner node are a ring.
+    #[test]
+    fn the_chain_of_an_edge_node_has_an_end() {
+        // node 1 at the lower edge: segments to the north-east (bearing 32) and the north-west (224); nodes 2 and 3 are their other ends
+        let mut t = made_up(&[(5, 10, 500), (6, 100, 0), (5, 200, 500)], &[(0, 1, 96, 224), (1, 2, 32, 160), (0, 2, 64, 192)]);
+        t.rebuild_cycles();
+        assert_eq!(t.nodes[1].first, Some(0)); // begins at the bearing out of the tile, 128, so the north-west comes first
+        assert_eq!((t.segs[0].nxt_b, t.segs[1].nxt_a), (Some(1), None));
+        assert_eq!((t.nodes[0].first, t.segs[2].nxt_a, t.segs[0].nxt_a), (Some(2), Some(0), Some(2)));
+        assert!(t.check().is_empty(), "{:?}", t.check());
+        t.segs[1].nxt_a = Some(0); // the ring that stops routes at the edge
+        assert!(t.check().iter().any(|m| m.contains("breaks the cycle")));
+        for (at, first) in [((6, 0, 50), 192), ((6, 2048, 50), 64), ((6, 50, 1024), 0), ((6, 50, 0), 128), ((5, 50, 0), 0)] {
+            assert_eq!(made_up(&[at], &[]).outward(0), first);
+        }
+    }
+
+    /// A ban may lead over roads of junction type 9 between its two roads, also over the edge of the tile.
+    #[test]
+    fn a_ban_over_the_inside_of_a_junction() {
+        // segment 0, then 1 from its end to the edge or to segment 2
+        let chain = |sec: u8| made_up(&[(5, 10, 500), (5, 20, 500), (sec, 30, if sec == 6 { 0 } else { 500 }), (5, 40, 500), (5, 50, 500)],
+                                      &[(0, 1, 64, 192), (1, 2, 64, 192), (if sec == 6 { 3 } else { 2 }, 4, 64, 192)]);
+        for sec in [5, 6] {
+            let mut t = chain(sec);
+            t.rebuild_cycles();
+            t.segs[0].turns = vec![(0, Tgt::Seg(2), 1)];
+            assert_eq!(t.check(), ["S10 entry of S4[0] targets S4[2], no shared node and no way there over roads of junction type 9"]);
+            t.segs[1].raw[0x11] = 0x29;
+            assert!(t.check().is_empty(), "{:?}", t.check());
+            t.segs[0].turns[0].2 = 0; // from the other end of segment 0
+            assert_eq!(t.check().len(), 1);
+        }
     }
 
     #[test]

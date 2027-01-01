@@ -257,7 +257,7 @@ mod tests {
 
     #[test]
     fn node_messages_are_matched_like_the_python_regex() {
-        assert_eq!(node_xy("node (12, 345): first segment is not the smallest bearing"), Some((12, 345)));
+        assert_eq!(node_xy("node (12, 345): first segment is not the one the cycle begins with"), Some((12, 345)));
         assert_eq!(node_xy("node (0, 7) has no segment but points at one"), Some((0, 7)));
         assert_eq!(node_xy("S5 node (1, 2) has lowest class 3 but sits in level group 4"), None);
         assert_eq!(node_xy("node (x, 1)"), None);

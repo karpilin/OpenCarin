@@ -17,7 +17,8 @@ every one of these is an absolute in-tile byte offset of the decoded block):
                        T[9]+0 street record (S2)               T[9]+4 first S11 signpost
                        The S7 / S10 / S11 / S12 / S13 pointers are monotone: a segment owns the
                        entries from its pointer to the next segment's (the sentinel closes the last).
-  S5, S6 (node)        +0x04 first segment of the node cycle (S4, 0 = none)
+  S5, S6 (node)        +0x04 first segment of the node cycle (S4, 0 = none). At an edge node (S6) the last segment of the
+                       cycle has 0 for the next one: no more roads in this tile, go on in the neighbour's
   S3 (level group)     +0 first segment (S4)   +2 first node (S5); the sentinel is the end
   S10, S13 (turn, toll) +4 target segment (S4) when the u32 BLOCK_ID at +0 is the tile's own
   S11 (signpost)       +0 +2 text
@@ -111,6 +112,7 @@ class Tile00:
         self.sector = SECTOR                      # unit of the block length: build() pads to it
         self.align: Optional[int] = None          # None: `gaps` as they are; n: every section starts at a multiple of n
         self.coarse = False
+        self.frame = None                         # geometry.TileFrame
         self.zero_empty: set = set()
 
     # ------------------------------------------------------------------ create
@@ -434,6 +436,8 @@ class Tile00:
                 cur[11] += 6
         o = start[4] + rec4 * n4                                   # sentinel
         out[o:o + rec4] = self.s4_sentinel
+        if self.coarse:                                            # names the first node of the last segment; 0 on street tiles
+            p16(o, node_off[id(segs[-1].a)] if segs else 0)
         for f, sec in fields:
             p16(o + f, cur[sec])
         # S3
@@ -470,7 +474,9 @@ class Tile00:
     # Rules the unit needs (03-road-network.md 6.7): a segment's start node is the end with the lower
     # (x, y); the S5 nodes are (x, y)-sorted inside their level group; level group k holds the
     # segments of road class k (+0x10 & 15) and the S5 nodes whose lowest class is k; the segments at a
-    # node form a cycle, clockwise by the bearing leaving the node, from the smallest.
+    # node form a cycle, clockwise by the bearing leaving the node, from the smallest. At an edge node (S6)
+    # they are no ring but a chain that ends with 0, however many they are, and it begins at the bearing
+    # that points straight out of the tile, so the twin's segments come before it and after it.
     # `build()` does not enforce them: `check()` reports what is broken, `normalize()` repairs the
     # derived parts (node order, node cycles).
 
@@ -520,6 +526,21 @@ class Tile00:
             self.groups[g][1] -= 1
         del lst[i]
 
+    def _outward(self, node: Node) -> int:
+        """The bearing with which the cycle of a node begins: out of the tile at an edge node, else 0 (north)."""
+        if node.sec != 6:
+            return 0
+        from ..geometry import VERTEX_SHIFT
+        if node.u == 0:
+            return 192
+        if self.frame is not None and node.u == self.frame.width >> VERTEX_SHIFT:
+            return 64
+        return 0 if node.v else 128
+
+    def _in_order(self, node: Node, members: list[tuple]) -> list[tuple]:
+        start = self._outward(node)
+        return sorted(members, key=lambda x: ((x[0] - start) % 256,) + x[1:3])
+
     def members(self, node: Node) -> list[tuple]:
         """(bearing, position, 'a'|'b', seg) of the segments at a node, in cycle order."""
         out = []
@@ -528,7 +549,14 @@ class Tile00:
                 out.append((s.raw[0x0E], i, "a", s))
             if s.b is node:
                 out.append((s.raw[0x0F], i, "b", s))
-        return sorted(out, key=lambda x: x[:3])
+        return self._in_order(node, out)
+
+    @staticmethod
+    def _after(node: Node, members: list[tuple], k: int) -> Optional[Seg]:
+        """What member k of a node's cycle names as the next segment: a ring at an inner node, an open end at an edge node."""
+        if node.sec == 6 and k == len(members) - 1:
+            return None
+        return members[(k + 1) % len(members)][3]
 
     def rebuild_cycles(self, nodes=None) -> None:
         """Set `first` of the given nodes (default all) and the next-segment links of their segments."""
@@ -537,16 +565,13 @@ class Tile00:
             by_node.setdefault(id(s.a), []).append((s.raw[0x0E], i, "a", s))
             by_node.setdefault(id(s.b), []).append((s.raw[0x0F], i, "b", s))
         for nd in (self.nodes5 + self.nodes6) if nodes is None else nodes:
-            m = sorted(by_node.get(id(nd), []), key=lambda x: x[:3])
+            m = self._in_order(nd, by_node.get(id(nd), []))
             if not m:
                 nd.first = None
                 continue
             nd.first = m[0][3]
             for k, (_, _, side, s) in enumerate(m):
-                nxt = m[(k + 1) % len(m)][3]
-                if nd.sec == 6 and len(m) == 1:
-                    nxt = None                                       # edge nodes: a lone segment has no successor
-                setattr(s, "nxt_a" if side == "a" else "nxt_b", nxt)
+                setattr(s, "nxt_a" if side == "a" else "nxt_b", self._after(nd, m, k))
 
     def normalize(self) -> None:
         """Sort every group's S5 nodes by (x, y) and rebuild all node cycles."""
@@ -601,12 +626,9 @@ class Tile00:
                     bad.append(f"node {nd.xy} has no segment but points at one")
                 continue
             if nd.first is not m[0][3]:
-                bad.append(f"node {nd.xy}: first segment is not the smallest bearing")
+                bad.append(f"node {nd.xy}: first segment is not the one the cycle begins with")
             for k, (_, _, side, s) in enumerate(m):
-                want = m[(k + 1) % len(m)][3]
-                if nd.sec == 6 and len(m) == 1:
-                    want = None
-                if (s.nxt_a if side == "a" else s.nxt_b) is not want:
+                if (s.nxt_a if side == "a" else s.nxt_b) is not self._after(nd, m, k):
                     bad.append(f"node {nd.xy}: next-segment link of S4[{self.segs.index(s)}] breaks the cycle")
         return bad
 

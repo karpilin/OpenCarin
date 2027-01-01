@@ -112,6 +112,66 @@ def test_check_reports_broken_rules():
     assert any("level group" in m for m in t.check())
 
 
+def with_an_edge_node(at, others):
+    """The made-up tile with an edge node (section 6) at `at` and segments from it to the nodes with the indexes `others`."""
+    t = Tile00.parse(made_up(), TABLE)
+    node = Node(6, *at, 0xF000, ext=(0x01234603, 0, 0))
+    t.nodes6.append(node)
+    for i in others:
+        s = Seg(t.segs[0].raw, 26)
+        s.raw[0x10] = 1
+        s.a, s.b = sorted((node, t.nodes5[i]), key=lambda n: n.xy)
+        t.insert_seg(s, 1)
+        t.finalize(s)
+    t.rebuild_cycles()
+    return t, node
+
+
+@pytest.mark.parametrize("others", [(3,), (3, 4), (0, 3, 4)])
+def test_the_chain_of_an_edge_node_ends_with_0(others):
+    """However many segments it has; the links of an inner node are a ring. So on all 7,572 edge nodes with two or more segments of the GB CD GBR_IR_13_14."""
+    t, node = with_an_edge_node((0, 30), others)
+    d = t.build()
+    offsets = {id(s): o for s, o in zip(t.segs, t.offsets()[0].values())}
+    at, found = t.offsets()[2][id(node)], []
+    link = struct.unpack_from(">H", d, at + 4)[0]
+    while link:
+        found.append(link)
+        link = struct.unpack_from(">H", d, link + (6 if struct.unpack_from(">H", d, link)[0] == at else 8))[0]
+        assert len(found) <= len(others)
+    assert len(found) == len(others) and not any("cycle" in b for b in t.check())
+    last = next(s for s in t.segs if offsets[id(s)] == found[-1])
+    setattr(last, "nxt_a" if last.a is node else "nxt_b", node.first)                # a ring: on a disc no route crosses this node
+    assert any("breaks the cycle" in b for b in t.check()) and any("breaks the cycle" in b for b in Tile00.parse(t.build(), TABLE).check())
+
+
+@pytest.mark.parametrize("at, begins", [((0, 30), 192), ((1536, 30), 64), ((30, 0), 128), ((30, 1536), 0)])
+def test_the_chain_of_an_edge_node_begins_outside_the_tile(at, begins):
+    """At the bearing that points straight out of the tile, as the CDs have it, and not at north."""
+    t, node = with_an_edge_node(at, (3, 4, 0))
+    bearings = [m[0] for m in t.members(node)]
+    assert node.first is t.members(node)[0][3] and bearings == sorted(bearings, key=lambda b: (b - begins) % 256)
+
+
+def test_the_closing_record_of_a_coarse_tile_names_the_start_of_the_last_segment():
+    t = Tile00.new(TABLE, (0, 0, 98_304, 98_304), block_type=3)
+    a, b, c = (Node(5, u, 10, 0x9000) for u in (10, 20, 30))
+    for n in (a, b, c):
+        t.insert_node(n, 0)
+    for start, end in ((a, b), (b, c)):
+        s = Seg(bytes(t.rec4), t.tail)
+        s.a, s.b = start, end
+        t.insert_seg(s, 0)
+        t.finalize(s)
+    t.normalize()
+    d = t.build()
+    s4, count = struct.unpack_from(">HH", d, 8 + 4 * 4)
+    assert count == 2 and d[s4 + 52:s4 + 54] == d[s4 + 26:s4 + 28] == struct.pack(">H", t.offsets()[1][id(b)])
+    street = Tile00.parse(made_up(), TABLE)
+    s4, count = struct.unpack_from(">HH", made_up(), 8 + 4 * 4)
+    assert not street.coarse and made_up()[s4 + 32 * count:][:2] == b"\0\0"
+
+
 def test_parse_refuses_a_tile_that_is_not_canonical():
     d = bytearray(made_up())
     struct.pack_into(">H", d, 8 + 4 * 5, 20000)                       # S5 starts somewhere else
