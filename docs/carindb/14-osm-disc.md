@@ -5,7 +5,7 @@
 > **Nothing was tried on a real unit**, and no disc was burned. FW-0089 to FW-0117 in the registry, all `verified` as runs in the emulator,
 > are about small discs with made-up maps. What was seen on the map of Chislehurst only is marked "no claim" and names its command.
 
-`tools/build_osm_disc.py` makes a whole CD image from an Overpass extract. The test map is 80 km² of south-east London around
+`tools/build_osm_disc.py` makes a whole CD image from an Overpass extract, or from a file in PBF for a larger map (3.7). The test map is 80 km² of south-east London around
 Chislehurst (51.377,0.011,51.458,0.139; S,W,N,E): 54 street tiles, 12,449 segments, 2,372 street names, 812 km of road, 56 towns and
 districts, house numbers in 874 streets, 1,926 points of interest, 884 sectors of `/CARINDB`, an image of 1,859,584 bytes. Two more areas were built and run:
 Kidbrooke (51.424,-0.034,51.496,0.082: 851 km of road, 2,412,544 bytes) and junction 3 of the M25 (51.354,0.139,51.426,0.255: 278 km, 618,496 bytes).
@@ -76,7 +76,7 @@ lead to them. The tool names these streets.
 | Private and gated streets | road class 6: a destination from every entrance, no through traffic. A private service road without a name is written only where nothing else joins a street to the rest | |
 | Turn restrictions | `no_*` is a banned turn, `only_*` a ban of every other way out; also over a road in between and across a tile edge. Those for certain hours, and those that name a road which is not on the disc, are left out and listed | |
 | Towns | the post town of the addresses near the street; the district from OSM `place` objects; the region from the administrative boundary of level 6 or 5. Two post towns of one name become one, since an address does not tell them apart | `places.py` |
-| House numbers | lowest and highest number per side of a segment, nothing in between is made up; numbered segments are cut to at most 100 m; "12A" counts as 12 | `numbers.py` |
+| House numbers | lowest and highest number per side of a segment, nothing in between is made up; numbered segments are cut to at most 100 m; "12A" counts as 12. A number far from those of its neighbours is a slip and left out; numbers counted out along `addr:interpolation` are no witness against a house | `numbers.py` |
 | Names | lower case Latin-1. A name in another script is left out, and its street has none; the tool counts them | `streets.py` |
 | Ground | water, green, sites (sports, industry, cemeteries), built-up land; grass, scrub, allotments and farmland stay grey, as on CD 21462. Names of areas from 20,000 m² up. From 2 to 10 km built-up land covers the parks in or beside it that are too small for the scale, and the fields between them; both discs have hardly any bare land there. Which areas and lines at which scale: 3.4 | `ground.py` |
 
@@ -255,7 +255,7 @@ within 100 m of a built-up area at least 30 times as large; enclosed fields smal
 
 **Green areas on `0x16`.** OSM maps every clump of trees; the discs have few small areas, and those stand alone. Which ones cannot be told from the tags, so the rules give about as many, not the same ones:
 
-- wood, park, nature reserve, common, village green, meadow and heath are green; gardens and grass only with a name. A name counts from 20,000 m² (`NAMED_FROM`), for the text on the map and for the rules that follow;
+- wood, park, nature reserve, common, village green, meadow and heath are green; gardens and grass only with a name, unless another tag makes them green. A name counts from 20,000 m² (`NAMED_FROM`), for the text on the map and for the rules that follow;
 - areas without such a name that are at most 10 m apart are one area; strips, bays and holes narrower than 15 m or smaller than 5,000 m² go;
 - then the smallest size: 300 m² for parks, commons and village greens, 1,000 m² for woods in town and for named grass, 2,500 m² for woods elsewhere, 5,000 m² inside a golf course or another ground;
 - a small area must be 40 m from every larger one; a park must only not touch it, and one inside a golf course or ground is exempt;
@@ -334,6 +334,56 @@ The checker tests each from the bytes of the disc, with code of its own: "node c
 about 3 minutes for a CD: CD 21462 has no fault, and 7,572 edge nodes with more than one segment (whether the roads meet there was not looked at). With `--junctions` it does the same for
 a map of this tool, where such a node is a fault, and with `--osm` it also looks for false junctions, and names the segments whose road it does not find ("road shapes"); that is for large maps, on which the whole check takes long. "Unusual, no fault" counts what the discs do not have or hardly have but the software was not seen to mind: street tiles of more than 16 KB, nodes
 that can only be entered or only be left, two segments with the same ends and bearings, segments of 1 m, nodes of more than 7 segments, dead ends of the coarse level where streets go on.
+
+### 3.7 Larger maps: PBF, `--jobs`, `--timing`
+
+An Overpass answer for a county has hundreds of MB. For such a map the tool reads an OpenStreetMap file in PBF, as download.geofabrik.de has them, and takes from it what the query would give for the box (`osm/pbf.py`):
+
+```sh
+osmium extract --strategy smart --set-option types=multipolygon,boundary,site -b -0.28,50.89,0.69,51.77 country.osm.pbf -o cut.osm.pbf
+python tools/build_osm_disc.py cut.osm.pbf --box=-0.17,50.96,0.575,51.70 --donor dataset/GBR_IR_13_14.img --place Sevenoaks --region Kent \
+    --out build/osm_disc/map.iso --jobs 2 --timing
+```
+
+- **It needs `--box` and the package `osmium`, 4.0 or later.** Its wheel needs the system library libexpat, which small container images lack (Debian: `libexpat1`); the tool says so. The file has to be sorted, as downloaded ones are.
+- **Cut with a margin of some 7 km and with `site` among the types**, as above. Towns are looked for up to 6 km around the box, and a large site such as a university is placed by all its parts. Without the two the map depends
+  on how the file was cut.
+- For boxes of 18 and 27 km in south-east London the image from the PBF and the one from a JSON answer to the query, made from the same file by another program, are the same byte for byte.
+- **Regions.** A town gets its region from the boundary of level 6 or 5 around it. A county that lies around the whole box is found only when the file has all of its boundary; a cut file mostly has not. Then the town goes to `--region`, and the tool lists these towns.
+- **A new rule that reads a tag needs it in three places:** in the query; in `TAGS_READ` of `osm/extract.py`, since all other tags are dropped while reading (those of the table of points of interest and `addr:*` are kept by themselves); and, when it decides which objects are taken, in
+  the conditions of `osm/pbf.py`. A missing entry gives no error, the rule just never sees the tag. Tests in `tests/test_osm_extract.py` read and draw a map and compare what was asked for with what is kept.
+- The checker reads JSON only. For an image made from a PBF there is no answer to compare with unless you fetch or make one; without `--osm` it checks the structure. A map cut out with `--box` from a larger file needs `--partial`.
+
+`--jobs N` shares the work out to N processes. The image is the same for every N. It works on Linux only, elsewhere the tool says that it does nothing. It helps little above 2, since most of the time goes into steps that one process does. The checker has it too, with the same report. `--timing` prints the seconds and the
+largest memory of each stage, those of the process that reads a PBF apart. The processes of `--jobs` are not counted; to plan how many builds fit side by side, measure the container (`/sys/fs/cgroup/memory.peak`).
+
+Seconds and MB of the largest process, single runs in a container with 4 processors on a machine with other work:
+
+| Map | Input | Before the work on speed (8b88071) | Now | With `--jobs 2` |
+|---|---|---|---|---|
+| 18 x 18 km, south-east London | JSON | 96 s, 1,089 MB | 39 s, 372 MB | |
+| 27 x 27 km | JSON | 300 s, 3,200 MB | 96 s, 771 MB | |
+| 36 x 36 km | JSON | 424 s, 3,697 MB | 118 s, 914 MB | |
+| Kent, 11,678 km of roads | JSON | 618 s, 3,884 MB | 149 s, 1,001 MB | |
+| Kent | PBF | | 159 s, 1,342 MB | 139 s, 1,271 MB |
+| full cell, 52 x 82 km, 21,482 km of roads | PBF | | 382 s, 2,702 MB | 318 s, 2,702 MB |
+
+All processes of the full cell together had 2,794 MB, with `--jobs 2` 3,580 MB. The rows for JSON were measured just before the repairs named below, which changed the time of the 18 and 27 km maps by a few seconds at most.
+
+Of the 380 s of the full cell, reading the file and making roads, places and points of interest of it takes 200 s, the ground 111 s, all other steps together 69 s.
+
+The ground relies on how GEOS works, in one step: the built-up land is grown group by group, which is much faster than at once, and is the same only because GEOS gives the parts in a known order and rounds its answer in a known way (`_grown_by_groups` in `osm/ground.py`; seen with
+shapely 2.2.0). `test_land_grown_in_groups_is_that_grown_at_once` compares both ways; it is the one to look at when a new shapely changes a map. Near 0 N 180 W, the zero point of the map units, the two differ in the last digits.
+
+The checker, with `--osm`, on maps built from JSON answers: 18 km 37 s and 1.3 GB (before: 237 s), 27 km 82 s and 3.2 GB (before: 284 s), 36 km 108 s and 4.0 GB, Kent 162 s and 6.8 GB.
+
+Until now it reported faults on larger maps than the test areas, 3 at 18 km and 117 at 27 km; now it reports none on these two. Most of its kinds of fault were false alarms of the checker, such as winding streets that the grid makes 1 % longer. Three were faults of the builder, now repaired:
+
+- House numbers counted out along an `addr:interpolation` line outvoted the real houses at the next corner, which were then dropped as slips of the mapper. That was most of it: 98 of 117 faults at 27 km. In the emulator number 12 of Brokesley Street in London became 40 without a message; now it is 12.
+- A school or university in several places was put in the middle between them, kilometres from each. It now lies at the largest one, and is left out when that is not on the map.
+- A common or meadow that is tagged as grass or a garden too was left out when it had no name.
+
+The test areas have none of these places; their images did not change by a byte.
 
 ## 4. What the software does with it
 
@@ -444,7 +494,7 @@ What the software does with points of interest in general is FW-0107 to FW-0112 
 - 25 streets are not joined to the rest; 24 of them lie at the edge of the box. The unit lists them and calculates a route (FW-0095), but no road of this map
   leads to them. Where such a route ends was not looked at.
 - House numbers: two entries of three offer junctions only. There are no letters ("12A").
-- Points of interest: names, categories and gaps are those of OSM. It tags a medical centre with dialysis beds as a hospital and an independent garage as a BMW dealer; a large ground has one position, at a street beside it; most points have no telephone number.
+- Points of interest: names, categories and gaps are those of OSM. It tags a medical centre with dialysis beds as a hospital and an independent garage as a BMW dealer; a large ground has one position, at a street beside it, and one in several places that of the largest; most points have no telephone number.
 - **A point of interest stands at a street of this map, and that can be far from the place.** Measured from 1,905 points on the disc to the outlines of their objects: half are within 11 m, 7 % (138) are farther than 56 m, 4 % (67) farther than 100 m, 16 farther than 200 m, the worst
   694 m, TREE CENTRE, tagged as a college, at the end of a long drive. Shops inside a shopping centre are one case: the Superdrug of Bromley stands in one, 121 m from the High Street of its address. Sites with private roads, such as a university campus, are the other. A route ends at that spot too.
   Without pedestrian streets it would be 157, 68 and 16 points; in the middle of Bromley 35 instead of 18 are then farther than 56 m, and 15 share one spot (Halifax 108 m from its place, now 18 m).
@@ -456,10 +506,11 @@ What the software does with points of interest in general is FW-0107 to FW-0112 
   **Three forbid turning back into the same road (`no_u_turn` with one way as `from` and `to`). Two of these were tried and changed neither route nor arrow.** The car stood on that
   road itself, so this may be a turn in the middle of the road; that this form works was never seen.
 - The coarse levels `0x02` and `0x01`, packing (`COMPRESSION_FLAG` 1), and maps larger than one grid (about 52 x 84 km by calculation).
+- **No country on one disc yet.** The largest map that was built is the full cell of 3.7. Joining such cells is not written.
 - On a map that is tall, house numbers and points of interest are measured with the width of a degree in its middle; 1 degree farther north or south that is about 2 % off, so a point near two streets could go to the
   other one. On the test areas (up to 0.08 degrees) it makes no difference. The distance to the coarse level (`+0x68`) and the thinning of lines use the width at the tile.
-- The checker needs much memory for a large map: 6 GB and 4 minutes for the main roads of Great Britain and Ireland with `--osm`, 2 minutes with `--junctions`. Its test of the service roads
-  (`Extract._lanes`) grows with the square of their number and was not tried on a country with all its small roads. On a map of a few hundred metres its tolerance of 0.5 % for the length of all roads is too narrow: a few grid steps exceed it.
+- The checker needs much memory for a large map: 6.8 GB for Kent with all its roads (3.7). An earlier version took 6 GB and 4 minutes for the main roads of Great Britain and Ireland with `--osm`, 2 minutes with `--junctions`. It was not tried on a country with all its small roads. On a map of a few hundred metres its tolerance of 0.5 % for the length of all roads is too narrow: a few grid steps exceed it.
+- The checker does not judge which way the numbers run on a side of a segment whose range has numbers that were counted out between two houses, and accepts a point of interest up to 2.5 km from its object when a drive of the input leads from there to its street.
 - The checker takes two roads for a false junction only where more segments end than the larger of the two junctions of OSM has roads, because two roads within a metre of each other cannot be told apart otherwise.
   Where a road of that junction is missing on the disc too, it can miss one; the missing road is then reported.
   The checks of directions, road numbers and slip roads have no such guard, so for two roads that lie that close together they can report a fault that is none.
