@@ -74,7 +74,7 @@ disc scans are the expensive ones). Default is `--jobs 1`: the disc scans are me
 
 The heavy disc checks are the Rust subcommands of `tools/discverify` (`layout`, `system-blocks`, `frame-poi`, `subrel`,
 `tmc-index`, `tmc-locations`, `oracle-type00`, `oracle-scale-layers`, `tile00-relayout`, `road-0e-links`,
-`house-numbers`; see `tools/discverify/README.md`); none of the disc scans runs longer than about 20 s. ROAD-0064 to ROAD-0067 share two Python scans of 2 to 3 minutes each (`checks/road_chains.py`). Build both tools once:
+`house-numbers`; see `tools/discverify/README.md`); none of the disc scans runs longer than about 20 s. ROAD-0064 to ROAD-0067 share two Python scans of 2 to 3 minutes each (`checks/road_chains.py`). ROAD-0068 to ROAD-0071 share two of 2 and 3 minutes (`checks/far_lines.py`). Build both tools once:
 
 ```
 cargo build --release --manifest-path tools/evidence/Cargo.toml

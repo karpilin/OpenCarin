@@ -33,7 +33,7 @@
       "partial": 29,
       "refuted": 8,
       "unknown": 2,
-      "verified": 25
+      "verified": 29
     },
     "TMC": {
       "hypothesis": 1,
@@ -3425,6 +3425,46 @@
       ],
       "has_proof": true,
       "id": "ROAD-0067",
+      "status": "verified"
+    },
+    {
+      "area": "ROAD",
+      "discs": [
+        "21462",
+        "21729"
+      ],
+      "has_proof": true,
+      "id": "ROAD-0068",
+      "status": "verified"
+    },
+    {
+      "area": "ROAD",
+      "discs": [
+        "21462",
+        "21729"
+      ],
+      "has_proof": true,
+      "id": "ROAD-0069",
+      "status": "verified"
+    },
+    {
+      "area": "ROAD",
+      "discs": [
+        "21462",
+        "21729"
+      ],
+      "has_proof": true,
+      "id": "ROAD-0070",
+      "status": "verified"
+    },
+    {
+      "area": "ROAD",
+      "discs": [
+        "21462",
+        "21729"
+      ],
+      "has_proof": true,
+      "id": "ROAD-0071",
       "status": "verified"
     },
     {
