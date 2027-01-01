@@ -95,7 +95,8 @@ FITS = [({"amenity": "fuel"}, 12), ({"amenity": "car_rental"}, 13), ({"amenity":
         ({"shop": "chemist"}, 46), ({"shop": "supermarket"}, 47), ({"amenity": "cinema"}, 49), ({"leisure": "golf_course"}, 50),
         ({"railway": "halt"}, 51), ({"aeroway": "terminal"}, 52), ({"amenity": "ferry_terminal"}, 53), ({"amenity": "bus_station"}, 54),
         ({"leisure": "marina"}, 55), ({"amenity": "school"}, 56), ({"amenity": "pub"}, 57), ({"barrier": "border_control"}, 58),
-        ({"shop": "motorcycle"}, 59), ({"shop": "car"}, 11), ({"landuse": "industrial"}, 61)]
+        ({"shop": "motorcycle"}, 59), ({"shop": "motorcycle_repair"}, 59), ({"shop": "car"}, 11), ({"shop": "car_repair"}, 11),
+        ({"craft": "car_repair"}, 11), ({"landuse": "industrial"}, 61)]
 
 
 def test_every_category_has_its_tags(table):
@@ -124,10 +125,11 @@ def changed(tmp_path, old, new, count=1):
 
 
 @pytest.mark.parametrize("old, new, message", [
-    ("branded = true", "brandet = true", "category 12: unknown key 'brandet'"),
+    ("branded = true", "brandet = true", "category 11: unknown key 'brandet'"),
     ("least = 5 ", "leest = 5 ", "town_centres: unknown key 'leest'"),
     ('dialling_code = "44"', 'dial = "44"', "unknown key 'dial'"),
     ('values = ["fuel"], named', 'values = "fuel", named', "category 12, tags, values must be a list of texts"),
+    ('makes = ["BMW"', 'makes = [1', "category 11, makes must be a list of texts"),
     ('values = ["fuel"], named', 'value = ["fuel"], named', "unknown key 'value'"),
     ("fee = [", "fee = [1, ", "with fee must be a list of texts"),
     ("code = 12", 'code = "12"', "code must be a whole number"), ("code = 12", "code = 13", "category 13 is there twice"),
@@ -308,7 +310,32 @@ def test_default_names_and_brands(table):
     assert more.notes == {"without a name, called after the street": 1}
 
 
-def test_only_dealers_of_one_brand(table):
+def test_dealers_and_garages_of_all_makes_under_their_brand(table):
+    found, more = read(table, node(30, 10, 5, shop="car", name="Smith", brand="Mini;BMW"), node(31, 50, 5, shop="car", name="BMW Jones"),
+                       node(32, 90, 5, shop="car", name="Miller", brand="Lada;Moskvitch"), node(33, 130, 5, shop="car", name="BMW Used", brand="Lada"),
+                       node(34, 170, 5, shop="motorcycle", name="Wheels", brand="BMW"), node(35, 210, 5, shop="car_repair", name="Old Forge Garage"),
+                       node(36, 250, 5, shop="car_repair", name="Land Rover & Mercedes-Benz Repairs"), node(37, 290, 5, shop="car", name="Kiana Cars"),
+                       node(38, 330, 5, shop="motorcycle_repair", name="Triumph Bikes"), node(39, 370, 5, shop="car", name="\u0160koda Centre"))
+    assert {k: p.brand for k, (p, _, _) in found.items()} == {
+        ("n30", 11): "bmw", ("n31", 11): "bmw", ("n32", 11): "lada", ("n33", 11): "lada", ("n34", 59): "bmw", ("n35", 11): "",
+        ("n36", 11): "land rover", ("n37", 11): "", ("n38", 59): "triumph", ("n39", 11): "skoda"}
+    assert not more.left_out
+
+
+def test_a_make_in_a_name(table):
+    garages = next(c for c in table.categories if c.code == 11)
+    brand = lambda **tags: garages.brand(tags)
+    assert brand(name="Citroen Sidcup") == brand(name="CITRO\u00cbN Sidcup") == brand(brand="Citroen") == "Citro\u00ebn"
+    assert brand(name="Ford Road Garage") == "" == brand(name="Ford Hill Garage") and brand(name="Ford Road Ford") == brand(name="Ford Sidcup") == "Ford"
+    assert brand(name="Ford", brand="Lada") == "Lada" and brand(name="Old Ford Motors") == "Ford"           # a place: it can not be told
+
+
+def test_only_dealers_of_one_brand(tmp_path):
+    text = TABLE.read_text(encoding="utf-8")
+    path = tmp_path / "mine.toml"
+    path.write_text(re.sub(r'(?s)branded = true\nmakes = \["BMW".*?\]\n', 'only_brand = "BMW"\n', text), encoding="utf-8")
+    table = read_poi_table(path)
+    assert [c.code for c in table.categories if c.only_brand] == [11, 59]
     found, more = read(table, node(30, 10, 5, shop="car", name="Smith", brand="BMW;Mini"), node(31, 50, 5, shop="car", name="BMW Jones"),
                        node(32, 90, 5, shop="car", name="Miller", brand="Lada"), node(33, 130, 5, shop="car", name="BMW Used", brand="Lada"),
                        node(34, 170, 5, shop="motorcycle", name="Wheels", brand="BMW"))
@@ -340,7 +367,8 @@ def test_neighbours_with_similar_names_are_two_things(table):
 def test_a_dealer_is_not_lost_to_a_neighbour_of_another_make(table):
     found, more = read(table, *ground(50, box(10, 5, 30, 30), shop="car", name="Smith Motors", brand="Lada"), node(30, 20, 10, shop="car", name="Smith Motors"),
                        node(31, 25, 10, shop="car", name="Smith Motors BMW", brand="BMW"))
-    assert set(found) == {("n31", 11)} and not more.twice
+    assert {k: p.brand for k, (p, _, _) in found.items()} == {("w50", 11): "lada", ("n31", 11): "bmw"}
+    assert [(osm, larger) for _, osm, larger in more.twice] == [("n30", "w50")]
 
 
 def test_the_larger_object_keeps_its_tags_and_an_address_stays_whole(table):
@@ -402,6 +430,13 @@ def test_town_centres():
     assert [(p.source, p.name, p.road[0], p.category) for p in rings] == [("n2", "alpha", 2, 48), ("n3", "gamma", 4, 48)]
     assert to_wgs84(rings[0].x, rings[0].y) == pytest.approx(lonlat(0, 200), abs=1e-6)                 # on the main road, not the nearer lane
     assert [(osm, reason.split()[0]) for _, osm, reason in left_out] == [("n4", "fewer"), ("n1", "too")]
+
+
+def test_the_ring_of_a_town_stands_on_a_pedestrian_street_only_where_there_is_no_other():
+    rule = TownCentres(48, "CITY CENTRE", True, ("town",), frozenset((47,)), 1, 400, 1200)
+    walk, lane = road(1, 0, 0, "High Street", "pedestrian", "Alpha"), road(2, 0, 200, None, "residential", "Alpha")
+    place, shops = PlacePoint("n1", "town", "Alpha", lonlat(0, 10)), [shop(0, 100)]
+    assert [town_centres([place], roads, shops, rule, PLANE)[0][0].road[0] for roads in ([walk, lane], [walk])] == [2, 1]
 
 
 def test_a_town_gets_its_ring_from_the_extract(table):

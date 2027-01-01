@@ -18,7 +18,7 @@ Kept (`drivable`): highway = motorway, trunk, primary, secondary, tertiary (each
 residential, living_street, road, service. Left out: areas (area=yes); service = driveway, parking_aisle, drive-through,
 emergency_access; roads closed to cars by motorcar / motor_vehicle / vehicle = no | private, or by access = no | private
 when none of those three opens them again. Tracks, paths, footways, cycleways and roads under construction are not roads
-for a car navigation unit.
+for a car navigation unit. Pedestrian streets (`walkway`) are none for `build_graph`; `extract.py` adds them (`walkways.py`).
 
 A way is split where a kept way crosses or ends at one of its nodes, so junctions are always ends of pieces. A piece that
 starts and ends at the same node is cut in the middle. Two pieces that meet at a node of degree 2 are not joined.
@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,11 +42,18 @@ Tags = Mapping[str, str]
 CLASSES = frozenset((
     "motorway", "motorway_link", "trunk", "trunk_link", "primary", "primary_link", "secondary", "secondary_link",
     "tertiary", "tertiary_link", "unclassified", "residential", "living_street", "road", "service"))
+LOCAL_KINDS = frozenset(("unclassified", "residential", "living_street", "road", "service"))
 SKIPPED_SERVICE = frozenset(("driveway", "parking_aisle", "drive-through", "emergency_access"))
 CLOSED = ("no", "private")
 OPEN = ("yes", "designated", "permissive", "destination")
 RINGS = ("roundabout", "circular")
+# What cars may not enter and is a destination all the same, by highway value, with the subtype of road class 6 that it gets on the disc
+# with a name and without one. Both discs have mostly 6 where a pedestrian street has a name (3.8 of 6.7 km in class 6 closed to cars on
+# CD 21462) and 5 where it has none. Another row, such as "footway": (5, 5), brings that kind onto the map; the subtype 5 is also theirs.
+WALKWAYS = {"pedestrian": (6, 5)}
+ON, OFF, BETWEEN = 1, 2, 3            # a slip road onto a main road, off it, from one to another (Road.slip)
 KM_PER_MILE = 1.609344
+WALKING_KMH = 7                       # a living street, where the limit is given in words
 METRES_PER_DEGREE = 111_320.0
 
 
@@ -67,12 +75,25 @@ class Road:
     name: Optional[str] = None
     ref: Optional[str] = None
     oneway: int = 0                   # 0 both directions, 1 only start -> end, -1 only end -> start
-    maxspeed_mph: Optional[int] = None
+    limit_kmh: Optional[int] = None   # speed limit; None = no limit, or not known
     roundabout: bool = False
     bridge: bool = False
     restricted: bool = False          # a destination, but no way through (private and gated streets)
     connector: bool = False           # an unnamed service road that joins a street to the rest of the map
     filed: Optional[Filed] = None
+    minor: bool = False               # a tertiary road that counts as a local street (`rules.mark_minor`)
+    slip: int = 0                     # what a slip road is for: ON, OFF or BETWEEN; 0 = no slip road, or not looked at
+    trunks: bool = False              # a slip road from trunk road to trunk road; both by `rules.mark_slips`
+
+    @property
+    def local(self) -> bool:
+        """A local street and no main road, whatever its speed limit is."""
+        return self.minor or self.highway in LOCAL_KINDS
+
+    @property
+    def on_foot(self) -> bool:
+        """No car may enter it, from neither end."""
+        return self.highway in WALKWAYS
 
     @property
     def key(self) -> Tuple[int, int, int]:
@@ -86,11 +107,11 @@ class Road:
 
     def leaves(self, node: int) -> bool:
         """It can be driven away from this end."""
-        return (self.start == node and self.oneway >= 0) or (self.end == node and self.oneway <= 0)
+        return not self.on_foot and ((self.start == node and self.oneway >= 0) or (self.end == node and self.oneway <= 0))
 
     def arrives(self, node: int) -> bool:
         """It can be driven towards this end."""
-        return (self.end == node and self.oneway >= 0) or (self.start == node and self.oneway <= 0)
+        return not self.on_foot and ((self.end == node and self.oneway >= 0) or (self.start == node and self.oneway <= 0))
 
 
 @dataclass(frozen=True)
@@ -155,6 +176,13 @@ def drivable(tags: Tags) -> bool:
     return tags.get("access") not in CLOSED or cars in OPEN
 
 
+def walkway(tags: Tags) -> bool:
+    """A street for people on foot that goes onto the map (WALKWAYS), whatever the tags say of cars. No squares, and none that is private."""
+    foot = tags.get("foot")
+    return (tags.get("highway") in WALKWAYS and tags.get("area") != "yes" and foot not in CLOSED
+            and (tags.get("access") not in CLOSED or foot in OPEN))
+
+
 def oneway(tags: Tags) -> int:
     """1, -1 or 0; motorways and roundabouts are one-way unless the tag says otherwise."""
     value = tags.get("oneway")
@@ -167,16 +195,29 @@ def oneway(tags: Tags) -> int:
     return int(tags.get("highway") == "motorway" or tags.get("junction") in RINGS)
 
 
-def maxspeed_mph(value: Optional[str]) -> Optional[int]:
-    """`30 mph` or `50` (km/h) as miles per hour; None for no limit, a word such as `national`, or no tag."""
-    try:
-        if value is None:
-            return None
-        if value.endswith("mph"):
-            return int(float(value[:-3]))
-        return round(int(float(value)) / KM_PER_MILE)
-    except (ValueError, OverflowError):
+WALKING_PACE = re.compile(r"walk|[a-z]{2}:(walk|living_street)")
+LIMIT = re.compile(r"(?:([a-z]{2}):\s*(?:zone\s*:?\s*)?)?([0-9]+)(?:\.[0-9]+)?\s*(mph|km/h|kmh)?")
+LIMIT_KEYS = ("maxspeed", "zone:maxspeed", "maxspeed:type", "source:maxspeed")       # the first one that has a number counts
+
+
+def limit_kmh(value: Optional[str]) -> Optional[int]:
+    """A speed limit in km/h: `50`, `30 km/h`, `20 mph`, `walk`, `DE:zone30`, `FR:zone 30`, `FR:30`, `DE:living_street`. None for a word without
+    a number, such as `national`, `signals` or `FR:urban`, for several limits, and for no tag. The zones of Britain are in mph."""
+    value = (value or "").strip().lower()
+    if WALKING_PACE.fullmatch(value):
+        return WALKING_KMH
+    found = LIMIT.fullmatch(value)
+    if found is None:
         return None
+    country, number, unit = found.groups()
+    return round(int(number) * (KM_PER_MILE if unit == "mph" or (country == "gb" and unit is None) else 1))
+
+
+def speed_limit(tags: Tags) -> Optional[int]:
+    """The limit of a road in km/h: `maxspeed`, and where that has no number the tags that name a zone. `source:maxspeed` can also be the year
+    or the name of a source, so it counts only with a country, such as `DE:zone30`."""
+    values = ((key, tags.get(key, "").strip()) for key in LIMIT_KEYS)
+    return next((limit for key, value in values if key != "source:maxspeed" or value[2:3] == ":" for limit in [limit_kmh(value)] if limit is not None), None)
 
 
 # ------------------------------------------------------------------ the graph
@@ -202,8 +243,8 @@ def split_ways(ways: Iterable[dict], nodes: Mapping[int, LonLat], also: Collecti
             for a, b in zip([i] + middle, middle + [j]):
                 roads.append(Road(
                     way=w["id"], start=ids[a], end=ids[b], points=tuple(nodes[n] for n in ids[a:b + 1]),
-                    highway=tags["highway"], name=tags.get("name"), ref=tags.get("ref"), oneway=oneway(tags),
-                    maxspeed_mph=maxspeed_mph(tags.get("maxspeed")), roundabout=tags.get("junction") in RINGS,
+                    highway=tags["highway"], name=tags.get("name"), ref=tags.get("ref"), oneway=0 if tags["highway"] in WALKWAYS else oneway(tags),
+                    limit_kmh=speed_limit(tags), roundabout=tags.get("junction") in RINGS,
                     bridge=tags.get("bridge", "no") != "no"))
     return roads
 

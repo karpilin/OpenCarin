@@ -2,17 +2,16 @@
 from __future__ import annotations
 
 import math
-import struct
 import zlib
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from carin.parser.iso import to_carin
 from carin.serializer.database import AREA_LAYERS, SECTOR, Box, Database, DonorConstants, bibliography_with_id
 from carin.serializer.iso9660 import build_iso
 from carin.serializer.numbers import NUMBERS, envelope, number_block, number_block_size, numbered_header
-from carin.serializer.poi import POI_LAYER, Poi, PoiLists, Stretch, fitting_pois, poi_tiles, tie_pois
+from carin.serializer.poi import POI_LAYER, TOWN_CENTRE, Poi, PoiLists, Stretch, fitting_pois, poi_tiles, tie_pois
 from carin.serializer.scale_layer import build_scale_layer, line_count
 from carin.serializer.search import MAX_LINKS, Link, SearchChain, Street, Town, fitting
 
@@ -23,6 +22,10 @@ from .numbers import NO_NUMBERS, Address
 from .rules import Ban, Placed, place_rules
 from .streets import (LONGEST_NUMBERED, OFF_MAIN, STEP, Key, Label, Place, StreetTile, TileGrid, TileTooLarge, build_street_tiles,
                       centre_street, disc_text, grid_for, link_street_tiles, main_road_lines, step_metres, street_runs)
+from .thin import ROAD_TOLERANCE
+
+if TYPE_CHECKING:                                      # it needs shapely
+    from .ground import DrawnGround, GroundRules
 
 ATTRIBUTION = "(c) OpenStreetMap contributors, ODbL 1.0, https://www.openstreetmap.org/copyright"
 VOLUME_ID = "NAV_DB_OSM"
@@ -49,6 +52,7 @@ class MapDatabase:
     links_left_out: Dict[Tuple[Town, Street], int]     # links that a record of the lists had no room for
     pois: List[Poi]                                    # the points of interest on the disc, tied to their segments
     pois_left_out: List[Tuple[Poi, str]]               # the others, with the reason
+    ground: Optional[DrawnGround] = None               # what `build_map` drew
 
     def _only(self, by_town: dict):
         if len(by_town) != 1:
@@ -72,7 +76,7 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
                    rules: Sequence[Ban] = (),
                    closed: Optional[Mapping[int, LonLat]] = None, addresses: Sequence[Address] = (),
                    longest_numbered: float = LONGEST_NUMBERED, area_layers: Optional[AreaLayers] = None,
-                   coarse_level: Optional[bool] = None, pois: Sequence[Poi] = ()) -> MapDatabase:
+                   coarse_level: Optional[bool] = None, pois: Sequence[Poi] = (), road_tolerance: float = ROAD_TOLERANCE) -> MapDatabase:
     """The database of a map of `graph`, or of its street tiles that touch `box` (west, south, east, north in degrees).
 
     `grid` overrides the choice of the tile grid; when a street tile gets too large all of them are made smaller. Every named street can be entered as a destination in the town and the
@@ -93,6 +97,8 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
 
     `pois` are points of interest at pieces of road of the graph (`carin.osm.pois`). Those at a road that is not on this map are
     left out. Without any the disc has neither their blocks nor their layer, and the list of categories is the donor's.
+
+    `road_tolerance` is by how many metres the line of a road can move for having fewer points (`thin.py`); 0 keeps all points.
     """
     country = constants.countries.get(place.country_id)
     if country is None:
@@ -100,10 +106,14 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
     if grid is None:
         grid = grid_for(box or graph.extent())
     limits = to_carin(box[0], box[1]) + to_carin(box[2], box[3]) if box else None
+    beside = defaultdict(list)
+    for poi in pois:
+        if poi.category != TOWN_CENTRE:                                 # that one lies on its road
+            beside[poi.road].append(((poi.x - grid.x0) // STEP, (poi.y - grid.y0) // STEP))
     while True:
         try:
             tiles = build_street_tiles(graph, grid, constants.table, place, words=constants.street_words, sector=SECTOR, box=limits,
-                                       addresses=addresses, longest_numbered=longest_numbered)
+                                       addresses=addresses, longest_numbered=longest_numbered, road_tolerance=road_tolerance, beside=beside)
             placed = place_rules(tiles, grid, graph.roads, rules, closed or {})
             for tile in tiles.values():
                 tile.refuse_size()
@@ -183,17 +193,22 @@ def build_database(graph: RoadGraph, constants: DonorConstants, place: Place, *,
 
 def build_map(data: MapInput, constants: DonorConstants, place: Place, *, box: Optional[Tuple[float, float, float, float]] = None,
               grid: Optional[TileGrid] = None, centre: Optional[LonLat] = None,
-              longest_numbered: float = LONGEST_NUMBERED, coarse_level: Optional[bool] = None) -> MapDatabase:
-    """The database of everything `carin.osm.extract.read_extract` found; the options are those of `build_database`. A map with
-    ground (areas, railways, water) needs shapely."""
+              longest_numbered: float = LONGEST_NUMBERED, coarse_level: Optional[bool] = None,
+              ground_rules: Optional[GroundRules] = None, road_tolerance: float = ROAD_TOLERANCE) -> MapDatabase:
+    """The database of everything `carin.osm.extract.read_extract` found; the options are those of `build_database`, and which parks and
+    ponds the map gets and how simple their outlines are. A map with ground (areas, railways, water) needs shapely."""
     grid = grid or grid_for(box or data.graph.extent())
-    layers = None
+    drawn = None
     if data.ground:
-        from .ground import ground_layers                             # imports shapely
-        layers = ground_layers(data.ground, data.places, data.graph, (grid.x0, grid.y0, grid.side), place.country_id)
-    return build_database(data.graph, constants, place, box=box, grid=grid, centre=centre, centres=data.centres, rules=data.rules,
-                          closed=data.closed, addresses=data.addresses, longest_numbered=longest_numbered, area_layers=layers,
-                          coarse_level=coarse_level, pois=data.pois.pois)
+        from .ground import GroundRules, draw_ground                  # imports shapely
+        drawn = draw_ground(data.ground, data.places, data.graph, (grid.x0, grid.y0, grid.side), place.country_id,
+                            rules=ground_rules or GroundRules())
+    built = build_database(data.graph, constants, place, box=box, grid=grid, centre=centre, centres=data.centres, rules=data.rules,
+                           closed=data.closed, addresses=data.addresses, longest_numbered=longest_numbered,
+                           area_layers=drawn and drawn.layers, coarse_level=coarse_level, pois=data.pois.pois,
+                           road_tolerance=road_tolerance)
+    built.ground = drawn
+    return built
 
 
 # ------------------------------------------------------------------ towns
@@ -242,9 +257,8 @@ def _stretches(tiles: Mapping[Key, StreetTile], grid: TileGrid) -> Iterator[Stre
     """All segments, for `tie_pois`."""
     for key, street in tiles.items():
         x0, y0 = grid.box(key)[:2]
-        for offset, s, label, road in zip(street.tile.offsets()[0].values(), street.tile.segs, street.labels, street.roads):
-            steps = [s.a.xy, *(struct.unpack_from(">HH", p) for p in s.shape), s.b.xy]
-            yield Stretch(road.key, key, offset, [(x0 + STEP * u, y0 + STEP * v) for u, v in steps], label.name, label.district, label.town,
+        for offset, line, label, road in zip(street.tile.offsets()[0].values(), street.lines, street.labels, street.roads):
+            yield Stretch(road.key, key, offset, [(x0 + STEP * u, y0 + STEP * v) for u, v in line], label.name, label.district, label.town,
                           label.region)
 
 

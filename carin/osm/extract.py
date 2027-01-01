@@ -2,7 +2,9 @@
 
     data = read_extract(overpass_elements("chislehurst.json"))
     data.graph.roads[i]        pieces of road as `graph.build_graph` makes them, and private streets; split at gates and closed
-                               barriers too, with `restricted`, `connector` (rules.py) and `filed` (places.py)
+                               barriers too, with `restricted`, `connector` (rules.py) and `filed` (places.py); behind them the
+                               pedestrian streets (walkways.py)
+    data.tertiary              the rule by which tertiary roads are main roads or local streets (`rules.mark_minor`)
     data.rules                 forbidden turns, by index into graph.roads
     data.closed                the closed barriers: node -> position
     data.addresses, data.places, data.centres, data.ground
@@ -12,7 +14,7 @@ Input are the `elements` of an answer with `out body` (or a richer form), in any
 `nodes`, relations with `members`. The member ways of a relation have to be there with all their nodes; members with a
 `geometry` (`out geom`) and objects with a `center` do too. Only a road with a missing node is an error, an area or line
 with one is left out and counted in `notes`. An extract of roads alone gives a graph without the extras: the same roads
-as `build_graph` when it has no barriers, no private streets and no unnamed service road that a street hangs on.
+as `build_graph` when it has no barriers, no private and pedestrian streets and no unnamed service road that a street hangs on.
 
 Nothing is cut to tiles here, and all positions are (lon, lat) in degrees.
 
@@ -25,13 +27,14 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from typing import Collection, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
-from .graph import CLASSES, LonLat, Plane, Road, RoadGraph, Tags, split_ways
+from .graph import CLASSES, WALKWAYS, LonLat, Plane, Road, RoadGraph, Tags, split_ways, walkway
 from .numbers import Address, interpolated, numbered
 from .places import (KINDS, MAP_KINDS, REGION_LEVELS, Boundary, CityAddress, Gazetteer, PlacePoint, centres, file_roads, inside,
                      join_rings, signed_area)
 from .pois import PoiObject, PoisFound, PoiTable, find_pois, poi_categories
-from .rules import (BLOCKED, OPEN, Ban, Barrier, for_cars, judge_barriers, mark_connectors, mark_restricted, private_lane, read_bans,
-                    verdict)
+from .rules import (ALL, BLOCKED, OPEN, Ban, Barrier, for_cars, judge_barriers, mark_connectors, mark_minor, mark_restricted,
+                    mark_slips, private_lane, read_bans, verdict)
+from .walkways import add_walkways
 
 # ------------------------------------------------------------------ what the ground is made of
 AREA_KINDS = {
@@ -93,6 +96,7 @@ class Ground(NamedTuple):
 @dataclass(frozen=True)
 class MapInput:
     graph: RoadGraph
+    tertiary: str = ALL                                  # one of rules.TERTIARY_RULES, by which `Road.minor` is set
     rules: Tuple[Ban, ...] = ()
     rules_left_out: Tuple[Tuple[int, str], ...] = ()         # (relation id, reason)
     closed: Mapping[int, LonLat] = field(default_factory=dict)       # nodes no car passes; ends of all roads that have them
@@ -180,20 +184,27 @@ def _strays(data: _Elements, table: PoiTable) -> Set[int]:
     return {i for i in members if not any(west <= x <= east and south <= y <= north for x, y in lines[i])}
 
 
-def _read_roads(data: _Elements, strays: Collection[int]) -> dict:
+def _read_roads(data: _Elements, strays: Collection[int], tertiary: str, pedestrian: bool, notes: Counter) -> dict:
     """The road part of MapInput, not filed yet, without the ways of `strays`."""
     ways = [w for w in data.ways.values() if for_cars(_tags(w)) and w["id"] not in strays]
     if not ways:
         raise ValueError("there are no roads in the extract")
     lanes = {i: w for i, w in data.ways.items() if private_lane(_tags(w)) and data.line(w)}
     if lanes:                                                         # those that alone join a street to the rest are wanted
-        used = {r.way for r in _marked_roads(data, ways + list(lanes.values()), lanes)["graph"].roads if r.connector}
+        used = {r.way for r in _marked_roads(data, ways + list(lanes.values()), lanes, ALL)["graph"].roads if r.connector}
         ways += [w for i, w in lanes.items() if i in used]
-    return _marked_roads(data, ways, lanes)
+    on_foot = [w for w in data.ways.values() if _tags(w).get("highway") in WALKWAYS] if pedestrian else []
+    squares = sum(_tags(w).get("area") == "yes" for w in on_foot)
+    walkways = [w for w in on_foot if walkway(_tags(w))]
+    notes["pedestrian squares left out"] += squares
+    notes["private pedestrian streets left out"] += len(on_foot) - squares - len(walkways)
+    walkways = [w for w in walkways if len(set(w.get("nodes", ()))) > 1 and data.line(w)]
+    return _marked_roads(data, ways, lanes, tertiary, walkways, notes)
 
 
-def _marked_roads(data: _Elements, ways: Sequence[dict], private: Collection[int]) -> dict:
-    """The same, of these ways; the lanes of `private` become connectors only where no other lane joins a street."""
+def _marked_roads(data: _Elements, ways: Sequence[dict], private: Collection[int], tertiary: str, walkways: Sequence[dict] = (),
+                  notes: Optional[Counter] = None) -> dict:
+    """The same, of these ways and `walkways`; the lanes of `private` become connectors only where no other lane joins a street."""
     of_node: Dict[int, List[int]] = defaultdict(list)
     for w in ways:
         for n in set(w.get("nodes", ())):
@@ -210,10 +221,15 @@ def _marked_roads(data: _Elements, ways: Sequence[dict], private: Collection[int
     roads = mark_connectors(roads, blocked, plane, avoid=private)
     if any(w["id"] in private for w in ways):
         roads = mark_connectors(roads, blocked, plane)
-    roads = mark_restricted(roads, {w["id"]: _tags(w) for w in ways}, shut)
+    tags_of_way = {w["id"]: _tags(w) for w in ways}
+    roads = mark_slips(mark_minor(roads, tertiary))
+    roads = mark_restricted(roads, tags_of_way, shut)
     judged = judge_barriers(roads, barriers)
+    if walkways:                                                      # last, so that nothing above depends on them; bans name the pieces
+        roads, islands = add_walkways(roads, walkways, ways, data.at)
+        notes["pedestrian streets left out, that join no road of the map"] += islands
     bans, left_out = read_bans(restrictions, roads, plane)
-    return dict(graph=RoadGraph(tuple(roads)), rules=tuple(bans), rules_left_out=tuple(left_out), barriers=tuple(judged),
+    return dict(graph=RoadGraph(tuple(roads)), tertiary=tertiary, rules=tuple(bans), rules_left_out=tuple(left_out), barriers=tuple(judged),
                 closed={b.node: b.position for b in judged if b.closed})
 
 
@@ -380,18 +396,20 @@ def _read_pois(data: _Elements, roads: Sequence[Road], places: Sequence[PlacePoi
         objects.append(PoiObject(_osm(e), _tags(e), position, tuple(lines)))
     ways = {i: w["nodes"] for i, w in data.ways.items() if w.get("nodes") and i not in strays
             and _tags(w).get("highway") in CLASSES and _tags(w).get("area") != "yes"}
+    ways.update((r.way, data.ways[r.way]["nodes"]) for r in roads if r.on_foot)
     doors = {i for i, e in data.by_type["node"].items() if _tags(e).get("entrance") == "main"}
     return find_pois(objects, roads, ways, data.at, doors, places, table, plane)
 
 
 # ------------------------------------------------------------------ all of it
-def read_extract(elements: Iterable[dict], poi_table: Optional[PoiTable] = None) -> MapInput:
+def read_extract(elements: Iterable[dict], poi_table: Optional[PoiTable] = None, tertiary: str = ALL, pedestrian: bool = True) -> MapInput:
     """The `elements` of an Overpass answer, in any order, as the input of the map. It has points of interest only when `poi_table`
-    says which; then roads far away that only came with one of these are left out, and counted in `notes`."""
+    says which; then roads far away that only came with one of these are left out, and counted in `notes`. `tertiary` is the rule
+    for the tertiary roads, one of `rules.TERTIARY_RULES`. Without `pedestrian` the map has no pedestrian streets."""
     data = _Elements(elements)
     notes: Counter = Counter()
     strays = _strays(data, poi_table) if poi_table else set()
-    roads = _read_roads(data, strays)
+    roads = _read_roads(data, strays, tertiary, pedestrian, notes)
     graph: RoadGraph = roads.pop("graph")
     plane = Plane(graph.roads[0].points[0][1])
     places, boundaries = _read_places(data)

@@ -69,6 +69,7 @@ MOTORWAY_SERVICES = ("services", "rest_area")                         # `highway
 TRUNKS = ("trunk", "trunk_link")
 GROUNDS = ("multipolygon", "boundary", "site")                        # `type` of the relations that can be a POI
 CLOSED_DOWN = ("disused", "abandoned", "demolished", "closed")        # with the value "yes"
+ROAD_WORDS = "(?:road|street|lane|avenue|drive|close|way|hill)"       # behind a word of a name: it is a road and no make of car
 
 
 # ------------------------------------------------------------------ the table of categories
@@ -95,6 +96,7 @@ class Category:
     tags: Tuple[TagRule, ...]
     default_name: str = ""
     branded: bool = False
+    makes: Tuple[str, ...] = ()                                       # brands to look for in names, too
     only_brand: str = ""                                              # in lower case
     one_per_ground: bool = False
     national: Union[bool, Tuple[TagRule, ...]] = False
@@ -105,6 +107,16 @@ class Category:
     def title(self, tags: Tags) -> str:
         """What the object is called; "" when only the default name is left."""
         return tags.get("name") or tags.get("brand") or (self.default_name and tags.get("operator")) or ""
+
+    def brand(self, tags: Tags) -> str:
+        """The brand that is stored: of several the first one of `makes`, else the first one of the tag. Without the tag one of `makes`
+        that is in the name, unless it is that of a road there, as in "Ford Road Garage". Accents do not count. A place of that name without such a
+        word, as in "Old Ford Motors", is taken for the make."""
+        if self.only_brand or not self.branded:
+            return self.only_brand
+        given = [b.strip() for b in tags.get("brand", "").split(";") if b.strip()]
+        texts = [f" {_bare(text)} " for text in given] or [re.sub(rf"\S+ (?={ROAD_WORDS}\b)", "", f" {_bare(tags.get('name', ''))} ")]
+        return next((make for make in self.makes if any(f" {_bare(make)} " in text for text in texts)), given[0] if given else "")
 
     def wants(self, tags: Tags) -> List[TagRule]:
         """The rules that an object fits by its tags."""
@@ -153,7 +165,7 @@ _KEYS = {                                                             # part of 
     "town_centres": {"code": (int, True), "name": (str, True), "on": (bool, True), "places": (_WORDS, True), "counted": (list, True),
                      "least": (int, True), "within": (_NUMBER, True), "apart": (_NUMBER, True)},
     "category": {"code": (int, True), "name": (str, True), "on": (bool, True), "tags": (list, True), "default_name": (str, False),
-                 "branded": (bool, False), "only_brand": (str, False), "one_per_ground": (bool, False), "national": ((bool, list), False)},
+                 "branded": (bool, False), "makes": (_WORDS, False), "only_brand": (str, False), "one_per_ground": (bool, False), "national": ((bool, list), False)},
     "rule": {"key": (str, True), "values": (_WORDS, False), "named": (bool, False), "with": (dict, False), "unless": (dict, False),
              "min_area": (_NUMBER, False)}}
 
@@ -201,8 +213,8 @@ def _category(source: str, given: object) -> Category:
     national = c.get("national", False)
     if isinstance(national, list):
         national = tuple(_rule(f"{where}, national", rule) for rule in national)
-    return Category(c["code"], c["name"], c["on"], tags, c.get("default_name", ""), c.get("branded", False), c.get("only_brand", "").lower(),
-                    c.get("one_per_ground", False), national)
+    return Category(c["code"], c["name"], c["on"], tags, c.get("default_name", ""), c.get("branded", False), tuple(c.get("makes", ())),
+                    c.get("only_brand", "").lower(), c.get("one_per_ground", False), national)
 
 
 def read_poi_table(path: Union[str, Path] = TABLE) -> PoiTable:
@@ -239,6 +251,11 @@ def poi_text(text: str, longest: int = LONGEST) -> str:
     if len(plain) > longest:
         plain = plain[:longest + 1].rsplit(" ", 1)[0][:longest]
     return plain if any(map(str.isalnum, plain)) else ""
+
+
+def _bare(text: str) -> str:
+    """`poi_text` without accents, for comparing."""
+    return "".join(c for c in unicodedata.normalize("NFKD", poi_text(text, 10 * LONGEST)) if not unicodedata.combining(c))
 
 
 def house_number(text: str) -> str:
@@ -585,10 +602,9 @@ def find_pois(objects: Iterable[PoiObject], roads: Sequence[Road], ways: Mapping
             if not name:
                 left_out.append((code, o.osm, "no letter of its name can be stored"))
                 continue
-            brand = c.only_brand or (tags.get("brand", "").split(";")[0] if c.branded else "")
             position = streets.beside(place)
             addressed = spelling(tags.get("addr:street", "")) in ("", spelling(road.name or ""))       # else it is a number of another street
-            pois.append(Poi(code, name, *to_carin(position[0] / plane.kx, position[1] / plane.ky), road.key, poi_text(brand),
+            pois.append(Poi(code, name, *to_carin(position[0] / plane.kx, position[1] / plane.ky), road.key, poi_text(c.brand(tags)),
                             house_number(tags.get("addr:housenumber", "")) if addressed else "", phone_number(tags, table.dialling_code), postcode_sector(tags),
                             c.is_national(tags), o.osm))
     if table.centres.on and pois:
@@ -603,7 +619,7 @@ def town_centres(places: Iterable[PlacePoint], roads: Sequence[Road], pois: Sequ
     """(a POI on the road at the middle of each place that has enough of `pois` around it, the places left out with the reason).
 
     The road is chosen like the destination "town without a street" (`streets.centre_street`): a named one listed under the place, a
-    main road rather than another one that is a little nearer."""
+    main road rather than another one that is a little nearer, and a pedestrian street only where there is nothing else."""
     of_place: Dict[str, List[int]] = defaultdict(list)
     for i, r in enumerate(roads):
         if r.on_map and r.filed:
@@ -621,16 +637,17 @@ def town_centres(places: Iterable[PlacePoint], roads: Sequence[Road], pois: Sequ
             r = roads[i]
             line = lines.setdefault(i, [plane(p) for p in r.points])
             away, along, _ = nearest_on(middle, line)
-            rank = not r.name, away + OFF_MAIN * (attributes(r).road_class > MAIN_CLASS), i, away, along
+            rank = r.on_foot, not r.name, away + OFF_MAIN * (attributes(r).road_class > MAIN_CLASS), i, away, along
             best = min(best, rank) if best else rank
-        if best is None or best[3] > CENTRE_REACH:                    # the places come from a larger area than the roads
+        if best is None or best[4] > CENTRE_REACH:                    # the places come from a larger area than the roads
             continue
-        spot = _point_on(lines[best[2]], best[4])
+        *_, nearest, _, along = best
+        spot = _point_on(lines[nearest], along)
         if sum(math.dist(spot, p) < rule.within for p in lively) < rule.least:
             left_out.append((rule.code, place.osm, "fewer shops and the like around it than a town centre has"))
         elif any(math.dist(spot, p) < rule.apart for _, p in rings):
             left_out.append((rule.code, place.osm, "too near to the centre of a larger place"))
         else:
             x, y = to_carin(spot[0] / plane.kx, spot[1] / plane.ky)
-            rings.append((Poi(rule.code, poi_text(place.name), x, y, roads[best[2]].key, source=place.osm), spot))
+            rings.append((Poi(rule.code, poi_text(place.name), x, y, roads[nearest].key, source=place.osm), spot))
     return [poi for poi, _ in rings], left_out

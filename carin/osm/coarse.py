@@ -4,7 +4,8 @@ What the level is, with the rules of docs/carindb/03-road-network.md 6.7 that it
 
 - It has every street segment of the road classes 0 to 2, and no other.
 - A coarse segment is a chain of street segments that agree in road class, form of way, direction, built-up bit and slip role. Its
-  length is the sum of theirs, its two bearings are the outer ones of the first and the last of them. It keeps some of their points.
+  length is the sum of theirs, its two bearings are the outer ones of the first and the last of them. It keeps some of the points of
+  the full roads, whether the street segments have them or not (`thin.py`).
 - A chain ends where the number of roads of the level is not two, where one of those attributes changes, and at the edge of a coarse
   tile; not at the edge of a street tile, nor where a smaller road joins. So every coarse node is a street node. Bits 15-14 of the node
   flags name the highest level that has the node, on both levels alike.
@@ -29,7 +30,7 @@ import math
 import struct
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, Iterator, List, Mapping, NamedTuple, Sequence, Set, Tuple
 
 from carin.parser.cf1.tile00 import Node, Seg, Tile00
 from carin.serializer.database import NO_LEVEL, Box
@@ -37,6 +38,7 @@ from carin.serializer.database import NO_LEVEL, Box
 from .rules import INSIDE_JUNCTION
 from .streets import (MAIN_CLASS, MAX_SHAPE, MAX_TILE, ORDINARY, SIDES, STEP, Key, Point, StreetTile, TileGrid, separate_bearings,
                       step_metres)
+from .thin import simpler
 
 COARSE = 0x03                         # BLOCK_TYPE
 LARGEST_SIDE = 524_288                # of a tile, CARIN units: the smallest that the GB CD has, and what it has around London
@@ -142,9 +144,8 @@ def build_coarse(tiles: Mapping[Key, StreetTile], grid: TileGrid, table: dict, *
 def _streets(tiles: Mapping[Key, StreetTile], grid: TileGrid) -> Iterator[_Street]:
     w, h = grid.steps
     for key, street in tiles.items():
-        for s in street.tile.segs:
+        for s, points in zip(street.tile.segs, street.lines):
             if s.raw[0x10] & 15 <= MAIN_CLASS:
-                points = [s.a.xy, *(struct.unpack_from(">HH", p) for p in s.shape), s.b.xy]
                 yield _Street(s, key, tuple((key[0] * w + u, key[1] * h + v) for u, v in points))
 
 
@@ -212,27 +213,7 @@ class _Chain:
         points = [self.ends[0]]
         for street, entered in self.parts:
             points += (street.points[::-1] if entered else street.points)[1:]
-        return _simpler(points, step_metres(grid))[1:-1]
-
-
-def _simpler(points: Sequence[Point], step: Tuple[float, float]) -> List[Point]:
-    """Douglas and Peucker's way to drop points of a line, with TOLERANCE."""
-    keep, todo = {0, len(points) - 1}, [(0, len(points) - 1)]
-    while todo:
-        first, last = todo.pop()
-        (ax, ay), (bx, by) = ((x * step[0], y * step[1]) for x, y in (points[first], points[last]))
-        dx, dy = bx - ax, by - ay
-        far, at = TOLERANCE, None
-        for i in range(first + 1, last):
-            px, py = points[i][0] * step[0] - ax, points[i][1] * step[1] - ay
-            t = min(1.0, max(0.0, (px * dx + py * dy) / (dx * dx + dy * dy))) if dx or dy else 0.0
-            away = math.hypot(px - t * dx, py - t * dy)
-            if away > far:
-                far, at = away, i
-        if at is not None:
-            keep.add(at)
-            todo += [(first, at), (at, last)]
-    return [points[i] for i in sorted(keep)]
+        return simpler(points, step_metres(grid), TOLERANCE)[1:-1]
 
 
 def _chains(arms: Arms, bans: Iterable[_Ban], side: int, grid: TileGrid) -> List[_Chain]:

@@ -4,10 +4,11 @@ import struct
 import pytest
 
 from carin.osm import coarse as level
-from carin.osm.coarse import _simpler, build_coarse, link_coarse
+from carin.osm.coarse import TOLERANCE, build_coarse, link_coarse
 from carin.osm.graph import build_graph
 from carin.osm.rules import INSIDE_JUNCTION, Ban, place_rules
 from carin.osm.streets import TileGrid, build_street_tiles, link_street_tiles, step_metres
+from carin.osm.thin import simpler
 from carin.parser.cf1.tile00 import Tile00
 from carin.serializer.database import NO_LEVEL
 from tests.osm_fixture import GRID, PLACE, TABLE, elements
@@ -232,4 +233,4 @@ def test_over_small_street_tiles_a_coarse_tile_has_no_more_cells():
 
 def test_points_that_say_little_are_dropped():
     line = [(0, 0), (100, 3), (200, 0), (300, 40), (400, 0)]
-    assert _simpler(line, (1.0, 1.0)) == [(0, 0), (200, 0), (300, 40), (400, 0)]
+    assert simpler(line, (1.0, 1.0), TOLERANCE) == [(0, 0), (200, 0), (300, 40), (400, 0)]

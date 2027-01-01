@@ -1,4 +1,5 @@
-"""What a car may not do, read from OpenStreetMap: barriers, private streets and turn restrictions on the road graph.
+"""What a car may not do, read from OpenStreetMap: barriers, private streets and turn restrictions on the road graph; and which
+tertiary roads are main roads, and what slip roads are for.
 
 Whom a road or a barrier lets pass is said by the most special tag that is there: motorcar, motor_vehicle, vehicle, access
 (`car_access`).
@@ -19,6 +20,20 @@ Barriers (`verdict`, `judge_barriers`). A barrier is a node with a `barrier` tag
 
 BLOCKED always closes the road at the node. PRIVATE and GATE close it where the road goes on at both sides, that is, where
 both sides can be reached without the barrier; otherwise the barrier is the way into the street behind it.
+
+Tertiary roads (`mark_minor`). They are main roads, class 3, or local streets, and who builds the map chooses one of two rules. Each
+looks at nothing but the tags of the way itself:
+
+    all       every tertiary way is a main road
+    numbered  one with a road number is, that is, with a `ref` tag that is not empty
+
+The others get `Road.minor` and are local streets in everything that follows, so this comes before the restricted roads.
+
+Slip roads (`mark_slips`). A way tagged motorway_link or trunk_link is followed over links, along the traffic and against it, up to
+the first junction with other roads: those are the ones it joins. One that leads onto a main road (a motorway, or for a trunk_link also
+a trunk road) is ON, one that comes from it OFF, one that does both BETWEEN; a roundabout is no main road here. A trunk_link has
+`Road.trunks` unless one of its ends leads to lesser roads only. One that is open both ways is looked at end by end too: BETWEEN when both
+ends join a main road, else OFF, which is the commonest form of such roads on CD 21462 (215 of 349 km).
 
 Restricted roads (`mark_restricted`). A private street is a destination and no way through; so is a local road that is
 reached only over private streets or through gates. They get `Road.restricted`. The whole group is marked and not only the
@@ -51,7 +66,7 @@ from typing import AbstractSet, Collection, Dict, Iterable, List, Mapping, Named
 
 from carin.parser.cf1.tile00 import Seg
 
-from .graph import Joined, LonLat, Plane, Road, Tags, drivable, road_kind
+from .graph import BETWEEN, OFF, ON, Joined, LonLat, Plane, Road, Tags, drivable, road_kind
 from .streets import AGAINST_FLOW, WITH_FLOW, Key, Point, StreetTile, TileGrid, snap
 
 # ------------------------------------------------------------------ who may pass
@@ -245,13 +260,67 @@ def mark_connectors(roads: Sequence[Road], blocked: AbstractSet[int], plane: Pla
     return [replace(r, connector=True) if i in marked else r for i, r in enumerate(roads)]
 
 
-# ------------------------------------------------------------------ restricted roads
-LOCAL = frozenset(("unclassified", "residential", "living_street", "road", "service"))
+# ------------------------------------------------------------------ tertiary roads
+ALL, NUMBERED = "all", "numbered"
+TERTIARY_RULES = (ALL, NUMBERED)
+TERTIARY = ("tertiary", "tertiary_link")
 
+
+def mark_minor(roads: Sequence[Road], rule: str) -> List[Road]:
+    """The roads, with `minor` set on the tertiary ones that are no main roads by the rule."""
+    if rule not in TERTIARY_RULES:
+        raise ValueError(f"{rule!r} is no rule for tertiary roads: {', '.join(TERTIARY_RULES)}")
+    return [replace(r, minor=True) if rule == NUMBERED and r.highway in TERTIARY and not (r.ref or "").strip() else r for r in roads]
+
+
+# ------------------------------------------------------------------ slip roads
+SLIP_ROADS = {"motorway_link": ("motorway",), "trunk_link": ("motorway", "trunk")}          # and the main roads they belong to
+
+
+def mark_slips(roads: Sequence[Road]) -> List[Road]:
+    """The roads, with `slip` and `trunks` set on the slip roads of motorways and trunk roads."""
+    leaving: Dict[int, List[int]] = defaultdict(list)
+    arriving: Dict[int, List[int]] = defaultdict(list)
+    for i, r in enumerate(roads):
+        if r.on_map:
+            for n in {r.start, r.end}:
+                if r.leaves(n):
+                    leaving[n].append(i)
+                if r.arrives(n):
+                    arriving[n].append(i)
+
+    def joined(i: int, node: int, along: bool) -> List[Road]:
+        """The roads that a slip road leads to, or comes from, at one of its ends; over other links where it meets nothing else."""
+        onward, seen, todo, found = leaving if along else arriving, {i}, [(i, (node,))], []
+        while todo:
+            k, nodes = todo.pop()
+            for n in nodes:
+                there = onward[n] if (roads[k].arrives(n) if along else roads[k].leaves(n)) else ()
+                others = [j for j in there if not roads[j].highway.endswith("_link")]
+                found += others
+                if not others:
+                    todo += [(j, (roads[j].start, roads[j].end)) for j in set(there) - seen]
+                    seen.update(there)
+        return [roads[k] for k in found]
+
+    out = list(roads)
+    for i, r in enumerate(roads):
+        main_roads = SLIP_ROADS.get(r.highway)
+        if main_roads and r.on_map:
+            entry, exit_ = (r.end, r.start) if r.oneway < 0 else (r.start, r.end)
+            ends = [joined(i, n, False) + joined(i, n, True) for n in (entry, exit_)]              # of a one-way road one of the two is empty
+            comes, goes = (any(o.highway in main_roads and not o.roundabout for o in end) for end in ends)
+            trunks = all(not end or any(o.highway in main_roads for o in end) for end in ends)
+            out[i] = replace(r, slip=BETWEEN if comes and goes else OFF if comes or not r.oneway else ON, trunks=trunks and r.highway == "trunk_link")
+    return out
+
+
+# ------------------------------------------------------------------ restricted roads
 
 def mark_restricted(roads: Sequence[Road], tags_of_way: Mapping[int, Tags], verdicts: Mapping[int, str]) -> List[Road]:
     """The roads of the map, with `restricted` set on private streets and on what is reached only over them or through gates.
-    `verdicts` has the barrier nodes that are not OPEN. An area behind a gate that has a main road in it is left alone."""
+    `verdicts` has the barrier nodes that are not OPEN. An area behind a gate that has a main road in it is left alone;
+    a tertiary road that is a local street (`mark_minor`) is none."""
     mapped = [i for i, r in enumerate(roads) if r.on_map]
     marked = {i for i in mapped if restricted_way(tags_of_way[roads[i].way])}
     free = [i for i in mapped if i not in marked]
@@ -264,7 +333,7 @@ def mark_restricted(roads: Sequence[Road], tags_of_way: Mapping[int, Tags], verd
         ends = _ends(roads, {n for n, v in verdicts.items() if v == BLOCKED})
         whole = _groups(ends, mapped)
         centre = whole.top(ends[next(i for i in free if part[i] == main)][0])
-        with_main_road = {part[i] for i in free if roads[i].highway not in LOCAL}
+        with_main_road = {part[i] for i in free if not roads[i].local}
         marked |= {i for i in free if part[i] != main and part[i] not in with_main_road and whole.top(ends[i][0]) == centre}
     return [replace(r, restricted=True) if i in marked else r for i, r in enumerate(roads)]
 
@@ -510,7 +579,7 @@ def place_rules(tiles: Mapping[Key, StreetTile], grid: TileGrid, roads: Sequence
     """Write bans between `roads`, the ones the tiles were made from, and the closed nodes into the tiles. Their sizes change, so
     this comes before sectors are given out; `streets.link_street_tiles` completes the entries.
 
-    At a closed node there is an entry each way between any two roads that end there."""
+    At a closed node there is an entry each way between any two roads that end there. Pedestrian streets need none."""
     net = _Net(tiles, grid)
     left_out: List[Tuple[str, str]] = []
 
@@ -518,7 +587,7 @@ def place_rules(tiles: Mapping[Key, StreetTile], grid: TileGrid, roads: Sequence
         return sum(len(s.turns) for street in tiles.values() for s in street.tile.segs)
 
     for node, position in sorted(closed.items()):
-        here = [s for s in net.at.get(snap(position, grid), ()) if node in (s.road.start, s.road.end)]
+        here = [s for s in net.at.get(snap(position, grid), ()) if node in (s.road.start, s.road.end) and not s.road.on_foot]
         reasons = [_add_entry(s, t, PHYSICAL) for s in here for t in here if t.segment is not s.segment]
         left_out += [(f"n{node}", reason) for reason in reasons if reason]
     walls = entries()

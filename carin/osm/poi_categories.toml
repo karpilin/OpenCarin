@@ -18,6 +18,8 @@
 #   tags           rules; an object that fits one of them is in the category. An object can be in several categories
 #   default_name   what an object without a name is called; the name of its street is put behind it
 #   branded        true: the brand is stored too (on the CDs these categories have brands)
+#   makes          brands that are looked for in the name too, where the tag `brand` is missing; of several brands of an object the one that
+#                  comes first here is stored
 #   only_brand     only objects of this brand, by the tag `brand` or, where that is missing, by a word of the name
 #   one_per_ground true: an object without a name inside another one of the category is the same thing, mapped twice
 #   national       true, or rules like those of `tags`: these objects are in "Country information" too
@@ -47,12 +49,20 @@ within = 400                                       # within so many metres
 apart = 1200                                       # metres between two rings; the more important place keeps its own
 
 # ---------------------------------------------------------------- the car
+# Dealers and garages of all makes, as on the CDs, since the map is not for one make of car only. But the software V32 of BMW cars calls
+# this category "BMW SERVICE" and lists only those of the brand BMW (run in the emulator): there the others are only on the map and in the
+# data. With only_brand = "BMW" the disc has those of BMW alone.
 [[category]]
 code = 11
-name = "BMW SERVICE"       # other makes are never shown by the software
+name = "BMW SERVICE"
 on = true
-only_brand = "BMW"
-tags = [{ key = "shop", values = ["car"] }]
+branded = true
+makes = ["BMW", "Audi", "Citroën", "Fiat", "Ford", "Honda", "Hyundai", "Jaguar", "Kia", "Land Rover", "Lexus", "Mazda", "Mercedes-Benz", "Mitsubishi",
+         "Nissan", "Opel", "Peugeot", "Porsche", "Renault", "Škoda", "Subaru", "Suzuki", "Toyota", "Vauxhall", "Volkswagen", "Volvo"]
+tags = [
+    { key = "shop", values = ["car", "car_repair"] },
+    { key = "craft", values = ["car_repair"] },
+]
 
 [[category]]
 code = 12
@@ -101,10 +111,11 @@ tags = [{ key = "highway", values = ["services", "rest_area"] }]
 
 [[category]]
 code = 59
-name = "BMW MOTORCYCLE SERVICE"
+name = "BMW MOTORCYCLE SERVICE"       # dealers and garages of all makes, listed as above
 on = true
-only_brand = "BMW"
-tags = [{ key = "shop", values = ["motorcycle"] }]
+branded = true
+makes = ["BMW", "Ducati", "Harley-Davidson", "Honda", "Kawasaki", "KTM", "Suzuki", "Triumph", "Yamaha"]
+tags = [{ key = "shop", values = ["motorcycle", "motorcycle_repair"] }]
 
 # Speed cameras. Off: the CDs have none, and the software has no such category. Run in the emulator, it calls code 28 "MILITARY
 # BASE", shows a tank on the map once that list was opened, and says nothing on the way past; all it does is list them and lead to

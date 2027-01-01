@@ -4,14 +4,15 @@ from dataclasses import replace
 
 import pytest
 
-from carin.osm.graph import Filed, RoadGraph, build_graph, drivable, maxspeed_mph, oneway
+from carin.osm.graph import Filed, RoadGraph, build_graph, drivable, limit_kmh, oneway, speed_limit
 from carin.osm.numbers import NONE, Address, Numbers
 from carin.osm.rules import Ban, place_rules
 from carin.osm.streets import (LONGEST_NUMBERED, MAX_SHAPE, SMALLEST_ROOT, STEP, _cut, _open_parts, attributes, build_street_tiles,
-                               centre_street, cut_off_streets, disc_text, grid_for, label_of, link_street_tiles, step_metres, street_runs)
+                               centre_street, cut_off_streets, disc_text, grid_for, label_of, link_street_tiles, main_road_lines, step_metres, street_runs)
 from carin.parser.cf1.tile00 import Node, Seg, Tile00
 from carin.parser.geometry import road_segments
 from carin.parser.iso import to_carin, to_wgs84
+from carin.serializer.scale_layer import MAIN_ROAD, ROAD
 from tests.osm_fixture import GRID, PLACE, TABLE, elements, lonlat
 
 W, H = GRID.steps
@@ -64,7 +65,23 @@ def test_highway_filter():
 def test_tags():
     assert [oneway(t) for t in ({"oneway": "yes"}, {"oneway": "-1"}, {"junction": "roundabout"},
                                 {"highway": "motorway", "oneway": "no"}, {})] == [1, -1, 1, 0, 0]
-    assert [maxspeed_mph(v) for v in ("30 mph", "48", "national", None)] == [30, 30, None, None]
+
+
+@pytest.mark.parametrize("text, limit", [
+    ("50", 50), ("30 km/h", 30), ("30kmh", 30), ("32.5", 32), ("20 mph", 32), ("20mph", 32), (" 50 MPH ", 80), ("walk", 7), ("DE:walk", 7),
+    ("BE:living_street", 7), ("DE:zone30", 30), ("DE:zone:30", 30), ("FR:30", 30), ("GB:zone30", 48), ("GB:zone:20", 32), ("GB:20 mph", 32),
+    ("FR:zone 30", 30), ("FR: zone : 30", 30), ("GB:30 km/h", 30), ("\u0663\u0660", None), ("3 0", None),
+    ("national", None), ("signals", None), ("none", None), ("FR:urban", None), ("30;50", None), ("fast", None), ("", None), (None, None)])
+def test_a_speed_limit_in_km_an_hour(text, limit):
+    assert limit_kmh(text) == limit
+
+
+def test_a_zone_counts_where_maxspeed_has_no_number():
+    assert speed_limit({"maxspeed": "50", "zone:maxspeed": "DE:30"}) == 50
+    assert speed_limit({"maxspeed": "signals", "zone:maxspeed": "DE:30"}) == 30
+    assert speed_limit({"source:maxspeed": "FR:zone30"}) == 30 == speed_limit({"maxspeed:type": "NL:zone30", "source:maxspeed": "FR:50"})
+    assert speed_limit({"maxspeed:type": "sign", "zone:traffic": "DE:30"}) is None
+    assert speed_limit({"source:maxspeed": "2019"}) is None and speed_limit({"source:maxspeed": "30"}) is None       # a year, a survey
 
 
 def test_incomplete_extract_is_an_error():
@@ -239,11 +256,22 @@ def test_neighbours_and_where_they_lie():
     assert near((1, 1)) == [(ids[1, 0], W // 2, 0)]
 
 
-@pytest.mark.parametrize("highway, stored", [("motorway_link", (1, 0x16, 1, 1)), ("trunk_link", (2, 0x96, 8, 1)),
+@pytest.mark.parametrize("highway, stored", [("motorway_link", (0, 0x1F, 1, 1)), ("trunk_link", (2, 0x96, 8, 1)),
                                              ("motorway", (0, 0x1F, 0, 0)), ("trunk", (1, 0x90, 12, 0))])
 def test_slip_roads(highway, stored):
     (s,) = linked(build_graph(elements(ways=[(1, [1, 11], {"highway": highway, "oneway": "no"})])))[0][0, 0].tile.segs
     assert (s.raw[0x10], s.raw[0x0A], s.raw[0x0B], s.raw[0x18]) == stored
+
+
+@pytest.mark.parametrize("highway, form", [("motorway_link", 1), ("trunk_link", 8)])
+def test_a_slip_road_has_the_form_of_what_it_is_for(highway, form):
+    road = build_graph(elements(ways=[(1, [1, 11], {"highway": highway})])).roads[0]
+    for slip in (1, 2, 3):
+        for trunks in (False, True)[:1 + (highway == "trunk_link")]:
+            tiles, _ = linked(RoadGraph((replace(road, slip=slip, trunks=trunks),)))
+            s, = tiles[0, 0].tile.segs
+            assert (s.raw[0x0B], s.raw[0x18]) == (form + slip - 1, slip)
+            assert s.raw[0x10] == (0 if highway == "motorway_link" else 1 if trunks else 2)
 
 
 def test_streets_in_another_script_have_no_name():
@@ -301,8 +329,10 @@ def limited(highway, limit, **more):
 def test_a_local_street_of_at_most_20_mph_is_class_5(highway):
     for limit in ("20 mph", "5 mph", "30", "32"):                            # without a unit it is km/h
         assert attributes(limited(highway, limit))[:2] == (5, 0x85), limit
-    for limit in ("21 mph", "30 mph", "33", "50", "signals", None):
+    for limit in ("21 mph", "30 mph", "33", "50"):
         assert attributes(limited(highway, limit))[:2] == (4, 0x8B), limit
+    for limit in ("signals", None):                                          # only a living street is slow without a limit
+        assert attributes(limited(highway, limit))[:2] == ((5, 0x85) if highway == "living_street" else (4, 0x8B)), limit
 
 
 def test_only_the_class_and_speed_of_a_slow_street_change():
@@ -317,6 +347,24 @@ def test_other_slow_roads_keep_their_class():
         assert attributes(limited("tertiary", limit))[:2] == (3, 0x85)
         assert attributes(limited("secondary", limit))[:2] == (3, 0x8B) and attributes(limited("primary", limit))[:2] == (2, 0x8B)
     assert attributes(limited("tertiary", "30 mph"))[:2] == (3, 0x8B)
+
+
+@pytest.mark.parametrize("highway", ["tertiary", "tertiary_link"])
+def test_a_tertiary_road_that_is_no_main_road_is_a_local_street(highway):
+    for tags in ({}, {"oneway": "yes"}, {"maxspeed": "20 mph"}, {"maxspeed": "50", "junction": "roundabout"}):
+        minor = replace(limited(highway, tags.get("maxspeed"), **tags), minor=True)
+        assert minor.local and attributes(minor) == attributes(limited("residential", tags.get("maxspeed"), **tags))
+
+
+def test_main_roads_as_lines():
+    """Of the classes 0 to 2, and of their roundabouts only those of 0 and 1."""
+    kinds = ("motorway", "motorway_link", "trunk", "trunk_link", "primary", "secondary", "tertiary", "residential")
+    box = GRID.box((0, 0))
+    lines = {(kind, ring): [line.category for line in main_road_lines(RoadGraph((replace(limited(kind, None), roundabout=ring),)), box)]
+             for kind in kinds for ring in (False, True)}
+    assert {kind: found for (kind, ring), found in lines.items() if found and not ring} == {
+        "motorway": [MAIN_ROAD], "motorway_link": [MAIN_ROAD], "trunk": [MAIN_ROAD], "trunk_link": [ROAD], "primary": [ROAD]}
+    assert {kind for (kind, ring), found in lines.items() if found and ring} == {"motorway", "motorway_link", "trunk"}
 
 
 def test_a_street_with_a_slow_part_has_one_run_per_class():

@@ -3,8 +3,9 @@ import pytest
 
 from carin.osm.extract import read_extract
 from carin.osm.graph import build_graph
-from carin.osm.rules import (BLOCKED, DESTINATION, FREE, GATE, OPEN, PERMIT, PRIVATE, SHUT, car_access, for_cars, restriction_word,
-                             verdict)
+from carin.osm.rules import (BLOCKED, DESTINATION, FREE, GATE, OPEN, PERMIT, PRIVATE, SHUT, TERTIARY_RULES, car_access, for_cars,
+                             restriction_word, verdict)
+from carin.osm.streets import attributes
 from tests.test_osm_extract import CROSS, node, piece, rel, way
 
 
@@ -94,7 +95,7 @@ def test_all_gates_of_an_estate_stay_ways_in():
 def test_an_area_with_a_main_road_behind_gates_is_not_restricted_and_keeps_one_way_in():
     data = read_extract(street(barrier="gate", access="private") + [
         node(9, 50, 20, barrier="gate"), way(15, [8, 9, 4], highway="residential", name="North Way"),
-        way(16, [7, 9], highway="tertiary", name="Main Road")])
+        way(16, [7, 9], highway="secondary", name="Main Road")])
     assert restricted(data) == []
     assert [(b.node, b.outcome) for b in data.barriers] == [(9, "way in"), (6, "through road")]     # the one that is not private
 
@@ -104,6 +105,119 @@ def test_a_gate_at_the_end_of_a_road_or_off_the_map_does_nothing():
                                  way(13, [2, 6], highway="residential", name="Short Road"), way(14, [6, 7], highway="service"),
                                  way(15, [7, 8, 9], highway="service")])
     assert {b.node: b.outcome for b in data.barriers} == {6: "end of road", 8: "not on the map"} and not data.closed
+
+
+# ------------------------------------------------------------------ tertiary roads
+HIGH = [node(i, 10 * i, 0) for i in range(1, 7)]
+SLOW_TAG = {"maxspeed": "20 mph"}
+
+
+def high_street(*tags, highway="tertiary"):
+    """A street of one name, west to east, made of a way for each of `tags`: ways 1, 2 ..."""
+    return HIGH + [way(i, [i, i + 1], highway=highway, name="High Street", **t) for i, t in enumerate(tags, 1)]
+
+
+def main_roads(elements, *rule):
+    """Way -> is it a main road."""
+    return {r.way: not r.local for r in read_extract(elements, None, *rule).graph.roads}
+
+
+@pytest.mark.parametrize("highway", ["tertiary", "tertiary_link"])
+def test_a_tertiary_way_is_a_main_road_by_its_own_number(highway):
+    """Whatever the other ways of the street are. An empty number is none."""
+    elements = high_street({"ref": "C12"}, {}, {"ref": ""}, {"ref": " "}, {"ref": "B99;B100", **SLOW_TAG}, highway=highway)
+    numbered = {1: True, 2: False, 3: False, 4: False, 5: True}
+    assert main_roads(elements, "numbered") == main_roads(elements[::-1], "numbered") == numbered
+    assert main_roads(elements) == main_roads(elements, "all") == dict.fromkeys(numbered, True)
+
+
+@pytest.mark.parametrize("highway, main", [("motorway", True), ("trunk", True), ("primary", True), ("secondary", True), ("secondary_link", True),
+                                           ("unclassified", False), ("residential", False)])
+def test_the_number_says_nothing_about_other_roads(highway, main):
+    for rule in TERTIARY_RULES:
+        assert main_roads(high_street({}, {"ref": "C12"}, highway=highway), rule) == {1: main, 2: main}
+
+
+@pytest.mark.parametrize("rule, tags, expected", [
+    ("numbered", {"ref": "C12"}, (3, 0x8B)), ("numbered", {"ref": "C12", **SLOW_TAG}, (3, 0x85)), ("numbered", {}, (4, 0x8B)),
+    ("numbered", SLOW_TAG, (5, 0x85)), ("all", {}, (3, 0x8B)), ("all", SLOW_TAG, (3, 0x85))])
+def test_class_and_speed_of_a_tertiary_road(rule, tags, expected):
+    road, = read_extract(high_street(tags), tertiary=rule).graph.roads
+    assert attributes(road)[:2] == expected
+
+
+@pytest.mark.parametrize("rule", TERTIARY_RULES)
+def test_a_slow_secondary_road_keeps_its_class(rule):
+    road, = read_extract(high_street(SLOW_TAG, highway="secondary"), tertiary=rule).graph.roads
+    assert attributes(road)[:2] == (3, 0x8B)                                  # and its speed, unlike a tertiary one
+
+
+def test_a_rule_that_is_not_there():
+    for word in ("some", ""):
+        with pytest.raises(ValueError, match=f"'{word}' is no rule for tertiary roads: all, numbered"):
+            read_extract(high_street({}), tertiary=word)
+    for rule in TERTIARY_RULES:
+        assert read_extract(high_street({}), tertiary=rule).tertiary == rule
+    assert read_extract(high_street({})).tertiary == "all"
+
+
+@pytest.mark.parametrize("highway, ref, tertiary, behind", [
+    ("secondary", None, "numbered", False), ("tertiary", None, "all", False), ("tertiary", "C12", "numbered", False), ("tertiary", None, "numbered", True),
+    ("residential", None, "all", True)])
+def test_a_tertiary_road_that_is_a_local_street_does_not_open_a_gated_estate(highway, ref, tertiary, behind):
+    elements = street(barrier="gate", access="private") + [node(9, 50, 20), way(16, [8, 9], highway=highway, name="Back Lane", **({"ref": ref} if ref else {}))]
+    data = read_extract(elements, tertiary=tertiary)
+    assert restricted(data) == ([(13, 6, 7), (14, 7, 8), (16, 8, 9)] if behind else [])
+    assert (attributes(data.graph.roads[piece(data, 16)]).road_class == 6) == behind
+
+
+# ------------------------------------------------------------------ slip roads
+# a main road 1 - 2 - 3 to the east, another one 4 - 5 - 6 north of it, a side road 7 - 8 - 9 in the south
+JUNCTION = [node(i, 100 * ((i - 1) % 3), (0, 100, -100)[(i - 1) // 3]) for i in range(1, 10)] + [node(10, 150, 50), node(11, 150, -50)]
+FLOW = {"oneway": "yes"}
+
+
+def junction(main, other, side, *links):
+    return JUNCTION + [way(1, [1, 2, 3], highway=main, **FLOW), way(2, [4, 5, 6], highway=other, **FLOW), way(3, [7, 8, 9], highway=side), *links]
+
+
+def slips(elements):
+    return {r.way: (r.slip, r.trunks) for r in read_extract(elements).graph.roads if r.highway.endswith("_link") and r.on_map}
+
+
+@pytest.mark.parametrize("kind, main, other, side, expected", [
+    ("motorway_link", "motorway", "motorway", "primary", {20: (3, False), 21: (3, False), 22: (2, False), 23: (1, False)}),
+    ("motorway_link", "motorway", "trunk", "primary", {20: (2, False), 21: (2, False), 22: (2, False), 23: (1, False)}),
+    ("trunk_link", "trunk", "trunk", "primary", {20: (3, True), 21: (3, True), 22: (2, False), 23: (1, False)}),
+    ("trunk_link", "trunk", "motorway", "tertiary", {20: (3, True), 21: (3, True), 22: (2, False), 23: (1, False)}),
+    ("trunk_link", "trunk", "primary", "trunk", {20: (2, False), 21: (2, False), 22: (3, True), 23: (3, True)}),
+    ("primary_link", "trunk", "trunk", "trunk", {20: (0, False), 21: (0, False), 22: (0, False), 23: (0, False)})])
+def test_what_a_slip_road_is_for(kind, main, other, side, expected):
+    """20 and 21 lead from the main road to the other one, 22 from it to the side road, 23 from there onto it."""
+    links = [way(20, [2, 10], highway=kind, **FLOW), way(21, [10, 5], highway=kind, **FLOW), way(22, [2, 11, 8], highway=kind, **FLOW),
+             way(23, [2, 7], highway=kind, oneway="-1")]
+    assert slips(junction(main, other, side, *links)) == expected
+
+
+def test_a_slip_road_to_a_ring_and_one_that_leads_nowhere():
+    ring = [way(4, [5, 10, 6, 5], highway="trunk", junction="roundabout")]
+    links = [way(20, [2, 10], highway="trunk_link", **FLOW), way(21, [6, 3], highway="trunk_link", **FLOW), way(22, [2, 11], highway="trunk_link", **FLOW)]
+    found = slips([e for e in junction("trunk", "residential", "residential", *links) if e.get("id") != 2 or e["type"] != "way"] + ring)
+    assert found == {20: (2, True), 21: (1, True), 22: (2, True)}             # the ring is a trunk road, but not the main road
+    over = [way(20, [2, 11, 8], highway="trunk_link", **FLOW), way(21, [8, 9, 3], highway="trunk_link", **FLOW)]          # off, over the side road, on
+    assert slips(junction("trunk", "residential", "tertiary", *over)) == {20: (2, False), 21: (1, False)}
+    lane = [way(20, [2, 11], highway="motorway_link"), way(21, [11, 8], highway="service")]           # two-way, and a lane off the map
+    assert slips(junction("motorway", "residential", "residential", *lane)) == {20: (2, False)}
+
+
+@pytest.mark.parametrize("main, other, nodes, expected", [
+    ("trunk", "primary", [2, 5], (2, False)), ("trunk", "primary", [5, 2], (2, False)), ("trunk", "trunk", [2, 5], (3, True)),
+    ("primary", "primary", [2, 5], (2, False)), ("trunk", "motorway", [5, 2], (3, True))])
+def test_a_slip_road_open_both_ways_is_looked_at_end_by_end(main, other, nodes, expected):
+    """A trunk road at one end alone does not make it a road from trunk road to trunk road; the same over a second link."""
+    found = lambda *links: slips(junction(main, other, "residential", *links))
+    assert found(way(20, nodes, highway="trunk_link")) == {20: expected}
+    assert found(way(20, [nodes[0], 10], highway="trunk_link"), way(21, [10, nodes[1]], highway="trunk_link")) == {20: expected, 21: expected}
 
 
 # ------------------------------------------------------------------ private streets

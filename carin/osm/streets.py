@@ -11,7 +11,7 @@ Steps, with the rules of docs/carindb/03-road-network.md 6.7 that they keep:
    edge exists, else a dead end. No two segments leave a node with the same bearing byte. Segments are sorted by road
    class, then `Label`, so the pieces of a street with one class are one run of section 4 (`street_runs`), which is what one
    link of the street directory 0x0E can name. Names are lower case, sorted, and every segment has a place, unnamed ones
-   too.
+   too. Shape points that the line hardly needs are left out (`thin.py`); length and bearings are those of the full line.
 4. `rules.place_rules` may add banned turns and closed passages (section 10).
 5. `link_street_tiles`: once the sectors of all tiles are known, edge nodes get the BLOCK_ID of the neighbour and the
    offset of their twin there, and the entries of section 10 the BLOCK_ID and offset of their target. This changes no size.
@@ -33,9 +33,10 @@ from carin.parser.iso import to_carin, to_wgs84
 from carin.serializer.scale_layer import MAIN_ROAD, ROAD, Box, Line, clip_line
 from carin.serializer.search import sort_key
 
-from .graph import Filed, LonLat, Plane, Road, RoadGraph
+from .graph import BETWEEN, OFF, ON, WALKWAYS, Filed, LonLat, Plane, Road, RoadGraph
 from .names import road_numbers
-from .numbers import NO_NUMBERS, Address, Numbers, locate, number_ranges
+from .numbers import NO_NUMBERS, Address, Numbers, locate, nearest_on, number_ranges
+from .thin import RING_TOLERANCE, ROAD_TOLERANCE, Whole, thinned
 
 STEP = 1 << VERTEX_SHIFT           # CARIN units per grid step
 MAX_SHAPE = 253                    # shape points of one segment (OpenLion's limit; 80 is the most in a sample of a GB CD)
@@ -48,31 +49,40 @@ Point = Tuple[int, int]            # grid steps, from the south-west corner of t
 # ------------------------------------------------------------------ road attributes
 # highway -> (road class +0x10, speed +0x0A, form of way +0x0B low nibble). Source: the BMW GB CD 21462 itself. 2,447 of its
 # segments around Chislehurst were matched with OpenStreetMap by position and direction, and each row is what most of
-# the segments matched with that highway value carry; the two motorway rows, for which there was no sample, follow
-# 03-road-network.md 6.7. On the 2,237 matched segments of classes 0 to 5 the table gives the disc's class for 84 %, the
-# speed for 86 % and the form for 98 %. The speed byte is a category per kind of road, not the limit; 0x80 in it is
-# "built-up area". Those shares were measured before slow streets were told apart: class 5 is the street of a 20 mph zone, with
+# the segments matched with that highway value carry. On the 2,237 matched segments of classes 0 to 5 the table gives the disc's
+# class for 84 %, the speed for 86 % and the form for 98 %. The speed byte is a category per kind of road, not the limit; 0x80 in
+# it is "built-up area". Those shares were measured before slow streets were told apart: class 5 is the street of a 20 mph zone, with
 # the 20 mph category that class 4 never has. OSM has `maxspeed` for them; docs/carindb/14-osm-disc.md 3.1 says how well it fits.
-MOTORWAY, ON_SLIP, DUAL, OTHER_ON_SLIP, SINGLE = 0, 1, 4, 8, 12       # form of way
-SLIP_ROLE = {ON_SLIP: 1, OTHER_ON_SLIP: 1}                            # +0x18 repeats the role of a slip road
+#
+# Motorways and slip roads were measured in the same way at junction 3 of the M25, around Kidbrooke and around Chislehurst, and are
+# alike on that CD and on DVD 21729. All 6.5 km of motorway_link are class 0. They have the form of what they are for: 1 onto the
+# motorway, 2 off it, 3 from one to another. For a trunk_link no tag tells the class, but the roads at its ends do
+# (`rules.mark_slips`): from trunk road to trunk road it is class 1 (2.1 of 3.0 km on both discs), else class 2 (4.7 of 6.5 km, the
+# rest class 3). Its forms are the same three from 8 on; the CD writes 8 or 9 for some of those between two trunk roads.
+#
+# Pedestrian streets (`graph.WALKWAYS`) were measured in nine places, from Bromley to Leeds: 29.4 km of highway=pedestrian lines. The
+# commonest row on both discs is class 6, closed in both directions, with the speed byte 0x82 and the form 12.
+MOTORWAY, DUAL, SINGLE = 0, 4, 12                                     # form of way
+MOTORWAY_SLIP, OTHER_SLIP = 0, 7                                      # and of slip roads: this plus ON, OFF or BETWEEN
 LOCAL = (4, 0x8B, SINGLE)
 KINDS = {
-    "motorway": (0, 0x1F, MOTORWAY), "motorway_link": (1, 0x16, ON_SLIP),
-    "trunk": (1, 0x90, SINGLE), "trunk_link": (2, 0x96, OTHER_ON_SLIP),
+    "motorway": (0, 0x1F, MOTORWAY), "motorway_link": (0, 0x1F, MOTORWAY_SLIP + ON),
+    "trunk": (1, 0x90, SINGLE), "trunk_link": (2, 0x96, OTHER_SLIP + ON),
     "primary": (2, 0x8B, SINGLE), "primary_link": (2, 0x8B, SINGLE),
     "secondary": (3, 0x8B, SINGLE), "secondary_link": (3, 0x8B, SINGLE),
     "tertiary": (3, 0x8B, SINGLE), "tertiary_link": (3, 0x8B, SINGLE),
 }
-FAST_TRUNK_MPH, FAST_TRUNK = 50, 0x96
-SLOW_MPH, SLOW = 20, 0x85                                             # a signed limit up to this one, and its speed byte
-SLOW_LOCAL_CLASS = 5                                                  # tertiary roads keep their class, and stay on the 1 km map
-LOCAL_KINDS = ("unclassified", "residential", "living_street", "road", "service")
+TRUNKS_CLASS = 1                                                      # of a trunk_link between two trunk roads
+FAST_TRUNK_KMH, FAST_TRUNK = 80, 0x96                                 # 50 mph
+SLOW_KMH, SLOW = 32, 0x85                                             # a limit up to this one, 20 mph, and its speed byte
+WALKWAY = (6, 0x82, SINGLE)
+SLOW_LOCAL_CLASS = 5                                                  # tertiary roads that are main roads keep class 3
 DUAL_WHEN_ONEWAY = ("trunk", "primary", "secondary")
-WITH_FLOW, AGAINST_FLOW = 0x10, 0x20                                  # one-way bits of +0x0B
+WITH_FLOW, AGAINST_FLOW = 0x10, 0x20                                  # one-way bits of +0x0B; both: closed to vehicles
 ORDINARY, ROUNDABOUT = 0x20, 0x26                                     # junction byte +0x11
 WIDE, NARROW, BRIDGE = 0x1082, 0x1080, 0x0800                         # flags +0x1C
 MAIN_CLASS = 2                                                        # classes up to this one are main roads
-RESTRICTED_CLASS, SUBTYPE = 6, 0x30                                   # +0x10 of a destination that is no way through: 0x36
+RESTRICTED_CLASS, RESTRICTED_SUBTYPE = 6, 3                           # +0x10 of a destination that is no way through: 0x36
 HAS_NUMBERS = 0x01                                                    # bit of +0x1D
 
 # node flags, by the number of segments that meet (from six street tiles of the same CD)
@@ -88,21 +98,44 @@ class Attributes(NamedTuple):
     flags: int
 
 
+def slow(road: Road) -> bool:
+    """With a limit of 20 mph or less. A living street without a limit is one too."""
+    return road.limit_kmh <= SLOW_KMH if road.limit_kmh is not None else road.highway == "living_street"
+
+
+def slip_role(form: int) -> int:
+    """ON, OFF or BETWEEN for the form of a slip road, else 0. The byte +0x18 repeats it."""
+    return next((form - first for first in (MOTORWAY_SLIP, OTHER_SLIP) if form - first in (ON, OFF, BETWEEN)), 0)
+
+
 def attributes(road: Road) -> Attributes:
     """The attribute bytes of a road's segments (one-way bits not included)."""
-    road_class, speed, form = KINDS.get(road.highway, LOCAL)
-    if road.highway == "trunk" and (road.maxspeed_mph or 0) >= FAST_TRUNK_MPH:
+    if road.on_foot:
+        return Attributes(*WALKWAY, ORDINARY, NARROW | (BRIDGE if road.bridge else 0))
+    road_class, speed, form = LOCAL if road.local else KINDS[road.highway]
+    if road.highway == "trunk" and (road.limit_kmh or 0) >= FAST_TRUNK_KMH:
         speed = FAST_TRUNK
-    if road.maxspeed_mph is not None and road.maxspeed_mph <= SLOW_MPH:
-        if road.highway in LOCAL_KINDS:
+    if slow(road):
+        if road.local:
             road_class, speed = SLOW_LOCAL_CLASS, SLOW
         elif road.highway == "tertiary":
             speed = SLOW
+    if road.slip:
+        form = (MOTORWAY_SLIP if road.highway == "motorway_link" else OTHER_SLIP) + road.slip
+    if road.trunks:
+        road_class = TRUNKS_CLASS
     if road.oneway and road.highway in DUAL_WHEN_ONEWAY and not road.roundabout:
         form = DUAL
     flags = NARROW if road.oneway and road_class > MAIN_CLASS else WIDE
     return Attributes(RESTRICTED_CLASS if road.restricted else road_class, speed, form,
                       ROUNDABOUT if road.roundabout else ORDINARY, flags | (BRIDGE if road.bridge else 0))
+
+
+def subtype(road: Road) -> int:
+    """Bits 4 to 6 of +0x10: what kind of class 6 a road is, 0 in the other classes."""
+    if road.on_foot:
+        return WALKWAYS[road.highway][not road.name]
+    return RESTRICTED_SUBTYPE if road.restricted else 0
 
 
 def on_disc(road: Road) -> bool:
@@ -341,7 +374,7 @@ def label_of(road: Road, place: Place) -> Label:
     town, district, region = road.filed or Filed(place.name, "", place.region)
     numbers = road_numbers(road.ref)
     first = bool(numbers) and (not road.name or road.highway.startswith("motorway")
-                               or (road.highway == "trunk" and (road.maxspeed_mph or 0) >= FAST_TRUNK_MPH))
+                               or (road.highway == "trunk" and (road.limit_kmh or 0) >= FAST_TRUNK_KMH))
     return Label(disc_text(road.name or ""), disc_text(town) or disc_text(place.name), disc_text(region or place.region), disc_text(district),
                  numbers, first)
 
@@ -424,14 +457,16 @@ class TileTooLarge(ValueError):
 
 @dataclass
 class StreetTile:
-    """A tile, and what its segments were made from: `labels`, `roads` and `numbers` have an entry for each, in the order of
-    section 4. The numbers are seen from the start node to the end node."""
+    """A tile, and what its segments were made from: `labels`, `roads`, `numbers` and `lines` have an entry for each, in the order of
+    section 4. The numbers are seen from the start node to the end node, and so are the lines: all points of the road, in steps from
+    the corner of the tile, also those that are not among the shape points of the segment."""
     key: Key
     tile: Tile00
     neighbour: Dict[int, Key] = field(default_factory=dict)      # id(edge node) -> tile on the other side
     labels: List[Label] = field(default_factory=list)
     roads: List[Road] = field(default_factory=list)
     numbers: List[Numbers] = field(default_factory=list)
+    lines: List[Tuple[Point, ...]] = field(default_factory=list)
 
     def size(self) -> int:
         """Bytes used in the block; final before the links are set."""
@@ -453,23 +488,29 @@ class StreetTile:
                                f"offsets in a tile end at {MAX_TILE}")
 
 
-def _segment(piece: Piece, nodes: Dict[Point, Node], name: int, t: Tile00) -> Tuple[Seg, Numbers]:
-    """The segment of a piece, and its numbers in the direction in which it is stored."""
+def _segment(piece: Piece, drawn: Sequence[Point], nodes: Dict[Point, Node], name: int, t: Tile00) -> Tuple[Seg, Numbers, Tuple[Point, ...]]:
+    """The segment of a piece, its numbers and its full line in the direction in which it is stored. `drawn` are the points that the
+    segment gets."""
     direction = {0: 0, 1: WITH_FLOW, -1: AGAINST_FLOW}
     points, road, numbers = piece
     oneway = road.oneway
     if points[0] > points[-1]:
-        points, oneway, numbers = points[::-1], -oneway, numbers.turned()
+        points, drawn, oneway, numbers = points[::-1], drawn[::-1], -oneway, numbers.turned()
     a = attributes(road)
     s = Seg(bytes(t.rec4), t.tail)
-    s.raw[0x0A], s.raw[0x0B] = a.speed, a.form | direction[oneway]
-    s.raw[0x10], s.raw[0x11] = a.road_class | (SUBTYPE if road.restricted else 0), a.junction
-    s.raw[0x18] = SLIP_ROLE.get(a.form, 0)
+    s.raw[0x0A], s.raw[0x0B] = a.speed, a.form | (WITH_FLOW | AGAINST_FLOW if road.on_foot else direction[oneway])
+    s.raw[0x10], s.raw[0x11] = a.road_class | subtype(road) << 4, a.junction
+    s.raw[0x18] = slip_role(a.form)
     s.set16(0x1C, a.flags | (HAS_NUMBERS if numbers.scheme != NO_NUMBERS else 0))
     s.a, s.b, s.name = nodes[points[0]], nodes[points[-1]], name
-    s.shape = [struct.pack(">HHH", u, v, 0) for u, v in points[1:-1]]
-    t.finalize(s)
-    return s, numbers
+
+    def shape(line: Sequence[Point]) -> List[bytes]:
+        return [struct.pack(">HHH", u, v, 0) for u, v in line[1:-1]]
+
+    s.shape = shape(points)
+    t.finalize(s)                                              # length and bearings of the full line
+    s.shape = shape(drawn)
+    return s, numbers, points
 
 
 def separate_bearings(t: Tile00) -> None:
@@ -483,19 +524,40 @@ def separate_bearings(t: Tile00) -> None:
             seg.raw[0x0E if end == "a" else 0x0F] = bearing
 
 
+def _drawn(pieces: Sequence[Piece], grid: TileGrid, tolerance: float, beside: Mapping[tuple, Sequence[Point]]) -> List[Sequence[Point]]:
+    """The points that the segments of the pieces of a tile get. `beside`: see `build_street_tiles`."""
+    if tolerance <= 0:
+        return [p.points for p in pieces]
+    east, north = step_metres(grid)
+    at: Dict[int, List[Point]] = defaultdict(list)            # piece -> what lies beside it
+    of_road = defaultdict(list)
+    for i, p in enumerate(pieces):
+        if p.road.key in beside:
+            of_road[p.road.key].append((i, [(u * east, v * north) for u, v in p.points]))
+    for road, lines in of_road.items():
+        for u, v in beside[road]:                             # the road can be cut; one point belongs to the nearest piece
+            at[min(lines, key=lambda line: nearest_on((u * east, v * north), line[1])[0])[0]].append((u, v))
+    return thinned([Whole(p.points, min(tolerance, RING_TOLERANCE) if p.road.roundabout else tolerance, at[i])
+                    for i, p in enumerate(pieces)], (east, north))
+
+
 def _street_tile(key: Key, pieces: Sequence[Piece], present: AbstractSet[Key], grid: TileGrid, table: dict, words: bytes,
-                 place: Place, sector: int) -> StreetTile:
+                 place: Place, sector: int, drawn: Sequence[Sequence[Point]]) -> StreetTile:
+    """The tile of `pieces`; `drawn` are the points that their segments get."""
     w, h = grid.steps
     t = Tile00.new(table, grid.box(key), words=words, sector=sector)
     out = StreetTile(key, t)
-    labelled = [(label_of(p.road, place), p._replace(points=tuple((u - key[0] * w, v - key[1] * h) for u, v in p.points)))
-                for p in pieces]
-    index = _names(t, (label for label, _ in labelled), place)
+
+    def in_tile(points: Sequence[Point]) -> Tuple[Point, ...]:
+        return tuple((u - key[0] * w, v - key[1] * h) for u, v in points)
+
+    labelled = [(label_of(p.road, place), p._replace(points=in_tile(p.points)), in_tile(line)) for p, line in zip(pieces, drawn)]
+    index = _names(t, (label for label, *_ in labelled), place)
     labelled.sort(key=lambda x: (attributes(x[1].road).road_class, x[0]))
 
     degree: Counter = Counter()
     lowest: Dict[Point, int] = {}
-    for _, (points, road, _) in labelled:
+    for _, (points, road, _), _ in labelled:
         for end in (points[0], points[-1]):
             degree[end] += 1
             lowest[end] = min(lowest.get(end, 15), attributes(road).road_class)
@@ -512,12 +574,13 @@ def _street_tile(key: Key, pieces: Sequence[Piece], present: AbstractSet[Key], g
             t.insert_node(node, lowest[u, v])
         nodes[u, v] = node
     t.nodes6.sort(key=lambda n: (out.neighbour[id(n)], n.xy))
-    for label, piece in labelled:
-        segment, numbers = _segment(piece, nodes, index[label], t)
+    for label, piece, line in labelled:
+        segment, numbers, full = _segment(piece, line, nodes, index[label], t)
         t.insert_seg(segment, attributes(piece.road).road_class)                # the order stays: it goes by class first
         out.labels.append(label)
         out.roads.append(piece.road)
         out.numbers.append(numbers)
+        out.lines.append(full)
     separate_bearings(t)
     t.normalize()
     t.raw_sections[9] = [bytes(8) for _ in set(out.neighbour.values())]         # filled in by link_street_tiles
@@ -527,13 +590,18 @@ def _street_tile(key: Key, pieces: Sequence[Piece], present: AbstractSet[Key], g
 
 def build_street_tiles(graph: RoadGraph, grid: TileGrid, table: dict, place: Place, *, words: bytes = b"",
                        sector: int = 2048, box: Optional[Box] = None, addresses: Sequence[Address] = (),
-                       longest_numbered: float = LONGEST_NUMBERED) -> Dict[Key, StreetTile]:
+                       longest_numbered: float = LONGEST_NUMBERED, road_tolerance: float = ROAD_TOLERANCE,
+                       beside: Optional[Mapping[tuple, Sequence[Point]]] = None) -> Dict[Key, StreetTile]:
     """The street tiles of `graph` inside `grid`, by tile, without the links between them.
 
     `table` is the disc's RECORD_SIZE_TABLE, `words` the header bytes +0x54 on that every tile gets. With `box` (CARIN units)
     only the tiles that touch it are made. With `addresses` the segments get house numbers, and one with numbers is at most
     `longest_numbered` metres long. Unless `rules.place_rules` adds entries, the sizes of the tiles are final, so sectors can
     be given out before `link_street_tiles`.
+
+    The segments get only the shape points that keep their lines within `road_tolerance` metres of the full ones, roundabouts within
+    RING_TOLERANCE (`thin.py`); with 0 they get all. `beside` are points in steps from the corner of the grid by `Road.key`: points of
+    interest, that have to stay on their side of that road.
     """
     def wanted(key):
         x0, y0, x1, y1 = grid.box(key)
@@ -543,7 +611,8 @@ def build_street_tiles(graph: RoadGraph, grid: TileGrid, table: dict, place: Pla
     if addresses:
         cut = number_pieces(cut, addresses, grid, longest_numbered)
     pieces = {key: found for key, found in sorted(cut.items()) if found and wanted(key)}
-    return {key: _street_tile(key, found, pieces.keys(), grid, table, words, place, sector) for key, found in pieces.items()}
+    return {key: _street_tile(key, found, pieces.keys(), grid, table, words, place, sector, _drawn(found, grid, road_tolerance, beside or {}))
+            for key, found in pieces.items()}
 
 
 def link_street_tiles(tiles: Dict[Key, StreetTile], block_ids: Dict[Key, int], grid: TileGrid) -> None:
@@ -575,7 +644,7 @@ def link_street_tiles(tiles: Dict[Key, StreetTile], block_ids: Dict[Key, int], g
 def cut_off_streets(tiles: Dict[Key, StreetTile], grid: TileGrid) -> Dict[str, bool]:
     """The named streets with a piece that no chain of roads on the map joins to its largest connected part (by number of
     segments), in order; True when that holds for the whole street. One-way directions, closed passages and private roads are
-    not looked at."""
+    not looked at. Pedestrian streets join nothing and are not among them."""
     w, h = grid.steps
     parent: Dict[Point, Point] = {}
 
@@ -586,7 +655,9 @@ def cut_off_streets(tiles: Dict[Key, StreetTile], grid: TileGrid) -> Dict[str, b
 
     ends: List[Tuple[str, Point]] = []
     for (i, j), street in tiles.items():                        # twins have the same place in the grid
-        for s, label in zip(street.tile.segs, street.labels):
+        for s, label, road in zip(street.tile.segs, street.labels, street.roads):
+            if road.on_foot:
+                continue
             a, b = ((i * w + n.u, j * h + n.v) for n in (s.a, s.b))
             parent[top(a)] = top(b)
             ends.append((label.name, a))
@@ -624,37 +695,39 @@ def centre_street(tiles: Dict[Key, StreetTile], grid: TileGrid, x: int, y: int,
                   wanted: Callable[[Label], bool] = lambda label: True) -> Tuple[Key, int]:
     """(tile, offset of the segment) of the centre of a town: of the named roads with a `wanted` label the one nearest to a
     position in CARIN units, where a road that is no main road counts as OFF_MAIN farther away. A road without a name is taken
-    only when there is no other. Distances are measured to the points of a road."""
+    only when there is no other, and a pedestrian street only when there is nothing else, as on Sark: on CD 21462 26 of 35,576
+    centres lie on one. Distances are measured to the points of a road."""
     east, north = step_metres(grid)
     best = None
     for key, street in tiles.items():
         x0, y0 = grid.box(key)[:2]
-        for i, (s, label) in enumerate(zip(street.tile.segs, street.labels)):
+        for i, (points, label) in enumerate(zip(street.lines, street.labels)):
             if not wanted(label):
                 continue
-            points = [s.a.xy, s.b.xy] + [struct.unpack_from(">HH", p) for p in s.shape]
             away = min(math.hypot((u - (x - x0) / STEP) * east, (v - (y - y0) / STEP) * north) for u, v in points)
-            rank = not label.name, away + OFF_MAIN * (attributes(street.roads[i]).road_class > MAIN_CLASS), key, i
+            road = street.roads[i]
+            rank = road.on_foot, not label.name, away + OFF_MAIN * (attributes(road).road_class > MAIN_CLASS), key, i
             best = min(best, rank) if best else rank
     if best is None:
         raise ValueError("no road has the label asked for")
-    _, _, key, i = best
+    *_, key, i = best
     return key, tiles[key].tile.offsets()[0][id(tiles[key].tile.segs[i])]
 
 
 # ------------------------------------------------------------------ main roads for the scale layer
-MAIN_ROAD_MAX_CLASS, LINE_MAX_CLASS = 1, 3
+MAIN_ROAD_MAX_CLASS, LINE_MAX_CLASS = 1, 2                            # the CD and the DVD have no line of class 3 or lower
 
 
 def main_road_lines(graph: RoadGraph, box: Box) -> List[Line]:
-    """The roads of class 0 to 3 inside `box` as lines of a 0x16 block; roundabouts are too small for its scales."""
+    """The roads of class 0 to 2 inside `box` as lines of a 0x16 block. Run in the emulator, the software draws the roads of class 0 and 1
+    from this layer at 100 to 500 m too, so their roundabouts are among them; others are too small for its own scales."""
     lines = []
     for road in graph.roads:
         a = attributes(road)
-        if a.road_class > LINE_MAX_CLASS or road.roundabout:
+        if a.road_class > LINE_MAX_CLASS or road.roundabout and a.road_class > MAIN_ROAD_MAX_CLASS:
             continue
         category = MAIN_ROAD if a.road_class <= MAIN_ROAD_MAX_CLASS else ROAD
-        numbers = road_numbers(road.ref) if a.road_class <= MAIN_CLASS else ()
+        numbers = road_numbers(road.ref)
         form = DUAL if road.oneway else SINGLE
         lines += [Line(category, numbers[0] if numbers else None, form, points)
                   for points in clip_line([to_carin(*p) for p in road.points], box)]

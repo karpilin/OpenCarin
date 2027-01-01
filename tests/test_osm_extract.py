@@ -61,6 +61,8 @@ def test_a_plain_road_extract_gives_the_graph_of_today():
     assert data.graph == build_graph(elements())
     assert not (data.rules or data.closed or data.barriers or data.addresses or data.places or data.ground or data.notes)
     assert read_extract(reversed(elements())) == data
+    assert not any(r.minor for r in data.graph.roads)
+    assert [r.way for r in read_extract(elements(), tertiary="numbered").graph.roads if r.minor] == [13]     # the tertiary road; it has no number
 
 
 def test_the_order_does_not_matter_and_an_element_may_come_twice():
