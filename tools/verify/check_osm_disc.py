@@ -4,6 +4,7 @@
     python tools/verify/check_osm_disc.py IMAGE [--osm OSM.json [--roads-only] [--tertiary RULE] | --graph GRAPH.json] [--partial]
                                                 [--without pedestrian] [--road-tolerance M] [--area-tolerance M] [--pond M2] [--meadows named|all]
                                                 [--donor DONOR.img] [--max N]
+    python tools/verify/check_osm_disc.py IMAGE --chains
 
 The image is read with carin.parser and the small parsers below; no code of the builder (carin/osm, carin/serializer) is used,
 also not for the OpenStreetMap filter, the meaning of its tags and the spelling of names, which are written down here a second
@@ -15,6 +16,13 @@ Always checked:
              block of the image with that type and length; every tile is reached through the grid and lies where the grid says
   tiles      0x00: Tile00.check() (node order, level groups, cycles), twins of the edge nodes, bearings, alignment, size; names,
              road numbers, towns and districts with the name index and the closing records; one run per street and class
+  junctions  0x00 to 0x03, from the bytes alone and without Tile00 (`RoadBytes`, `chain_faults`): the segments at a node are a chain that has each
+             of them once; at an edge node (section 6) it ends with 0, however many there are, at any other node it comes back to its first. The
+             closing record of section 4 names the first node of the last segment on the coarse levels, and nothing on the street level. An
+             inner node of a coarse tile has no edge bit 0x2000. A roundabout has the form of way of no motorway and no slip road. All this holds on
+             the whole GB CD GBR_IR_13_14. One rule is of our builder alone: an edge node has one segment on each side. The CD has 7,572
+             with more; whether the roads meet there was not looked at. The builder never puts two there. --chains looks at all this alone, for any disc,
+             --junctions for one of ours, and with --osm also for roads that meet on the disc only
   numbers    0x04 and the header fields that lead to it: one record per segment, ends and schemes, the mark on the segment
   rules      section 10: a ban starts where its road can be left and leads to a road that can be entered, directly or over roads
              of junction type 9; closed passages have an entry each way; no ordinary street lies behind class 6. Pedestrian streets, and
@@ -35,7 +43,7 @@ With --osm (Overpass JSON):
   roads      names, lengths and geometry (see `Roads`); one-way directions, road numbers, road classes, slip roads, private streets, slow
              streets, service roads that join a street to the rest, turn restrictions, barriers, house numbers, names of places and areas,
              points of interest by the categories that the builder has when nobody changed them (see `Extract`). Pedestrian streets are there,
-             and the streets for cars hang together as they do without them
+             and the streets for cars hang together as they do without them. Roads that share no node in the input share none on the disc
   areas      woods, parks and meadows of 10,000 m2 and more and every pond from --pond on are on 0x16, waters that are large enough on 0x15 and
              0x1C, also when the input has them in pieces. The outlines of 0x16 follow those of the input within --area-tolerance, looked at from both
              sides: the corners that are drawn, and points all along the outlines of the input
@@ -52,6 +60,16 @@ With --graph (nodes / segments JSON): names, lengths and geometry.
   --partial: the image holds only a part of the input, so roads outside its tiles are no fault.
 With --donor: blocks whose stored bytes from +8 on equal a donor block (zeros at the end aside; blocks of zeros are not
   counted). Start-up blocks may be equal, any other type is a fault. A donor block that was unpacked or edited is not found.
+
+With --chains: only the lines "junctions" above without the rule of our builder, for every road tile of any disc with the record sizes of DB-REL 34.
+
+Counted, and no fault. None of these was looked for in the emulator with a route of its own, so nobody knows what they do; the GB CD GBR_IR_13_14 has
+  street tiles of more than 16,384 bytes                                          0 of 25,627
+  nodes with two or more segments that can only be entered, or only be left       7
+  pairs of segments between the same two nodes, bearings within 1 at both ends    0 in 4.27 million segments
+  segments of 1 m between two inner nodes                                         0 of 3.4 million
+  nodes with more than 7 segments                                                 0
+  dead ends of a coarse level where the streets go on                             0
 
 Not checked: whether a river or the bank of a lake crosses a street that it does not cross in the input; whether the coarse level was made from
 the full lines of the roads or from those with fewer points; whether built-up land goes on over the parks that a far layer leaves out; small
@@ -72,11 +90,11 @@ import unicodedata
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from itertools import permutations
+from itertools import combinations, permutations
 from math import atan2, cos, degrees, hypot, radians
 from pathlib import Path
 from statistics import median
-from typing import Collection, Dict, Hashable, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
+from typing import Callable, Collection, Dict, Hashable, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -118,6 +136,12 @@ MAIN_CLASS = 3                                # classes up to this one are no lo
 BETWEEN, ROUNDABOUT = 9, 6                    # junction type of a road between the two of a ban, and of a roundabout
 MOST_BANS, MOST_BETWEEN, LONGEST_BETWEEN = 8, 6, 150     # entries at one end of a road; roads and metres between the two of a ban
 COARSE_CLASS = 2                              # classes up to this one are on the coarse level
+ROAD_TILES = (0x00, 0x01, 0x02, 0x03)
+SEGMENT, COARSE_SEGMENT, NODE, EDGE_NODE = 32, 26, 8, 16                 # bytes of a record of section 4, 5 and 6, DB-REL 34
+AT_EDGE = 0x2000                              # node flag: an edge node
+NO_RING_FORMS = (0, 1, 2, 3, 8, 9, 10)        # form of way of motorways and slip roads
+RINGS, RING_FORM = ("roundabout", "circular"), 12        # the tag junction of a roundabout, and its form of way
+USUAL_TILE, USUAL_ARMS = 16_384, 7            # bytes of a street tile and segments at a node, the most on the donor
 AWAY, NO_LEVEL = (0x60, 0x64, 0x68), 0x0020C49B          # street tile header: metres to the levels 0x01, 0x02, 0x03; no such level
 JOINED, MOST_CELLS = 0.9, 256                 # share of the coarse level in one part; cells of a coarse tile, the most on the donor
 WITH_NUMBERS, WITHOUT_NUMBERS = 0x01010000, 0x00010000   # street tile +0x70
@@ -146,6 +170,7 @@ PACKED_SIZE = 1 << 30                         # m2: larger areas are stored as t
 MAX_STEPS = 1.5                               # half a step of rounding, one more next to a tile edge (only cuts lie on edges)
 MAX_OFF = MAX_STEPS * 2 ** 0.5                # the same in x and in y, as a distance from a slanting road
 CORNER_STEP = 1.0                             # a cut point is kept off the tile corners by one step more
+AT_TIP = 2                                    # steps between a cut and the tip of a road that turns back there
 TOTAL_TOLERANCE = 0.005                       # street length of the whole disc
 NAME_TOLERANCE, NAME_METRES = 0.01, 10.0      # street length per name: the larger of the two
 RING_TOLERANCE = 1.0                          # metres: the most that the line of a roundabout moves, whatever --road-tolerance is
@@ -287,6 +312,67 @@ class Legs:
                    for a, b in self.at.get((x + i, y + j), ()))
 
 
+class TileIndex:
+    """Finds the tiles at a place without going through all of them; they need not be of one size."""
+    MOST_CELLS = 4096                         # of one tile: a larger one, such as one with a damaged box, is looked at every time
+
+    def __init__(self, tiles: Dict[int, "StreetTile"]):
+        self.boxes = {i: t.box for i, t in tiles.items()}
+        self.order = {i: k for k, i in enumerate(self.boxes)}
+        self.width, self.height = (max(1, median(b[k + 2] - b[k] for b in self.boxes.values())) if self.boxes else 1 for k in (0, 1))
+        self.cells: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        self.large: List[int] = []
+        for i, box in self.boxes.items():
+            columns, rows = self._cells(box)
+            if len(columns) * len(rows) > self.MOST_CELLS:
+                self.large.append(i)
+                continue
+            for cell in ((x, y) for x in columns for y in rows):
+                self.cells[cell].append(i)
+
+    def _cells(self, box: Sequence[float]) -> Tuple[range, range]:
+        return (range(int(box[0] // self.width), int(box[2] // self.width) + 1), range(int(box[1] // self.height), int(box[3] // self.height) + 1))
+
+    def at(self, x: float, y: float) -> List[int]:
+        """The tiles that hold a point, in the order of the disc; one, when the disc is sound."""
+        found = [i for i in (*self.cells.get((int(x // self.width), int(y // self.height)), ()), *self.large)
+                 for b in [self.boxes[i]] if b[0] <= x < b[2] and b[1] <= y < b[3]]
+        return sorted(found, key=self.order.__getitem__) if len(found) > 1 else found
+
+    def touched(self, x0: float, y0: float, x1: float, y1: float) -> List[int]:
+        """The tiles that have a point in common with a box, in the order of the disc."""
+        columns, rows = self._cells((x0, y0, x1, y1))
+        found = {*(i for x in columns for y in rows for i in self.cells.get((x, y), ())), *self.large}
+        return sorted((i for i in found for b in [self.boxes[i]] if b[0] <= x1 and x0 <= b[2] and b[1] <= y1 and y0 <= b[3]), key=self.order.__getitem__)
+
+
+class Nearest:
+    """The distance to the nearest of many points, in metres."""
+    CELL = 1 << 16
+
+    def __init__(self, points: Iterable[Grid]):
+        self.cells: Dict[Tuple[int, int], List[Grid]] = defaultdict(list)
+        for p in set(points):
+            self.cells[p[0] // self.CELL, p[1] // self.CELL].append(p)
+        self.far = [f(c[k] for c in self.cells) for k in (0, 1) for f in (min, max)] if self.cells else []
+
+    def metres(self, p: Grid) -> float:
+        """Goes outward over rings of cells until no point farther out can be nearer."""
+        x, y = p[0] // self.CELL, p[1] // self.CELL
+        best = float("inf")
+        if not self.cells:
+            return best
+        cell = metres(((p[0], p[1]), (p[0] + self.CELL, p[1]))) * 0.9            # a step to the east, a little less for what lies farther from the equator
+        for ring in range(max(abs(x - self.far[0]), abs(x - self.far[1]), abs(y - self.far[2]), abs(y - self.far[3])) + 1):
+            if best <= (ring - 1) * cell:
+                break
+            sides = range(-ring, ring + 1)
+            for c in ([(i, j) for i in sides for j in (-ring, ring)] + [(i, j) for i in (-ring, ring) for j in sides[1:-1]] if ring else [(0, 0)]):
+                for q in self.cells.get((x + c[0], y + c[1]), ()):
+                    best = min(best, metres((p, q)))
+        return best
+
+
 def along(points: Sequence[Point], gap: float) -> Iterator[Point]:
     """The points of a line, and more between them, at most `gap` units apart."""
     for a, b in zip(points, points[1:]):
@@ -380,6 +466,76 @@ class Segment(NamedTuple):
 
     def called(self) -> str:
         return repr(self.name or "/".join(self.label.numbers) or "unnamed road")
+
+
+class RoadNode(NamedTuple):
+    section: int                              # 5, or 6 for an edge node
+    xy: Tuple[int, int]
+    first: int                                # offset of a segment
+    flags: int
+
+
+class RoadEnds(NamedTuple):
+    """A segment as far as the chains go. Offsets in the tile."""
+    nodes: Tuple[int, int]
+    after: Tuple[int, int]                    # the next segment at each of them
+    form: int
+    junction: int
+
+
+class RoadBytes:
+    """Nodes and segments of a road tile 0x00 to 0x03, straight from the bytes of its block. `Tile00` is not used: it is the builder's tool as
+    well, and it refuses 44 street tiles of the GB CD for reasons that have nothing to do with this."""
+
+    def __init__(self, data: bytes):
+        self.coarse = struct.unpack_from(">H", data, 4)[0] != STREETS
+        size = COARSE_SEGMENT if self.coarse else SEGMENT
+        sections = [struct.unpack_from(">HH", data, 8 + 4 * k) for k in range(7)]
+        self.nodes: Dict[int, RoadNode] = {}
+        for section, step in ((5, NODE), (6, EDGE_NODE)):
+            at, count = sections[section]
+            for o in range(at, at + step * count, step):
+                u, v, first, flags = struct.unpack_from(">4H", data, o)
+                self.nodes[o] = RoadNode(section, (u, v), first, flags)
+        at, count = sections[4]
+        self.segments: Dict[int, RoadEnds] = {}
+        for o in range(at, at + size * count, size):
+            a, b, _, next_a, next_b, _, form = struct.unpack_from(">5HBB", data, o)
+            self.segments[o] = RoadEnds((a, b), (next_a, next_b), form & 15, data[o + 0x11] & 15)
+        self.closing = struct.unpack_from(">H", data, at + size * count)[0]
+        self.ends: Dict[int, List[int]] = defaultdict(list)                     # node -> its segments, in the order of section 4
+        for o, s in self.segments.items():
+            for node in s.nodes:
+                self.ends[node].append(o)
+
+
+def chain_faults(t: RoadBytes) -> Iterator[Tuple[str, str]]:
+    """(kind, text) of what is wrong with the chains, the closing record and the edge bits of a road tile."""
+    for o, n in t.nodes.items():
+        chain, link, wrong = [], n.first, ""
+        while link and link not in chain:
+            s = t.segments.get(link)
+            if s is None or o not in s.nodes:
+                wrong = f"leads to offset {link:#x}, " + ("no segment" if s is None else "a segment that does not end there")
+                break
+            chain.append(link)
+            link = s.after[s.nodes.index(o)]
+        if not wrong and sorted(chain) != sorted(t.ends[o]):
+            wrong = f"has {len(chain)} of its {len(t.ends[o])} segments"
+        elif not wrong and n.section == 6 and link:
+            wrong = "comes back and does not end with 0: no route crosses this edge"
+        elif not wrong and n.section == 5 and chain and link != chain[0]:
+            wrong = "does not come back to its first segment"
+        if wrong:
+            yield "node chains", f"the chain of the {'edge ' if n.section == 6 else ''}node at {n.xy} {wrong}"
+        if t.coarse and n.section == 5 and n.flags & AT_EDGE:
+            yield "edge bit", f"the node at {n.xy} is inside a coarse tile and has the flags {n.flags:#06x}, those of an edge node"
+    last = t.segments[max(t.segments)].nodes[0] if t.coarse and t.segments else 0
+    if t.closing != last:
+        yield "closing record", f"that of section 4 names {t.closing:#x} as a node, not {last:#x}"
+    for o, s in t.segments.items():
+        if s.junction == ROUNDABOUT and s.form in NO_RING_FORMS:
+            yield "roundabouts", f"the one from {t.nodes[s.nodes[0]].xy} to {t.nodes[s.nodes[1]].xy} has the form {s.form} of a motorway or a slip road"
 
 
 class StreetTile:
@@ -487,6 +643,7 @@ class Disc:
         self.named: Set[int] = set()          # BLOCK_IDs a pointer leads to
         self.tiles: Dict[int, StreetTile] = {}
         self.coarse: Dict[int, StreetTile] = {}          # the tiles of the coarse level 0x03
+        self.index = TileIndex({})            # of the street tiles
         self.labels: List[MapLabel] = []      # what the scale layers write on the map
         self.shapes: List[Shape] = []         # their areas, without the names of places
         self.road_lines: Dict[int, List[Tuple[int, List[Grid]]]] = defaultdict(list)     # block type -> category and points of its roads
@@ -497,6 +654,15 @@ class Disc:
         self.cd_id: Optional[int] = None
 
     def run(self) -> None:
+        self._run((self._superblock, self._directory, self._block_map, self._junctions, self._tiles, self._twins, self._unusual, self._numbers, self._rules,
+                   self._coarse_level, self._through_traffic, self._scale_layers, self._main_road_lines, self._area_sizes, self._alignment, self._search, self._points,
+                   self._reached))
+
+    def run_junctions(self) -> None:
+        """Only what the junctions need, and the street tiles for the checks against the input."""
+        self._run((self._junctions, self._read_streets))
+
+    def _run(self, checks: Sequence[Callable[[], None]]) -> None:
         raw = self.path.read_bytes()
         self.r.fact(f"{self.path.name}: {len(raw)} bytes, sha256 {hashlib.sha256(raw).hexdigest()}")
         try:
@@ -507,9 +673,7 @@ class Disc:
             self._step("iso", self._iso, raw)
             self._step("iso", self._files, image)
             if self._step("database", self._load, image):
-                for check in (self._superblock, self._directory, self._block_map, self._tiles, self._twins, self._numbers, self._rules,
-                              self._coarse_level, self._through_traffic, self._scale_layers, self._main_road_lines, self._area_sizes, self._alignment, self._search, self._points,
-                              self._reached):
+                for check in checks:
                     self._step(check.__name__.strip("_").replace("_", " "), check)
         finally:
             image.close()
@@ -759,13 +923,56 @@ class Disc:
                 self.r.fault("unreachable", f"no pointer leads to block {block_id:#x} of type {block_type:#04x}")
 
     # -------------------------------------------------------------- street tiles
+    def _junctions(self) -> None:
+        most = 0
+        for block_id in (i for kind in ROAD_TILES for i in self.of_type(kind)):
+            t = RoadBytes(self.data[block_id])
+            for kind, text in chain_faults(t):
+                self.r.fault(kind, f"tile {block_id:#x}: {text}")
+            for o, n in t.nodes.items():
+                if n.section == 6:
+                    most = max(most, len(t.ends[o]))
+                    if len(t.ends[o]) > 1:
+                        self.r.fault("edge nodes", f"tile {block_id:#x}: {len(t.ends[o])} segments end at the edge node at {n.xy}, the builder puts one there")
+        self.r.fact(f"edge nodes: at most {most} segments on a side")
+
+    def _unusual(self) -> None:
+        """What the GB CD never or hardly ever has. Counted only, see the top of this file."""
+        arms: Dict[Grid, List[Tuple[Segment, int]]] = defaultdict(list)
+        inner = {(i, t.at(n)) for i, t in (*self.tiles.items(), *self.coarse.items()) for n in t.tile.nodes5}
+        twins, short = 0, 0
+        for i, t in self.tiles.items():
+            between: Dict[tuple, List[Tuple[int, int]]] = defaultdict(list)
+            for s, raw in zip(t.segments, t.tile.segs):
+                for end in (0, 1):
+                    arms[s.points[-end]].append((s, end))
+                between[raw.a.xy, raw.b.xy].append((raw.raw[0x0E], raw.raw[0x0F]))
+                short += s.metres <= 1 and (i, s.points[0]) in inner and (i, s.points[-1]) in inner
+            twins += sum(all(min((p - q) % 256, (q - p) % 256) <= 1 for p, q in zip(one, two)) for same in between.values() for one, two in combinations(same, 2))
+        trapped = 0
+        for here in arms.values():
+            cars = [(s, end) for s, end in here if s.direction != SHUT]
+            trapped += len(cars) > 1 and any(s.leaves(end) for s, end in cars) != any(s.arrives(end) for s, end in cars)
+        level = Counter(p for t in self.coarse.values() for s in t.segments for p in (s.points[0], s.points[-1]))
+        loose = sum(level[p] == 1 and len(arms.get(p, ())) > 1 for i, p in inner if i in self.coarse)
+        self.r.fact(f"unusual, no fault: {sum(t.tile.used() > USUAL_TILE for t in self.tiles.values())} street tiles of more than {USUAL_TILE} bytes, {trapped} nodes that can only "
+                    f"be entered or only be left, {twins} pairs of segments with the same ends and bearings, {short} segments of 1 m between inner nodes, "
+                    f"{sum(len(here) > USUAL_ARMS for here in arms.values())} nodes with more than {USUAL_ARMS} segments, {loose} dead ends of the coarse level where streets go on")
+
+    def _read(self, tiles: Dict[int, StreetTile], block_type: int) -> None:
+        for block_id in self.of_type(block_type):
+            try:
+                tiles[block_id] = StreetTile(Tile00.parse(self.data[block_id], self.table, UNIT))
+            except BROKEN as e:
+                self.r.fault("tile", f"tile {block_id:#x} cannot be read: {type(e).__name__}: {e}")
+
+    def _read_streets(self) -> None:
+        self._read(self.tiles, STREETS)
+        self.index = TileIndex(self.tiles)
+
     def _tiles(self) -> None:
-        for tiles, block_type in ((self.tiles, STREETS), (self.coarse, COARSE)):
-            for block_id in self.of_type(block_type):
-                try:
-                    tiles[block_id] = StreetTile(Tile00.parse(self.data[block_id], self.table, UNIT))
-                except BROKEN as e:
-                    self.r.fault("tile", f"tile {block_id:#x} cannot be read: {type(e).__name__}: {e}")
+        self._read_streets()
+        self._read(self.coarse, COARSE)
         for block_id, t in self.tiles.items():
             self._tile(block_id, t)
         segments = [s for t in self.tiles.values() for s in t.segments]
@@ -1008,6 +1215,7 @@ class Disc:
         self._twins_of(self.coarse, COARSE)
 
     def _twins_of(self, tiles: Dict[int, StreetTile], kind: int) -> None:
+        index = self.index if tiles is self.tiles else TileIndex(tiles)
         for block_id, t in tiles.items():
             neighbours = [struct.unpack_from(">I", r)[0] for r in t.tile.raw_sections[9]]
             for other in neighbours:
@@ -1038,14 +1246,14 @@ class Disc:
                 x, y = t.at(node)
                 beyond = [(x - (x == t.box[0]), y)] if x in (t.box[0], t.box[2]) else []
                 beyond += [(x, y - (y == t.box[1]))] if y in (t.box[1], t.box[3]) else []
-                for other in (i for p in beyond for i, o in tiles.items()
-                              if i != block_id and o.box[0] <= p[0] < o.box[2] and o.box[1] <= p[1] < o.box[3]):
+                for other in (i for p in beyond for i in index.at(*p) if i != block_id):
                     self.r.fault("twins", f"tile {block_id:#x}: the node at {node.xy} lies on the edge to tile {other:#x} without a twin")
 
     # -------------------------------------------------------------- the coarse road level
     def _coarse_level(self) -> None:
         bad = lambda text: self.r.fault("coarse level", text)
         there = {i: set() for i in self.coarse}               # coarse tile -> street tiles that name it as the one above
+        nodes = Nearest(c.at(n) for c in self.coarse.values() for n in c.tile.nodes5 + c.tile.nodes6)
         for tile_id, t in self.tiles.items():
             above = struct.unpack_from(">I", self.data[tile_id], 0x58)[0]
             if above in there:
@@ -1055,8 +1263,10 @@ class Disc:
                 if level != COARSE or not self.coarse:
                     if word != NO_LEVEL:
                         bad(f"tile {tile_id:#x} is {word} m from the level {level:#04x}, which is not there: the software refuses long routes")
-                elif abs(word - self._away(t)) > 5 + 0.02 * word:
-                    bad(f"tile {tile_id:#x} is {word} m from the level {level:#04x}, by its nodes {self._away(t):.0f} m")
+                else:
+                    away = max(nodes.metres((x, y)) for x in t.box[::2] for y in t.box[1::2])        # from the corner that has the longest way
+                    if abs(word - away) > 5 + 0.02 * word:
+                        bad(f"tile {tile_id:#x} is {word} m from the level {level:#04x}, by its nodes {away:.0f} m")
         if not self.coarse:
             return self.r.fact("coarse level: none")
         for block_id, t in self.coarse.items():
@@ -1064,12 +1274,6 @@ class Disc:
         self._coarse_nodes(bad)
         self._coarse_segments(bad)
         self.on_streets(self.over, self.road_tolerance)
-
-    def _away(self, t: StreetTile) -> float:
-        """Metres to the nearest coarse node from the corner that has the longest way to one."""
-        nodes = [c.at(n) for c in self.coarse.values() for n in c.tile.nodes5 + c.tile.nodes6]
-        x0, y0, x1, y1 = t.box
-        return max(min(metres((corner, n)) for n in nodes) for corner in ((x0, y0), (x0, y1), (x1, y0), (x1, y1)))
 
     def _coarse_tile(self, block_id: int, t: StreetTile, below: Set[int]) -> None:
         bad = lambda text: self.r.fault("coarse level", f"tile {block_id:#x}: {text}")
@@ -1092,18 +1296,18 @@ class Disc:
             return bad(f"{len(cells)} cells, not {columns} x {rows}")
         for k, cell in enumerate(cells):
             x, y = x0 + k // rows * side + side // 2, y0 + k % rows * side + side // 2
-            under = next((i for i, s in self.tiles.items() if s.box[0] <= x < s.box[2] and s.box[1] <= y < s.box[3]), 0)
+            under = next(iter(self.index.at(x, y)), 0)
             if cell != under:
                 bad(f"cell {k} names {cell:#x}, the tile under it is {under:#x}")
 
     def _coarse_nodes(self, bad) -> None:
-        """Every coarse node is a street node with the same flags, and only those are marked there."""
+        """Every coarse node is a street node with the same flags, and only those are marked there. The edge bit is that of the coarse tile."""
         self.coarse_points: Set[Grid] = set()
         flags = {}
         for t in self.coarse.values():
             for n in t.tile.nodes5 + t.tile.nodes6:
                 self.coarse_points.add(t.at(n))
-                flags[t.at(n)] = n.flags
+                flags[t.at(n)] = n.flags, 0xFFFF if n.sec == 6 else 0xFFFF & ~AT_EDGE
         found: Dict[Grid, Set[int]] = defaultdict(set)
         for t in self.tiles.values():
             for n in t.tile.nodes5 + t.tile.nodes6:
@@ -1111,8 +1315,8 @@ class Disc:
                 if n.flags >> 14 != (2 if t.at(n) in flags else 3):
                     bad(f"the street node at {place_of(t.at(n))} has the flags {n.flags:#06x}, "
                         f"it is {'' if t.at(n) in flags else 'not '}on the coarse level")
-        for p, value in flags.items():
-            if value not in found.get(p, ()):
+        for p, (value, compared) in flags.items():
+            if value not in {f & compared for f in found.get(p, ())}:
                 bad(f"the node at {place_of(p)} has the flags {value:#06x}, the street nodes there {sorted(map(hex, found.get(p, ())))}")
 
     def _coarse_segments(self, bad) -> None:
@@ -1197,7 +1401,8 @@ class Disc:
                     f"{100 * share:.0f} % in one part, largest {max(t.tile.used() for t in self.coarse.values())} bytes")
 
     def on_streets(self, over: Iterable[Tuple[int, str, Tuple[Grid, ...], List[Key]]], tolerance: float) -> None:
-        """The points of coarse segments are points of their streets, or no farther from them than the points that the streets do not have."""
+        """The points of coarse segments are points of their streets, or no farther from them than the points that the streets do not have. Where a street
+        turns back at a tile edge its tip can lie a step beyond its two cuts and be left out, so within AT_TIP steps of an end on an edge that is no fault."""
         for tile_id, called, points, keys in over:
             lines = [self.segment(k).points for k in keys]
             shrink = cos(radians(points[0][1] / K))
@@ -1206,6 +1411,8 @@ class Disc:
             if tolerance:
                 off = {p for p in off if min(steps_to_line(flat(p), flat(a), flat(b)) for line in lines for a, b in zip(line, line[1:]))
                        * STEP / K * 111_320.0 > tolerance + AS_WELL}
+            cuts = [p for k, line in zip(keys, lines) for p in (line[0], line[-1]) if p[0] in self.tiles[k[0]].box[::2] or p[1] in self.tiles[k[0]].box[1::2]]
+            off = {p for p in off if all(max(abs(p[0] - q[0]), abs(p[1] - q[1])) > AT_TIP * STEP for q in cuts)}
             if off:
                 self.r.fault("coarse level", f"tile {tile_id:#x}: {called}: {len(off)} of its points are not on its streets")
 
@@ -1327,12 +1534,11 @@ class Disc:
     def _main_road_lines(self) -> None:
         """The roads of the street tiles against the lines of the scale layers. A road that ends the map can have lost a bit there."""
         bad = lambda text: self.r.fault("main road lines", text)
-        inside = lambda p: any(b[0] <= p[0] < b[2] and b[1] <= p[1] < b[3] for t in self.tiles.values() for b in [t.box])
         streets = [s for t in self.tiles.values() for s in t.segments]
         main = Legs(s.points for s in streets if s.road_class <= LINE_CLASS)
         for layer in (CLOSE, NEXT):
             for code, points in self.road_lines[layer]:
-                off = next((p for p in along(points, 16 * STEP) if inside(p) and not main.near(p, BESIDE_LINE)), None)
+                off = next((p for p in along(points, 16 * STEP) if self.index.at(*p) and not main.near(p, BESIDE_LINE)), None)
                 if off:
                     bad(f"a road line {code:#04x} of layer {layer:#04x} at {place_of(off)} lies on no road of class 0 to {LINE_CLASS}")
         for layer in filter(self.of_type, (CLOSE, NEXT)):
@@ -2129,6 +2335,17 @@ class Step(NamedTuple):
     j: int
 
 
+def edges_of(tiles: Dict[int, StreetTile]) -> List[Set[int]]:
+    """The places of the upright and of the level edges."""
+    return [{v for t in tiles.values() for v in t.box[k::2]} for k in (0, 1)]
+
+
+def grid_point(p: Point, edges: Sequence[Collection[int]]) -> Grid:
+    """The nearest grid point, one step on where that is on a tile edge."""
+    x, y = (round(v / STEP) * STEP for v in p)
+    return x + STEP * (x in edges[0]), y + STEP * (y in edges[1])
+
+
 class Traces:
     """Finds the segments that a line between two OSM nodes became."""
 
@@ -2136,7 +2353,8 @@ class Traces:
         self.tiles = tiles
         self.at: Dict[Tuple[Optional[str], Grid], List[Step]] = defaultdict(list)       # (street, point) -> the steps from there
         self.near: Dict[tuple, Set[Grid]] = defaultdict(set)
-        self.edges = [{v for t in tiles.values() for v in t.box[k::2]} for k in (0, 1)]
+        self.edges = edges_of(tiles)
+        self.crowd = crowd_at_edges(tiles)
         for tile_id, t in tiles.items():
             for n, s in enumerate(t.segments):
                 for i, p in enumerate(s.points):
@@ -2148,9 +2366,7 @@ class Traces:
         return int(p[0] // (2 * STEP)), int(p[1] // (2 * STEP))
 
     def rounded(self, p: Point) -> Grid:
-        """The nearest grid point, one step on where that is on a tile edge."""
-        x, y = (round(v / STEP) * STEP for v in p)
-        return x + STEP * (x in self.edges[0]), y + STEP * (y in self.edges[1])
+        return grid_point(p, self.edges)
 
     def vertices(self, name: Optional[str], p: Point) -> List[Grid]:
         """The points of a street where a node can have gone, the most likely one first."""
@@ -2160,7 +2376,10 @@ class Traces:
         return sorted(near, key=lambda q: (q != best, hypot(q[0] - p[0], q[1] - p[1]), q))
 
     def line(self, name: Optional[str], a: Point, b: Point) -> Optional[List[Step]]:
-        """The way from node to node on the disc; empty when both fell on one point, None when there is none."""
+        """The way from node to node on the disc; empty when both fell on one point, None when there is none. A road shorter than a grid step is no
+        segment, so its name need not be there."""
+        if self.rounded(a) == self.rounded(b):
+            return []
         starts, goals = self.vertices(name, a), self.vertices(name, b)
         if starts and goals and starts[0] == goals[0]:
             return []
@@ -2182,11 +2401,30 @@ class Traces:
                 q = self.tiles[step.key[0]].segments[step.key[1]].points[step.j]
                 if q == goal:
                     return [*way, step]
-                along = ((q[0] - start[0]) * dx + (q[1] - start[1]) * dy) / n
-                if q not in seen and done - STEP < along < n + STEP and steps_to_line(q, start, goal) <= MAX_OFF + CORNER_STEP:
+                along, moved = ((q[0] - start[0]) * dx + (q[1] - start[1]) * dy) / n, self.crowd.get(q, 0)
+                if q not in seen and done - (1 + moved) * STEP < along < n + (1 + moved) * STEP and steps_to_line(q, start, goal) <= MAX_OFF + CORNER_STEP + moved:
                     seen.add(q)
                     todo.append((q, along, (*way, step)))
         return None
+
+
+def crowd_at_edges(tiles: Dict[int, StreetTile]) -> Dict[Grid, int]:
+    """Where roads are cut side by side at a tile edge: point of a cut -> by how many steps it can have been moved. Each road has a point of its own, the
+    nearest free one, so between a cut and its road there are only other cuts. A cut without a neighbour is not in the answer."""
+    cuts: Dict[Grid, Tuple[int, int]] = {}                                    # -> the step along its edge
+    for t in tiles.values():
+        for p in (t.at(n) for n in t.tile.nodes5 + t.tile.nodes6):
+            if p[0] in t.box[::2] or p[1] in t.box[1::2]:
+                cuts[p] = (0, STEP) if p[0] in t.box[::2] else (STEP, 0)
+    out = {}
+    for p, (dx, dy) in cuts.items():
+        for side in (-1, 1):
+            n = 0
+            while (p[0] + (n + 1) * side * dx, p[1] + (n + 1) * side * dy) in cuts:
+                n += 1
+            if n > out.get(p, 0):
+                out[p] = n
+    return out
 
 
 class FullLines:
@@ -2201,15 +2439,19 @@ class FullLines:
     def __init__(self, ways: Sequence[Tuple[Optional[str], Sequence[Point], Optional[int], bool]], disc: Disc, report: Report, tolerance: float):
         """`ways`: name, points, direction as in `Road` or None if not known, whether it is a roundabout."""
         self.ways, self.disc, self.r, self.tolerance = ways, disc, report, tolerance
-        traces = Traces(disc.tiles)
-        self.rounded = [[traces.rounded(p) for p in points] for _, points, *_ in ways]
+        edges, self.crowd = edges_of(disc.tiles), crowd_at_edges(disc.tiles)
+        self.rounded = [[grid_point(p, edges) for p in points] for _, points, *_ in ways]
         self.at: Dict[tuple, Set[Tuple[int, int]]] = defaultdict(set)         # (name, square) -> way, number of a line of it
         for w, (name, points, *_) in enumerate(ways):
             for k, (a, b) in enumerate(zip(points, points[1:])):
                 for p in along((a, b), self.CELL / 2):
                     self.at[(name, *self._cell(p))].add((w, k))
-        shrink = cos(radians(median(t.box[1] for t in disc.tiles.values()) / K))
-        self.flat = lambda p: (p[0] / K * 111_320.0 * shrink, p[1] / K * 111_320.0)
+
+    @staticmethod
+    def flat(points: Sequence[Point], at: Point) -> List[Point]:
+        """In metres, as far as they are near to `at`."""
+        shrink = cos(radians(at[1] / K))
+        return [(p[0] / K * 111_320.0 * shrink, p[1] / K * 111_320.0) for p in points]
 
     def _cell(self, p: Point) -> Tuple[int, int]:
         return int(p[0] // self.CELL), int(p[1] // self.CELL)
@@ -2219,6 +2461,7 @@ class FullLines:
         beside a point of the way the nearest place decides, the same one for the segments on both sides. But rounding can move that point
         over the cut; `wide` gives the places just before and just behind each point there."""
         x, y = self._cell(p)
+        reach = MAX_OFF + CORNER_STEP + self.crowd.get(p, 0)
         found: Dict[int, Dict[float, float]] = defaultdict(dict)
         for w, k in {item for i in (-1, 0, 1) for j in (-1, 0, 1) for item in self.at.get((name, x + i, y + j), ())}:
             a, b = self.ways[w][1][k:k + 2]
@@ -2226,10 +2469,10 @@ class FullLines:
             away = steps_to_line(p, a, b)
             if wide:
                 found[w].update({i + side: hypot(p[0] - q[0], p[1] - q[1]) for i, q in ((k, a), (k + 1, b)) for side in (-0.001, 0.001)
-                                 if hypot(p[0] - q[0], p[1] - q[1]) <= (MAX_OFF + CORNER_STEP + 1) * STEP})
+                                 if hypot(p[0] - q[0], p[1] - q[1]) <= (reach + 1) * STEP})
             if nodes:
                 found[w].update({float(i): 0.0 for i in nodes})
-            elif away <= MAX_OFF + CORNER_STEP:
+            elif away <= reach:
                 dx, dy = b[0] - a[0], b[1] - a[1]
                 t = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy or 1)
                 found[w][k + min(1.0, max(0.0, t))] = away
@@ -2252,8 +2495,8 @@ class FullLines:
         i = 0
         for p in points:
             i += i < len(s.points) and max(abs(p[0] - s.points[i][0]), abs(p[1] - s.points[i][1])) <= (MAX_STEPS * STEP if 0 < i < len(s.points) - 1 else 0)
-        line = [self.flat(p) for p in s.points]
-        away = max((beside_line(self.flat(p), line)[0] for p in points[1:-1]), default=0.0)
+        line = self.flat(s.points, s.points[0])
+        away = max((beside_line(p, line)[0] for p in self.flat(points[1:-1], s.points[0])), default=0.0)
         tolerance, length = min(self.tolerance, RING_TOLERANCE) if self.ways[w][3] else self.tolerance, metres(points)
         wrong = i < len(s.points), away > tolerance + AS_WELL, abs(length - s.metres) > 2 + 0.01 * s.metres
         return (*wrong, round(away, 1) if wrong[1] else 0, round(abs(length - s.metres), 1)), points, away, length
@@ -2344,6 +2587,7 @@ class Extract:
       pedestrian streets              each that hangs on a street of the map is on the disc, class 6 and closed both ways, and shares a node with
                                       each street that it meets; no other segment is of this kind. The streets for cars are joined exactly as
                                       in the input, see `_car_net`
+      junctions                       the roads that end at one node of the disc hang together there in the input, see `_false_junctions`
       service roads without a name    only where they join streets that nothing else joins; and none is missing within LANE_REACH
       turn restrictions               each gives its bans, or is reported with a reason; no ban without a restriction
       barriers                        closed ones are closed; a gate is closed exactly where the road goes on at both sides
@@ -2368,39 +2612,20 @@ class Extract:
         self.touch: Dict[int, List[Tuple[Road, int]]] = defaultdict(list)   # node -> places in the roads of the map
 
     def run(self) -> None:
-        for road in self.osm.roads:
-            for k, (a, b) in enumerate(self._legs(road)):
-                self.lines[road.id, k] = self.traces.line(road.name, a, b) if self._on_tiles(a) and self._on_tiles(b) else None
-        far = self.osm.far_roads()
-        gone = {r.id for r in self.osm.roads if r.id in far and not any(self.lines[r.id, k] for k in range(len(r.nodes) - 1))}
-        if gone:                                              # a map without points of interest has them
-            self.r.fact(f"roads far from all others that only a point of interest or a historic route brought, not on the disc: {len(gone)}")
-        lanes = [r for r in self.osm.roads if r.lane]
-        streets = [r for r in self.osm.roads if not r.lane and r.id not in gone]
-        for road in streets:
-            for k, (a, b) in enumerate(self._legs(road)):
-                if self.lines[road.id, k] is None and self._on_tiles(a) and self._on_tiles(b):
-                    self.r.fault("geometry", f"no segments lead along way {road.id} ({road.name or 'unnamed'}) from {place_of(a)} to {place_of(b)}")
-        self.used = {(r.id, k) for r in lanes for k in range(len(r.nodes) - 1) if self.lines[r.id, k]}     # lines of lanes on the disc
-        ways = [Way(r.name, tuple(self.osm.at[n] for n in r.nodes)) for r in streets]
-        ways += [Way(None, leg) for r in lanes for k, leg in enumerate(self._legs(r)) if (r.id, k) in self.used]
-        walks = self._walks({n for r in streets for n in r.nodes} | {r.nodes[i] for r in lanes for k in range(len(r.nodes) - 1)
-                                                                    if (r.id, k) in self.used for i in (k, k + 1)})
-        ways += [Way(r.name, tuple(self.osm.at[n] for n in r.nodes)) for r in walks]
+        self._find_roads()
+        ways = [Way(r.name, tuple(self.osm.at[n] for n in r.nodes)) for r in (*self.whole, *self.found_walks)]
+        ways += [Way(None, leg) for r in self.lanes for k, leg in enumerate(self._legs(r)) if (r.id, k) in self.used]
         Roads(ways, self.disc.tiles, self.r, self.partial).run()
-
-        self.walks = [(r, k) for r in walks for k in range(len(r.nodes) - 1)]          # the lines of the pedestrian streets
-        self.streets = [(r, k) for r in streets for k in range(len(r.nodes) - 1)]      # the lines of the map
-        self.streets += [(r, k) for r in lanes for k in range(len(r.nodes) - 1) if (r.id, k) in self.used]
         for road, k in self.streets:
             self.touch[road.nodes[k]].append((road, k))
             self.touch[road.nodes[k + 1]].append((road, k + 1))
         self.kind = {n: barrier_of(tags) for n, tags in self.osm.barriers.items()}
-        self._lanes(lanes)
-        self.classes = self._classes([r for r in self.osm.roads if r.id not in gone])
+        self._lanes(self.lanes)
+        self.classes = self._classes([*self.whole, *self.lanes])
         self._attributes()
         self._on_foot()
         self._car_net()
+        self._false_junctions()
         self._slip_roads()
         self._barriers()
         self._restrictions()
@@ -2409,12 +2634,39 @@ class Extract:
         self._ground()
         self._sights()
 
+    def run_junctions(self) -> None:
+        """Only whether roads meet on the disc that do not in the input."""
+        self._find_roads()
+        self._false_junctions()
+
+    def _find_roads(self) -> None:
+        """Every line of the input on the disc."""
+        for road in self.osm.roads:
+            for k, (a, b) in enumerate(self._legs(road)):
+                self.lines[road.id, k] = self.traces.line(road.name, a, b) if self._on_tiles(a) and self._on_tiles(b) else None
+        far = self.osm.far_roads()
+        gone = {r.id for r in self.osm.roads if r.id in far and not any(self.lines[r.id, k] for k in range(len(r.nodes) - 1))}
+        if gone:                                              # a map without points of interest has them
+            self.r.fact(f"roads far from all others that only a point of interest or a historic route brought, not on the disc: {len(gone)}")
+        self.lanes = [r for r in self.osm.roads if r.lane]
+        self.whole = [r for r in self.osm.roads if not r.lane and r.id not in gone]           # the roads that are on the map with all their lines
+        for road in self.whole:
+            for k, (a, b) in enumerate(self._legs(road)):
+                if self.lines[road.id, k] is None and self._on_tiles(a) and self._on_tiles(b):
+                    self.r.fault("geometry", f"no segments lead along way {road.id} ({road.name or 'unnamed'}) from {place_of(a)} to {place_of(b)}")
+        self.used = {(r.id, k) for r in self.lanes for k in range(len(r.nodes) - 1) if self.lines[r.id, k]}     # lines of lanes on the disc
+        self.found_walks = self._walks({n for r in self.whole for n in r.nodes} | {r.nodes[i] for r in self.lanes for k in range(len(r.nodes) - 1)
+                                                                                   if (r.id, k) in self.used for i in (k, k + 1)})
+        self.walks = [(r, k) for r in self.found_walks for k in range(len(r.nodes) - 1)]   # the lines of the pedestrian streets
+        self.streets = [(r, k) for r in self.whole for k in range(len(r.nodes) - 1)]       # the lines of the map
+        self.streets += [(r, k) for r in self.lanes for k in range(len(r.nodes) - 1) if (r.id, k) in self.used]
+
     def _legs(self, road: Road) -> List[Tuple[Grid, Grid]]:
         points = [self.osm.at[n] for n in road.nodes]
         return list(zip(points, points[1:]))
 
     def _on_tiles(self, p: Point) -> bool:
-        return on_tiles(p, self.disc.tiles)
+        return on_tiles(p, self.disc.index)
 
     # -------------------------------------------------------------- service roads
     def _walks(self, nodes: Collection[int]) -> List[Road]:
@@ -2479,6 +2731,38 @@ class Extract:
             if len(back[theirs]) > 1 and mine != min(back[theirs], key=str):
                 self.r.fault("car network", f"{what} is joined to streets that it does not meet in the input")
         self.r.fact(f"streets for cars: {len(there)} separate parts in the input, {len(back)} on the disc")
+
+    def _false_junctions(self) -> None:
+        """Roads that share a node of the disc share one in the input, or roads too short for the grid join their nodes. A bridge and the road
+        below, or two carriageways side by side, must not meet because their nodes were rounded to one point.
+
+        Where two roads run within a step of each other the line of one can be found on the segments of the other (`Traces`), and then seems to end
+        at its nodes. So a place is a fault only when more segments end there than one of the junctions of the input has roads."""
+        at: Dict[Grid, Dict[object, str]] = defaultdict(dict)                    # node of the disc -> nodes of the input there, or the line that is cut there
+        joined, arms = Groups(), Counter()                                       # of the nodes of the input
+        for road, k in (*self.streets, *self.walks):
+            steps, a, b = self.lines[road.id, k], road.nodes[k], road.nodes[k + 1]
+            if steps != []:
+                arms.update((a, b))
+            if steps is None:
+                continue
+            if not steps:
+                joined.join(a, b)
+                continue
+            for n, step in enumerate(steps):
+                points = self.disc.segment(step.key).points
+                for i in (step.i, step.j):
+                    if i in (0, len(points) - 1):
+                        node = a if n == 0 and i == step.i else b if n == len(steps) - 1 and i == step.j else (road.id, k)
+                        at[points[i]].setdefault(node, f"way {road.id} ({road.name or 'unnamed'})")
+        roads: Counter = Counter()
+        for node, n in arms.items():
+            roads[joined.of(node)] += n
+        ends = Counter(p for t in self.disc.tiles.values() for s in t.segments for p in (s.points[0], s.points[-1]))
+        for p, nodes in sorted(at.items()):
+            there = {joined.of(n) for n in nodes}
+            if len(there) > 1 and ends[p] > max(roads[n] or 2 for n in there):        # 2: a road that is cut between two nodes
+                self.r.fault("false junctions", f"{' and '.join(sorted(set(nodes.values()))[:4])} meet at {place_of(p)}, but share no node in the input")
 
     def _groups(self, lines: Iterable[Tuple[Road, int]], shut: Collection[int]) -> Groups:
         """The nodes that the lines join; at a node of `shut` every line has an end of its own."""
@@ -2550,7 +2834,8 @@ class Extract:
 
     def _slip_roads(self) -> None:
         """A motorway_link has the class of the motorway, a trunk_link class 1 from trunk road to trunk road and else 2. The form of way says whether it
-        leads onto the main road, off it, or from one to another; one that is open both ways and has a main road at one end only leads off it.
+        leads onto the main road, off it, or from one to another; one that is open both ways and has a main road at one end only leads off it. A link road
+        that is a roundabout has the class of a link road, but the form of every roundabout.
         Each end is followed line by line, over links, up to the first node with another road."""
         def ends(road: Road, k: int, ahead: bool) -> Set[int]:
             """The nodes of a line at which it is left, or entered."""
@@ -2585,8 +2870,8 @@ class Extract:
             main_kinds = ("motorway",) if kind == "motorway_link" else ("motorway", "trunk")
             line = road.nodes[k:k + 2] if road.oneway >= 0 else road.nodes[k:k + 2][::-1]
             sides = [reached(road, k, False, end) + reached(road, k, True, end) for end in line]
-            off, onto = (any(r.tags["highway"] in main_kinds and r.tags.get("junction") not in ("roundabout", "circular") for r in side) for side in sides)
-            form = SLIP_FORMS[kind] + (3 if off and onto else 2 if off or not road.oneway else 1)
+            off, onto = (any(r.tags["highway"] in main_kinds and r.tags.get("junction") not in RINGS for r in side) for side in sides)
+            form = RING_FORM if road.tags.get("junction") in RINGS else SLIP_FORMS[kind] + (3 if off and onto else 2 if off or not road.oneway else 1)
             wanted = 0 if kind == "motorway_link" else 1 if all(not side or any(r.tags["highway"] in main_kinds for r in side) for side in sides) else 2
             for step in self.lines[road.id, k]:
                 s, count = self.disc.segment(step.key), count + 1
@@ -3207,11 +3492,10 @@ class Extract:
         return any(metres((p, q)) <= reach for q in points)
 
 
-def on_tiles(p: Point, tiles: Dict[int, StreetTile]) -> bool:
+def on_tiles(p: Point, index: TileIndex) -> bool:
     """Well inside: nearer to the end of the map a point can round to beyond it."""
     reach = MAX_STEPS * STEP
-    return all(any(t.box[0] <= p[0] + dx < t.box[2] and t.box[1] <= p[1] + dy < t.box[3] for t in tiles.values())
-               for dx in (-reach, reach) for dy in (-reach, reach))
+    return all(index.at(p[0] + dx, p[1] + dy) for dx in (-reach, reach) for dy in (-reach, reach))
 
 
 def place_of(p: Point) -> str:
@@ -3248,11 +3532,14 @@ class Roads:
       names      the two sets of names are equal
       length     all roads together agree within TOTAL_TOLERANCE, each name within NAME_TOLERANCE or NAME_METRES
       geometry   every input point inside has a vertex of a segment with its name within MAX_STEPS in x and y, and every vertex is
-                 at most MAX_OFF away from a line of a road with its name, on a tile edge CORNER_STEP more
+                 at most MAX_OFF away from a line of a road with its name, on a tile edge CORNER_STEP more, and as many
+                 steps more as other cuts stand side by side there (`crowd_at_edges`). A way that lies on one grid point is no
+                 segment; there the vertex can be one of any name
     """
 
     def __init__(self, ways: List[Way], tiles: Dict[int, StreetTile], report: Report, partial: bool = False):
         self.ways, self.tiles, self.r, self.partial = ways, tiles, report, partial
+        self.index, self.crowd = TileIndex(tiles), crowd_at_edges(tiles)
 
     def run(self) -> None:
         legs = defaultdict(list)                              # (tile, name) -> lines that come near the tile
@@ -3260,14 +3547,10 @@ class Roads:
         for way in self.ways:
             for a, b in zip(way.points, way.points[1:]):
                 inside = 0.0
-                for block_id, t in self.tiles.items():
-                    x0, y0, x1, y1 = t.box
-                    margin = 4 * STEP
-                    if max(a[0], b[0]) < x0 - margin or min(a[0], b[0]) > x1 + margin or \
-                            max(a[1], b[1]) < y0 - margin or min(a[1], b[1]) > y1 + margin:
-                        continue
+                margin = 4 * STEP
+                for block_id in self.index.touched(min(a[0], b[0]) - margin, min(a[1], b[1]) - margin, max(a[0], b[0]) + margin, max(a[1], b[1]) + margin):
                     legs[block_id, way.name].append((a, b))
-                    part = clip(a, b, t.box)
+                    part = clip(a, b, self.tiles[block_id].box)
                     inside += metres(part) if part else 0.0
                 want[way.name] += inside
                 outside += max(0.0, metres((a, b)) - inside)
@@ -3316,18 +3599,23 @@ class Roads:
                     vertices[s.name, p[0] // cell, p[1] // cell].append(p)
                     steps = min((steps_to_line(p, a, b) for a, b in lines), default=float("inf"))
                     on_edge = p[0] in t.box[::2] or p[1] in t.box[1::2]
-                    off, beyond = max(off, steps), max(beyond, steps - MAX_OFF - CORNER_STEP * on_edge)
+                    off, beyond = max(off, steps), max(beyond, steps - MAX_OFF - (CORNER_STEP + self.crowd.get(p, 0)) * on_edge)
                 far = max(far, off)
                 if beyond > 0:
                     self.r.fault("geometry", f"tile {block_id:#x}, segment {i} ({s.name or 'unnamed'}): a vertex is {off:.1f} grid steps "
                                              "away from every road of the input with that name")
         reach = MAX_STEPS * STEP
         points = missing = 0
+        edges = edges_of(self.tiles)
+        on_one = {(way.name, p) for way in self.ways if len({grid_point(p, edges) for p in way.points}) == 1 for p in way.points}
+        for name, x, y in list(vertices) if on_one else ():
+            vertices[None, "any", x, y] += vertices[name, x, y]
         for name, p in {(w.name, p) for w in self.ways for p in w.points}:
-            if not on_tiles(p, self.tiles):
+            if not on_tiles(p, self.index):
                 continue
             points += 1
-            near = (v for i in (-1, 0, 1) for j in (-1, 0, 1) for v in vertices.get((name, p[0] // cell + i, p[1] // cell + j), ()))
+            street = (None, "any") if (name, p) in on_one else (name,)
+            near = (v for i in (-1, 0, 1) for j in (-1, 0, 1) for v in vertices.get((*street, p[0] // cell + i, p[1] // cell + j), ()))
             if not any(max(abs(v[0] - p[0]), abs(v[1] - p[1])) <= reach for v in near):
                 missing += 1
                 lon, lat = to_wgs84(*p)
@@ -3373,26 +3661,48 @@ def compare_donor(disc: Disc, donor: Path, report: Report) -> None:
 # ------------------------------------------------------------------ command line
 def check_image(path: Path, source: Union[Osm, List[Way], None] = None, partial: bool = False, donor: Optional[Path] = None, *,
                 tertiary: str = "all", pond: float = 300, area_tolerance: float = 10, road_tolerance: float = 2,
-                pedestrian: bool = True, meadows: bool = True) -> Report:
+                pedestrian: bool = True, meadows: bool = True, junctions: bool = False) -> Report:
     """`source` is a whole OpenStreetMap extract, or only the ways of a map of roads; `tertiary` one of TERTIARY_RULES. `pond` is the
     smallest water in m2, `area_tolerance` and `road_tolerance` by how many metres an outline or a road can move, as the builder was told.
-    Without `pedestrian` the map has no pedestrian streets, without `meadows` only some of its meadows are green."""
+    Without `pedestrian` the map has no pedestrian streets, without `meadows` only some of its meadows are green. With `junctions` only
+    the chains, the edge nodes and, with an extract, where its roads meet are looked at."""
     report = Report()
     disc = Disc(path, report, road_tolerance)
-    disc.run()
+    disc.run_junctions() if junctions else disc.run()
     if disc.tiles and source is not None and road_tolerance > 0:
         if isinstance(source, Osm):
-            ways = [(r.name, [source.at[n] for n in r.nodes], r.oneway, r.tags.get("junction") in ("roundabout", "circular"))
+            ways = [(r.name, [source.at[n] for n in r.nodes], r.oneway, r.tags.get("junction") in RINGS)
                     for r in (*source.roads, *(source.walks if pedestrian else ()))]
         else:
             ways = [(w.name, w.points, None, False) for w in source]
         FullLines(ways, disc, report, road_tolerance).run()
     if disc.tiles and isinstance(source, Osm):
-        Extract(source, disc, report, partial, tertiary, pond, area_tolerance, pedestrian, meadows).run()
+        extract = Extract(source, disc, report, partial, tertiary, pond, area_tolerance, pedestrian, meadows)
+        extract.run_junctions() if junctions else extract.run()
     elif disc.tiles and source is not None:
         Roads(source, disc.tiles, report, partial).run()
     if donor is not None:
         compare_donor(disc, donor, report)
+    return report
+
+
+def check_chains(path: Path) -> Report:
+    """Only the chains, closing records, edge bits and roundabouts of all road tiles. Reads block by block, so it is for whole CDs too."""
+    report, image = Report(), open_image(str(path))
+    try:
+        volume, tiles = CarinVolume(image), Counter()
+        shared: Counter = Counter()
+        for head in volume.walk():
+            if head.type in ROAD_TILES:
+                t = RoadBytes(volume.block(head.sector).payload)
+                tiles[head.type] += 1
+                shared[head.type] += sum(n.section == 6 and len(t.ends[o]) > 1 for o, n in t.nodes.items())
+                for kind, text in chain_faults(t):
+                    report.fault(kind, f"tile {head.sector << 8 | head.length:#x} of type {head.type:#04x}: {text}")
+        for kind, count in sorted(tiles.items()):
+            report.fact(f"{kind:#04x}: {count} tiles, {shared[kind]} edge nodes with two or more segments on a side")
+    finally:
+        image.close()
     return report
 
 
@@ -3413,14 +3723,25 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                    help="the larger one of the two tolerances for areas with which the disc was built (default %(default)s)")
     p.add_argument("--partial", action="store_true", help="the image holds only a part of the input")
     p.add_argument("--donor", type=Path, metavar="DONOR.img", help="the disc the constants came from")
+    p.add_argument("--chains", action="store_true", help="only the chains of segments at the nodes of all road tiles; also for the official CDs")
+    p.add_argument("--junctions", action="store_true", help="the same for a disc of ours: one road at an edge node too, and with --osm no road meets another that "
+                                                            "it does not meet in the input; for large maps")
     p.add_argument("--max", type=int, default=10, metavar="N", help="faults shown of each kind (default %(default)s)")
     a = p.parse_args(argv)
     if a.roads_only and not a.osm:
         p.error("--roads-only goes with --osm")
+    if a.chains and (a.osm or a.graph or a.donor or a.junctions):
+        p.error("--chains looks at the image alone")
+    if a.junctions and (a.graph or a.donor or a.roads_only):
+        p.error("--junctions goes with the image alone, or with --osm")
     try:
+        if a.chains:
+            report = check_chains(a.image)
+            print(report.text(a.max))
+            return 1 if report.faults else 0
         read = (read_roads(a.osm) if a.roads_only else read_osm(a.osm)) if a.osm else read_graph(a.graph) if a.graph else None
         report = check_image(a.image, read, a.partial, a.donor, tertiary=a.tertiary, pond=a.pond, area_tolerance=a.area_tolerance,
-                             road_tolerance=a.road_tolerance, pedestrian="pedestrian" not in a.without, meadows=a.meadows == "all")
+                             road_tolerance=a.road_tolerance, pedestrian="pedestrian" not in a.without, meadows=a.meadows == "all", junctions=a.junctions)
     except (OSError, ValueError, KeyError) as e:
         print(f"error: {type(e).__name__}: {e}", file=sys.stderr)
         return 2

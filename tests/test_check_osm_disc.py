@@ -1,15 +1,18 @@
 """tools/verify/check_osm_disc.py: it passes on small made-up discs, one of roads alone and one with every feature, and finds each
 fault put into a copy or into the input of the builder (no disc, no OSM data)."""
 import json
+import random
 import re
 import struct
 from dataclasses import replace
 from math import pi, sin
+from types import SimpleNamespace
 
 import pytest
 
 from carin.osm import coarse as osm_coarse
 from carin.osm import disc as osm_disc
+from carin.osm import streets as osm_streets
 from carin.osm.disc import build_database, build_image, build_map
 from carin.osm.extract import read_extract
 from carin.osm.graph import RoadGraph, build_graph
@@ -659,6 +662,37 @@ def coarse_flags(t):
     t.nodes5[0].flags ^= 0x100
 
 
+def chain(which, nodes, i, to):
+    """Change what segment i of the longest chain names as the next one: `to(tile, segment, node)`."""
+    def change(t):
+        node = max(nodes(t), key=lambda n: len(t.members(n)))
+        _, _, side, s = t.members(node)[i]
+        setattr(s, "nxt_" + side, to(t, s, node))
+    return which(change)
+
+
+def ring_of_form(form):
+    def change(t):
+        t.segs[0].raw[0x0B] = t.segs[0].raw[0x0B] & 0xF0 | form
+        t.segs[0].raw[0x11] = 0x26
+    return change
+
+
+def closing_record(block_type, size, value):
+    def damage(c):
+        at = c.blocks[block_type][0]
+        first, count = struct.unpack_from(">2H", c.data, at + 8 + 4 * 4)
+        struct.pack_into(">H", c.data, at + first + size * count, value)
+    return damage
+
+
+def edge_bit(t):
+    t.nodes5[0].flags |= 0x2000
+
+
+INNER, EDGE = (lambda t: t.nodes5), (lambda t: t.nodes6)
+
+
 def street_mark_lost(t):
     next(n for n in t.nodes5 if n.flags >> 14 == 2).flags |= 0xC000
 
@@ -672,6 +706,19 @@ BLOCK_FAULTS = {
     "coarse segment lost": (coarse_edited(coarse_segment_lost), "coarse level", "is in 0 coarse segments, not in one"),
     "coarse ban added": (coarse_edited(coarse_ban_added), "coarse level", "is not on the streets"),
     "coarse node flags": (coarse_edited(coarse_flags), "coarse level", "has the flags .*, the street nodes there"),
+    "chain of an edge node that comes back": (chain(lambda f: edited(0, f), EDGE, 0, lambda t, s, n: s), "node chains", "edge node at .* does not end with 0"),
+    "chain of an inner node that ends": (chain(lambda f: edited(0, f), INNER, -1, lambda t, s, n: None), "node chains", "the node at .* not come back to its first"),
+    "chain that leaves a segment out": (chain(lambda f: edited(0, f), INNER, 1, lambda t, s, n: n.first), "node chains", "has 2 of its . segments"),
+    "chain that comes back to its second segment": (chain(lambda f: edited(0, f), INNER, -1, lambda t, s, n: t.members(n)[1][3]), "node chains",
+                                                    "the node at .* not come back to its first"),
+    "chain that leads elsewhere": (chain(lambda f: edited(0, f), INNER, 0, lambda t, s, n: next(x for x in t.segs if n not in (x.a, x.b))),
+                                   "node chains", "leads to offset .*, a segment that does not end there"),
+    "chain of a coarse node that ends": (chain(coarse_edited, INNER, -1, lambda t, s, n: None), "node chains", "the node at .* not come back to its first"),
+    "closing record of a coarse tile": (closing_record(0x03, 26, 0), "closing record", "names 0x0 as a node, not 0x"),
+    "closing record of a street tile": (closing_record(0x00, 32, 0x200), "closing record", "names 0x200 as a node, not 0x0"),
+    "edge bit inside a coarse tile": (coarse_edited(edge_bit), "edge bit", "is inside a coarse tile and has the flags 0xb"),
+    **{f"roundabout of form {form}": (edited(0, ring_of_form(form)), "roundabouts", f"has the form {form} of a motorway or a slip road") for form in (0, 1, 2, 3, 8, 9, 10)},
+    "coarse roundabout of a slip road": (coarse_edited(ring_of_form(8)), "roundabouts", "has the form 8 of a motorway or a slip road"),
     "street node not marked": (edited(0, street_mark_lost), "coarse level", "it is on the coarse level"),
     "coarse cell": (put(">I", lambda c: scale_part(c, 0x03, 8), 0), "coarse level", "cell 0 names 0x0, the tile under it is"),
     "coarse cell side": (put(">I", lambda c: c.blocks[0x03][0] + 0x5C, 131_072), "coarse level", "not the shortest side of a tile below"),
@@ -726,6 +773,120 @@ def test_finds_the_fault_in_a_full_map(tmp_path, full, name):
     damage(c)
     faults = c.check().faults
     assert any(f.kind == kind and re.search(message, f.text) for f in faults), faults
+
+
+@pytest.mark.parametrize("name", ["chain of an edge node that comes back", "chain of an inner node that ends", "closing record of a coarse tile",
+                                  "edge bit inside a coarse tile", "roundabout of form 0"])
+def test_the_chains_alone(tmp_path, full, name, capsys):
+    """--chains, which also goes over an official CD."""
+    damage, kind, _ = BLOCK_FAULTS[name]
+    c = Copy(tmp_path, full)
+    assert main([str(c.path), "--chains"]) == 0 and "SUMMARY PASS 0 faults" in capsys.readouterr().out
+    damage(c)
+    c.path.write_bytes(c.data)
+    assert main([str(c.path), "--chains"]) == 1 and f"FAULT {kind}: 1\n" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("level", [0x01, 0x02])
+def test_the_chains_of_the_levels_between(tmp_path, full, level, capsys):
+    """Our discs have none; those of an official CD have the records of the level 0x03."""
+    c = Copy(tmp_path, full)
+    struct.pack_into(">H", c.data, c.blocks[0x03][0] + 4, level)
+    c.path.write_bytes(c.data)
+    assert main([str(c.path), "--chains"]) == 0 and f"{level:#04x}: 1 tiles" in capsys.readouterr().out
+    tile = c.blocks[0x03][0]
+    node = next(o for o, n in checker.RoadBytes(bytes(c.data[tile:])).nodes.items() if n.section == 5)
+    struct.pack_into(">H", c.data, tile + node + 4, 0)                               # its first segment
+    c.path.write_bytes(c.data)
+    assert main([str(c.path), "--chains"]) == 1 and "FAULT node chains: 1\n" in capsys.readouterr().out
+
+
+CROSSING = {1: (1848, 400), 2: (2248, 600), 3: (1848, 600), 4: (2248, 400), 5: (1700, 500), 6: (1900, 200), 7: (1900.4, 200), 8: (1900, 100), 9: (1700, 300)}
+CROSSING_WAYS = [(1, [1, 2], {"highway": "primary", "name": "Low Road"}), (2, [3, 4], {"highway": "primary", "name": "High Road"}),      # no node in common
+                 (3, [1, 5, 3], {"highway": "primary", "name": "West Road"}), (4, [1, 6, 8], {"highway": "primary", "name": "South Road"}),
+                 (5, [6, 9], {"highway": "primary", "name": "Left Lane"}), (6, [7, 4], {"highway": "primary", "name": "Flyover"})]   # starts 0.4 steps beside node 6
+
+
+def test_roads_that_only_cross_do_not_meet(tmp_path, constants, monkeypatch):
+    def check(**options):
+        path, osm = built_image(tmp_path, elements(CROSSING, CROSSING_WAYS), constants, **options)
+        return check_image(path, read_osm(osm))
+    assert check().faults == []
+
+    shared = check(shared_cuts=True)                                                     # one edge point for both, as before
+    assert set(shared.kinds()) == {"edge nodes", "false junctions"} and shared.kinds()["edge nodes"] == 2
+    texts = [f.text for f in shared.faults]
+    assert any("2 segments end at the edge node at (2048, 500)" in t for t in texts), texts
+    assert any("way 1 (low road) and way 2 (high road) meet at" in t for t in texts)
+
+    monkeypatch.setattr(osm_streets.Ends, "point", lambda self, node, position: osm_streets.snap(position, self.grid))
+    rounded = check()                                                                    # two nodes of the input on one point
+    assert rounded.kinds()["false junctions"] == 1, rounded.faults
+    assert any("way 4 (south road)" in f.text and "way 6 (flyover)" in f.text for f in rounded.faults)
+
+
+def test_the_junctions_alone(tmp_path, constants, capsys):
+    """--junctions, for maps on which everything else takes long."""
+    path, osm = built_image(tmp_path, elements(CROSSING, CROSSING_WAYS), constants)
+    assert main([str(path), "--junctions", "--osm", str(osm)]) == 0 and main([str(path), "--junctions"]) == 0
+    built_image(tmp_path, elements(CROSSING, CROSSING_WAYS), constants, shared_cuts=True)
+    capsys.readouterr()
+    assert main([str(path), "--junctions"]) == 1
+    out = capsys.readouterr().out
+    assert "FAULT edge nodes: 2\n" in out and "SUMMARY FAIL 2 faults" in out
+    assert main([str(path), "--junctions", "--osm", str(osm)]) == 1 and "FAULT false junctions: " in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        main([str(path), "--junctions", "--chains"])
+
+
+PRIMARY = {"highway": "primary"}
+LINK_RING = [(1, [1, 2, 3, 4, 1], {"highway": "", "junction": "roundabout"}), (2, [1, 5], PRIMARY), (3, [2, 6], PRIMARY), (4, [3, 7], PRIMARY), (5, [4, 8], PRIMARY)]
+RING_NODES = {1: (520, 500), 2: (500, 515), 3: (480, 500), 4: (500, 485), 5: (800, 500), 6: (500, 800), 7: (200, 500), 8: (500, 200)}
+SOUND = {
+    **{f"a roundabout that is a {kind}": (RING_NODES, [(1, LINK_RING[0][1], {"highway": kind, "junction": shape}), *LINK_RING[1:]])
+       for kind, shape in (("motorway_link", "roundabout"), ("trunk_link", "circular"))},
+    "a named road shorter than a grid step": (
+        {1: (200, 200), 2: (200.4, 200), 3: (100, 100), 4: (300, 100), 5: (400, 400), 6: (100, 400)},
+        [(1, [1, 2], {**PRIMARY, "name": "Gate"}), *((k, [a, b], {**PRIMARY, "name": "Long Road"}) for k, (a, b) in enumerate([(1, 3), (1, 4), (2, 5), (2, 6)], 2))]),
+    "five roads to a node beside a tile corner": (
+        {1: (2046.3, 1023.9), 2: (2297, 1071), 3: (2317, 1073), 4: (2296, 1039), 5: (2059, 747), 6: (2323, 965)}, [(k, [1, k], PRIMARY) for k in range(2, 7)]),
+    "six roads to a node beside a tile corner": (
+        {1: (2047.3, 1022.4), 2: (1899, 1277), 3: (2136, 1210), 4: (2037, 755), 5: (1972, 1237), 6: (2142, 1215), 7: (2186, 1229)}, [(k, [1, k], PRIMARY) for k in range(2, 8)]),
+    "a main road that turns back at a tile edge": ({1: (1800, 3000), 2: (2048.0, 3002.88), 3: (1800, 3014.48)}, [(1, [1, 2, 3], PRIMARY)]),
+    "two roads under 1 m apart at a sharp fork": (
+        {1: (1930, 441), 2: (2055.1, 434.6), 3: (1730, 471.2), 5: (2055.4, 435.4), 6: (2253, 384.5), 7: (2253, 464.5)},
+        [(k, line, PRIMARY) for k, line in enumerate([[1, 2], [1, 5], [3, 1], [2, 6], [5, 7]], 1)]),
+    "two ways over the same two nodes": ({1: (1830, 483), 2: (2508, 723.2), 3: (1630, 432.2), 4: (2598, 725.1)},
+                                         [(k, line, PRIMARY) for k, line in enumerate([[1, 2], [1, 2], [3, 1], [2, 4]], 1)]),
+}
+
+
+@pytest.mark.parametrize("name", SOUND)
+def test_no_false_alarm(tmp_path, constants, name):
+    """Discs that are right and that the checker once found wrong. (The `length` of so small a map can be off by more than 0.5 %.)"""
+    path, osm = built_image(tmp_path, elements(*SOUND[name]), constants, coarse_level=True)
+    faults = check_image(path, read_osm(osm)).faults
+    assert [f for f in faults if f.kind != "length"] == []
+
+
+def test_the_distance_to_the_coarse_level_on_a_tall_map(tmp_path, constants):
+    """A street far to the east of the main road, both in the north of a root at 65 degrees, where a step to the east is 3 % shorter than in its middle."""
+    north = 9 << 23
+    grid = replace(GRID, y0=GRID.y0 + north, side=1 << 23)
+    nodes = {n: (x, y + north // 64) for n, (x, y) in {1: (100, 125_000), 2: (1500, 125_200), 3: (90_000, 125_100), 4: (90_400, 125_300)}.items()}
+    ways = [(1, [1, 2], {**PRIMARY, "name": "Main Street"}), (2, [3, 4], {"highway": "residential", "name": "East Lane"})]
+    path = tmp_path / "map.iso"
+    path.write_bytes(build_image(build_map(read_extract(elements(nodes, ways)), constants, PLACE, grid=grid, coarse_level=True).data, constants, "Testham", 54321))
+    assert check_image(path).faults == []
+
+
+def test_what_is_unusual_is_counted(tmp_path, constants):
+    star = {0: (1000, 500), **{i: (1000 + 300 * (i % 3 - 1), 500 + 200 * (i // 3 - 1)) for i in (1, 2, 3, 5, 6, 7, 8)}, 4: (700, 250), 9: (1001, 500), 10: (1500, 80)}
+    ways = [(i, [0, i], {"highway": "residential", "oneway": "yes" if i == 9 else "no"}) for i in range(1, 10)] + [
+        (20, [9, 10], {"highway": "residential", "oneway": "-1"})]
+    facts = "\n".join(check_image(built_image(tmp_path, elements(star, ways), constants)[0]).facts)
+    assert "0 street tiles of more than 16384 bytes, 1 nodes that can only" in facts
+    assert "1 segments of 1 m between inner nodes, 1 nodes with more than 7 segments, 0 dead ends" in facts
 
 
 # ------------------------------------------------------------------ a map that does not follow its input
@@ -885,10 +1046,30 @@ def test_rows():
     assert share_in(rows_of(square(6400, 0, 6400)), both) == 0.5 and share_in(ring, {}) == 0.0 == share_in({}, both)
 
 
-def built_image(tmp_path, extract, constants):
+def test_the_tiles_at_a_place_and_the_nearest_node():
+    """Against going through all of them; tiles of two sizes, one far too large, as with a damaged box."""
+    rand = random.Random(4)
+    boxes = {i: (x, y, x + w, y + 64) for i, (x, y, w) in enumerate((1024 * rand.randrange(9), 64 * rand.randrange(40), rand.choice((512, 1024))) for _ in range(60))}
+    boxes[99] = (0, 0, 1 << 32, 1 << 32)
+    index = checker.TileIndex({i: SimpleNamespace(box=b) for i, b in boxes.items()})
+    assert index.large == [99]
+    for _ in range(300):
+        x, y, w, h = rand.randrange(-100, 11_000), rand.randrange(-100, 2_700), rand.randrange(900), rand.randrange(200)
+        assert index.at(x, y) == [i for i, b in boxes.items() if b[0] <= x < b[2] and b[1] <= y < b[3]]
+        assert index.touched(x, y, x + w, y + h) == [i for i, b in boxes.items() if b[0] <= x + w and x <= b[2] and b[1] <= y + h and y <= b[3]]
+    point = lambda spread: (GRID.x0 + rand.randrange(spread), GRID.y0 + rand.randrange(spread))
+    for spread, count in ((1 << 18, 40), (1 << 22, 6), (1 << 22, 300)):
+        points = [point(spread) for _ in range(count)]
+        nearest = checker.Nearest(points)
+        for p in [point(1 << 22) for _ in range(60)]:
+            assert nearest.metres(p) == min(metres((p, q)) for q in points)
+    assert checker.Nearest([]).metres((0, 0)) == float("inf")
+
+
+def built_image(tmp_path, extract, constants, **options):
     """The image of made-up elements with everything the map has, and their file."""
     path, osm = tmp_path / "map.iso", tmp_path / "map.json"
-    path.write_bytes(build_image(build_map(read_extract(extract), constants, PLACE, grid=GRID).data, constants, "Testham", 54321))
+    path.write_bytes(build_image(build_map(read_extract(extract), constants, PLACE, grid=GRID, **options).data, constants, "Testham", 54321))
     osm.write_text(json.dumps({"elements": extract}), encoding="utf-8")
     return path, osm
 
