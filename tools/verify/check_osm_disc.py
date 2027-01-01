@@ -82,15 +82,18 @@ from __future__ import annotations
 import argparse
 import hashlib
 import heapq
+import gc
 import json
+import multiprocessing
+import pickle
 import re
 import struct
 import sys
 import unicodedata
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from itertools import combinations, permutations
+from itertools import combinations, islice, permutations
 from math import atan2, cos, degrees, hypot, radians
 from pathlib import Path
 from statistics import median
@@ -201,6 +204,10 @@ class Report:
     def fact(self, text: str) -> None:
         self.facts.append(text)
 
+    def add(self, other: "Report") -> None:
+        self.faults += other.faults
+        self.facts += other.facts
+
     def kinds(self) -> Counter:
         return Counter(f.kind for f in self.faults)
 
@@ -211,6 +218,73 @@ class Report:
             out.append(f"FAULT {kind}: {count}")
             out += [f"  {t}" for t in found[:most]] + ([f"  ... and {count - most} more"] if count > most else [])
         return "\n".join(out + [f"SUMMARY {'FAIL' if self.faults else 'PASS'} {len(self.faults)} faults"])
+
+
+# ------------------------------------------------------------------ several processes
+class Aside:
+    """A call that is done in a fork of this process, which sees all that was read and sends back only what it finds."""
+
+    def __init__(self, work: Callable[[], object]):
+        context = multiprocessing.get_context("fork")
+        self.answer, there = context.Pipe(duplex=False)
+        self.process = context.Process(target=self._run, args=(work, there))
+        self.process.start()
+        there.close()
+
+    @staticmethod
+    def _run(work: Callable[[], object], there) -> None:
+        gc.freeze()                                           # else the collector writes into all that was read, and the process gets a copy of it
+        try:
+            answer = True, work()
+        except Exception as e:
+            answer = False, e
+        there.send_bytes(pickle.dumps(answer, pickle.HIGHEST_PROTOCOL))
+
+    def result(self) -> object:
+        try:
+            fine, found = pickle.loads(self.answer.recv_bytes())
+        except EOFError:
+            self.process.join()
+            raise MemoryError(f"a process ended without an answer, exit code {self.process.exitcode}; try fewer --jobs")
+        self.process.join()
+        if not fine:
+            raise found
+        return found
+
+
+def all_of(tasks: Sequence[Callable[[], object]], jobs: int, first: Sequence[int] = ()) -> List[object]:
+    """What the tasks return, in their order. With `jobs` above 1 so many processes do them, each the next one that is left, those of `first` before
+    the others."""
+    if jobs < 2 or len(tasks) < 2:
+        return [task() for task in tasks]
+    order = [*first, *(i for i in range(len(tasks)) if i not in first)]
+    place = multiprocessing.get_context("fork").Value("i", 0)
+
+    def some() -> Dict[int, Tuple[bool, object]]:
+        done = {}
+        while True:
+            with place.get_lock():
+                n, place.value = place.value, place.value + 1
+            if n >= len(order):
+                return done
+            try:
+                done[order[n]] = True, tasks[order[n]]()
+            except Exception as e:
+                done[order[n]] = False, e
+
+    found: Dict[int, Tuple[bool, object]] = {}
+    for process in [Aside(some) for _ in range(min(jobs, len(tasks)))]:
+        found.update(process.result())
+    for _, (fine, answer) in sorted(found.items()):
+        if not fine:
+            raise answer
+    return [found[i][1] for i in range(len(tasks))]
+
+
+def in_pieces(things: Sequence, jobs: int) -> List[Sequence]:
+    """The things in their order, in some more pieces than there are processes, since not all are the same work."""
+    size = -(-len(things) // (4 * jobs)) if jobs > 1 else len(things)
+    return [things[i:i + size] for i in range(0, len(things), size or 1)]
 
 
 class Groups:
@@ -226,6 +300,41 @@ class Groups:
 
     def join(self, a: Hashable, b: Hashable) -> None:
         self.above[self.of(a)] = self.of(b)
+
+
+def only_ways(lines: Dict[Hashable, Tuple[Hashable, Hashable]]) -> Set[Hashable]:
+    """The lines (name -> its two ends) without which their ends do not hang together: the bridges of the net, found in one walk over it."""
+    at: Dict[Hashable, List[Tuple[Hashable, Hashable]]] = defaultdict(list)
+    for name, (a, b) in lines.items():
+        if a != b:
+            at[a].append((name, b))
+            at[b].append((name, a))
+    out: Set[Hashable] = set()
+    number: Dict[Hashable, int] = {}                          # of each place, in the order of the walk
+    back: Dict[Hashable, int] = {}                            # the lowest number that is reached from behind it
+    for first in at:
+        if first in number:
+            continue
+        number[first] = back[first] = len(number)
+        walk = [(first, None, iter(at[first]))]
+        while walk:
+            here, came, more = walk[-1]
+            for name, there in more:
+                if name == came:
+                    continue
+                if there not in number:
+                    number[there] = back[there] = len(number)
+                    walk.append((there, name, iter(at[there])))
+                    break
+                back[here] = min(back[here], number[there])
+            else:
+                walk.pop()
+                if walk:
+                    before = walk[-1][0]
+                    back[before] = min(back[before], back[here])
+                    if back[here] > number[before]:
+                        out.add(came)
+    return out
 
 
 # ------------------------------------------------------------------ names and lengths
@@ -371,6 +480,27 @@ class Nearest:
                 for q in self.cells.get((x + c[0], y + c[1]), ()):
                     best = min(best, metres((p, q)))
         return best
+
+
+class LeastSteps:
+    """The distance in grid steps from a point to the nearest of some lines. Where there are many, those far from it are not looked at."""
+    CELL, MANY = 16 * STEP, 16
+
+    def __init__(self, lines: Sequence[Tuple[Point, Point]]):
+        self.lines = lines
+        self.at: Dict[Tuple[int, int], Set[int]] = defaultdict(set)
+        for n, line in enumerate(lines if len(lines) > self.MANY else ()):
+            for p in along(line, self.CELL / 2):
+                self.at[int(p[0] // self.CELL), int(p[1] // self.CELL)].add(n)
+
+    def of(self, p: Point) -> float:
+        if self.at:
+            x, y = int(p[0] // self.CELL), int(p[1] // self.CELL)
+            near = {n for i in (-1, 0, 1) for j in (-1, 0, 1) for n in self.at.get((x + i, y + j), ())}
+            least = min((steps_to_line(p, *self.lines[n]) for n in near), default=float("inf"))
+            if least * STEP <= self.CELL / 2:                 # every line that is so near has a point in these cells
+                return least
+        return min((steps_to_line(p, a, b) for a, b in self.lines), default=float("inf"))
 
 
 def along(points: Sequence[Point], gap: float) -> Iterator[Point]:
@@ -1140,7 +1270,7 @@ class Disc:
                             f"{'its tile' if isinstance(to, Seg) else f'offset {to} of tile {tid:#x}'}, which is no segment or no known flag")
                         continue
                     entry = owner, flag & 1, (tid, j)
-                    if entry in self.bans | self.closed:
+                    if entry in self.bans or entry in self.closed:
                         bad(f"{self._called(owner)}: two entries at end {flag & 1} lead to {self._called(entry[2])}")
                     (self.closed if flag & 2 else self.bans).add(entry)
                 for end, n in Counter(flag & 1 for _, _, flag in raw.turns).items():
@@ -1818,8 +1948,11 @@ class Disc:
         for owner in self.owners:
             for of, root in self._point_lists(*owner):
                 lists[of] = list(dict.fromkeys(r[:2] for r in self._records(of.where, POINT_TRIE, root)))      # a group can hang on two letters
+        named_in: Counter = Counter()
+        for _, block_id, _, count in self.owners:
+            named_in[block_id] += count
         for block_id in self.of_type(PLACES) + self.of_type(COUNTRIES):
-            self._closing_record(block_id)
+            self._closing_record(block_id, named_in)
         if not any(self.of_type(t) for t in (SYMBOLS, DETAILS, POINT_TRIE)):
             return self.r.fact("points of interest: none")
 
@@ -1843,15 +1976,16 @@ class Disc:
                     f"{len({of.place for of in lists if of.place})} towns and districts, {sum(of.brand is not None for of in lists)} of brands, "
                     f"{len(national)} in the list of the country, {len(points)} records, {shown} symbols")
 
-    def _closing_record(self, block_id: int) -> None:
-        """Section 3 ends with a record that is not counted. It ends the brands of the last category."""
+    def _closing_record(self, block_id: int, named_in: Counter) -> None:
+        """Section 3 ends with a record that is not counted. It ends the brands of the last category. `named_in`: how many records of a block its
+        towns and countries name."""
         start, n = struct.unpack_from(">HH", self.data[block_id], 8 + 4 * 3)
         if start:
             brands_at, brands = struct.unpack_from(">HH", self.data[block_id], 8 + 4 * 5)
             end = brands_at + 12 * brands if brands_at else start + 12 * (n + 1)
             if self.data[block_id][start + 12 * n:][:12] != struct.pack(">10xH", end):
                 self.r.fault("points", f"section 3 of block {block_id:#x} has no closing record with {end}")
-        named = sum(count for _, block, _, count in self.owners if block == block_id)
+        named = named_in[block_id]
         if named != n:
             self.r.fault("points", f"section 3 of block {block_id:#x} has {n} records, its towns or countries name {named}")
 
@@ -2212,15 +2346,19 @@ class House(NamedTuple):
 class Osm:
     """What an Overpass answer says about the map."""
 
-    def __init__(self, elements: Sequence[dict]):
-        self.items: Dict[Tuple[str, int], dict] = {}
+    def __init__(self, elements: Iterable[dict]):
+        self.items: Dict[Tuple[str, int], dict] = {}          # the ways and relations; of a node there are only its place and its tags
         for e in elements:
-            self.items.setdefault((e["type"], e["id"]), {}).update(e)
+            key = e["type"], e["id"]
+            self.items[key] = {**self.items[key], **e} if key in self.items else e
         self.at = {i: to_carin(e["lon"], e["lat"]) for (kind, i), e in self.items.items() if kind == "node"}
-        self.tags = {key: e.get("tags") or {} for key, e in self.items.items()}
+        # the points that only give a line its shape have none, and are not in here
+        self.tags = {key: e.get("tags") or {} for key, e in self.items.items() if key[0] != "node" or e.get("tags")}
+        self.items = {key: e for key, e in self.items.items() if key[0] != "node"}
+        larger = sorted(self.items.items())
         self.roads: List[Road] = []
         self.walks: List[Road] = []                           # pedestrian streets
-        for (kind, i), e in sorted(self.items.items()):
+        for (kind, i), e in larger:
             tags = self.tags[kind, i]
             if kind == "way" and walked(tags) and len(set(e.get("nodes", ()))) > 1 and all(n in self.at for n in e["nodes"]):
                 nodes = tuple(n for k, n in enumerate(e["nodes"]) if not k or n != e["nodes"][k - 1])
@@ -2230,8 +2368,8 @@ class Osm:
             nodes = tuple(n for k, n in enumerate(e["nodes"]) if not k or n != e["nodes"][k - 1])
             self.roads.append(Road(i, spelling(tags.get("name", "")) or None, nodes, tags, oneway(tags), is_lane(tags)))
         used = {n for r in self.roads for n in r.nodes}
-        self.barriers = {n: self.tags["node", n] for n in used if "barrier" in self.tags["node", n]}
-        self.restrictions = [(i, e.get("members", ()), self.tags[kind, i]) for (kind, i), e in sorted(self.items.items())
+        self.barriers = {n: self.tags["node", n] for n in used if "barrier" in self.tags.get(("node", n), ())}
+        self.restrictions = [(i, e.get("members", ()), self.tags[kind, i]) for (kind, i), e in larger
                              if kind == "relation" and self.tags[kind, i].get("type", "").startswith("restriction")]
         street_of = {(m["type"], m["ref"]): tags["name"] for (kind, i), tags in self.tags.items()
                      if kind == "relation" and tags.get("type") in ("associatedStreet", "street") and "name" in tags
@@ -2239,6 +2377,8 @@ class Osm:
         self.houses, self.places, self.towns = [], [], set()
         self.named: Set[str] = set()                          # everything that has a name
         for key, tags in self.tags.items():
+            if not tags:
+                continue
             if tags.get("name"):
                 self.named.add(map_spelling(tags["name"]))
             if tags.get("addr:city"):
@@ -2274,11 +2414,11 @@ class Osm:
 
     def middle(self, key: Tuple[str, int]) -> Optional[Tuple[int, int]]:
         """A node; the label of a relation; the middle of the box around anything else."""
+        if key[0] == "node":
+            return self.at.get(key[1])
         e = self.items.get(key)
         if e is None:
             return None
-        if key[0] == "node":
-            return self.at[key[1]]
         members = e.get("members", ())
         label = next((m["ref"] for m in members if m["type"] == "node" and m.get("role") in ("label", "admin_centre")), None)
         if label in self.at:
@@ -2310,7 +2450,7 @@ def map_spelling(name: str) -> str:
 
 def read_osm(path: Path) -> Osm:
     """An Overpass answer."""
-    return Osm(json.loads(path.read_text(encoding="utf-8"))["elements"])
+    return Osm(iter(json.loads(path.read_text(encoding="utf-8"))["elements"]))    # an iterator: nothing else holds the elements then
 
 
 def read_roads(path: Path) -> List[Way]:
@@ -2436,8 +2576,10 @@ class FullLines:
     again, it is on one that no other segment is on, then on one with its direction. The segments that fit nowhere are faults, and stay as they are."""
     CELL = 16 * STEP
 
-    def __init__(self, ways: Sequence[Tuple[Optional[str], Sequence[Point], Optional[int], bool]], disc: Disc, report: Report, tolerance: float):
+    def __init__(self, ways: Sequence[Tuple[Optional[str], Sequence[Point], Optional[int], bool]], disc: Disc, report: Report, tolerance: float,
+                 jobs: int = 1):
         """`ways`: name, points, direction as in `Road` or None if not known, whether it is a roundabout."""
+        self.jobs = jobs
         self.ways, self.disc, self.r, self.tolerance = ways, disc, report, tolerance
         edges, self.crowd = edges_of(disc.tiles), crowd_at_edges(disc.tiles)
         self.rounded = [[grid_point(p, edges) for p in points] for _, points, *_ in ways]
@@ -2501,10 +2643,11 @@ class FullLines:
         wrong = i < len(s.points), away > tolerance + AS_WELL, abs(length - s.metres) > 2 + 0.01 * s.metres
         return (*wrong, round(away, 1) if wrong[1] else 0, round(abs(length - s.metres), 1)), points, away, length
 
-    def run(self) -> None:
-        fitting: Dict[Key, List[tuple]] = {}                                  # -> (how badly, way, start, end, points, away)
-        for tile_id, t in self.disc.tiles.items():
-            for i, s in enumerate(t.segments):
+    def _tries(self, tile_ids: Sequence[int]) -> List[Tuple[Key, List[tuple], Optional[tuple]]]:
+        """The segments of some tiles, each with the places where it fits, or with the one where it does least badly."""
+        out = []
+        for tile_id in tile_ids:
+            for i, s in enumerate(self.disc.tiles[tile_id].segments):
                 for wide in (False, True):
                     starts, ends = self.places(s.name, s.points[0], wide), self.places(s.name, s.points[-1], wide)
                     tries = [(*self.judge(w, a, b, s), w, a, b, off_a + off_b) for w in sorted(set(starts) & set(ends))
@@ -2515,10 +2658,17 @@ class FullLines:
                     good = [x for x in best.values() if not any(x[0][:3])]
                     if good:
                         break
-                if good:
-                    fitting[tile_id, i] = good
-                else:
-                    self._misfit((tile_id, i), min(best.values(), default=None))
+                out.append(((tile_id, i), good, None if good else min(best.values(), default=None)))
+        return out
+
+    def run(self) -> None:
+        fitting: Dict[Key, List[tuple]] = {}                                  # -> (how badly, way, start, end, points, away)
+        pieces = in_pieces(list(self.disc.tiles), self.jobs)
+        for key, good, best in (x for found in all_of([lambda ids=ids: self._tries(ids) for ids in pieces], self.jobs) for x in found):
+            if good:
+                fitting[key] = good
+            else:
+                self._misfit(key, best)
         taken: Dict[int, List[Tuple[float, float]]] = defaultdict(list)       # way -> the parts of it that have a segment
         farthest = left_out = 0.0
         for key, good in sorted(fitting.items(), key=lambda item: len(item[1])):
@@ -2604,7 +2754,8 @@ class Extract:
     LANE_REACH = 1000.0                       # metres
 
     def __init__(self, osm: Osm, disc: Disc, report: Report, partial: bool = False, tertiary: str = "all", pond: float = 300,
-                 area_tolerance: float = 10, pedestrian: bool = True, meadows: bool = True):
+                 area_tolerance: float = 10, pedestrian: bool = True, meadows: bool = True, jobs: int = 1):
+        self.jobs = jobs
         self.pond, self.area_tolerance, self.pedestrian, self.meadows = pond, area_tolerance, pedestrian, meadows
         self.osm, self.disc, self.r, self.partial, self.rule = osm, disc, report, partial, tertiary
         self.traces = Traces(disc.tiles)
@@ -2615,24 +2766,27 @@ class Extract:
         self._find_roads()
         ways = [Way(r.name, tuple(self.osm.at[n] for n in r.nodes)) for r in (*self.whole, *self.found_walks)]
         ways += [Way(None, leg) for r in self.lanes for k, leg in enumerate(self._legs(r)) if (r.id, k) in self.used]
-        Roads(ways, self.disc.tiles, self.r, self.partial).run()
         for road, k in self.streets:
             self.touch[road.nodes[k]].append((road, k))
             self.touch[road.nodes[k + 1]].append((road, k + 1))
         self.kind = {n: barrier_of(tags) for n, tags in self.osm.barriers.items()}
-        self._lanes(self.lanes)
+        report, about_classes = self.r, Report()
+        self.r = about_classes
         self.classes = self._classes([*self.whole, *self.lanes])
-        self._attributes()
-        self._on_foot()
-        self._car_net()
-        self._false_junctions()
-        self._slip_roads()
-        self._barriers()
-        self._restrictions()
-        self._houses()
-        self._places()
-        self._ground()
-        self._sights()
+        self.behind = self._destinations()
+
+        def told(rule: Callable[[], None]) -> Report:
+            self.r = Report()
+            rule()
+            return self.r
+
+        # from here on no rule changes what another one reads
+        rules = [lambda: Roads(ways, self.disc.tiles, self.r, self.partial).run(), lambda: self._lanes(self.lanes), lambda: self.r.add(about_classes), self._attributes,
+                 self._on_foot, self._car_net, self._false_junctions, self._slip_roads, self._barriers, self._restrictions, self._houses, self._places, self._ground, self._sights]
+        slowest = [rules.index(rule) for rule in (self._ground, rules[0], self._houses, self._sights)]
+        for part in all_of([lambda rule=rule: told(rule) for rule in rules], self.jobs, slowest):
+            report.add(part)
+        self.r = report
 
     def run_junctions(self) -> None:
         """Only whether roads meet on the disc that do not in the input."""
@@ -2641,9 +2795,11 @@ class Extract:
 
     def _find_roads(self) -> None:
         """Every line of the input on the disc."""
-        for road in self.osm.roads:
-            for k, (a, b) in enumerate(self._legs(road)):
-                self.lines[road.id, k] = self.traces.line(road.name, a, b) if self._on_tiles(a) and self._on_tiles(b) else None
+        def lines(roads: Sequence[Road]) -> List[Optional[List[Step]]]:
+            return [self.traces.line(road.name, a, b) if self._on_tiles(a) and self._on_tiles(b) else None for road in roads for a, b in self._legs(road)]
+
+        found = (line for some in all_of([lambda roads=roads: lines(roads) for roads in in_pieces(self.osm.roads, self.jobs)], self.jobs) for line in some)
+        self.lines.update(zip(((road.id, k) for road in self.osm.roads for k in range(len(road.nodes) - 1)), found))
         far = self.osm.far_roads()
         gone = {r.id for r in self.osm.roads if r.id in far and not any(self.lines[r.id, k] for k in range(len(r.nodes) - 1))}
         if gone:                                              # a map without points of interest has them
@@ -2660,6 +2816,9 @@ class Extract:
         self.walks = [(r, k) for r in self.found_walks for k in range(len(r.nodes) - 1)]   # the lines of the pedestrian streets
         self.streets = [(r, k) for r in self.whole for k in range(len(r.nodes) - 1)]       # the lines of the map
         self.streets += [(r, k) for r in self.lanes for k in range(len(r.nodes) - 1) if (r.id, k) in self.used]
+        self.lines_of: Dict[int, List[int]] = defaultdict(list)                            # way -> its places in `streets`
+        for i, (road, _) in enumerate(self.streets):
+            self.lines_of[road.id].append(i)
 
     def _legs(self, road: Road) -> List[Tuple[Grid, Grid]]:
         points = [self.osm.at[n] for n in road.nodes]
@@ -2778,12 +2937,11 @@ class Extract:
     def _lanes(self, lanes: Sequence[Road]) -> None:
         bad = lambda text: self.r.fault("service roads", text)
         blocked = {n for n, kind in self.kind.items() if kind == "closed"}
-        for way, k in sorted(self.used):
-            road = next(r for r in lanes if r.id == way)
-            net = self._groups([(r, i) for r, i in self.streets if (r.id, i) != (way, k)], blocked)
-            a, b = self._line_ends(road, k, blocked)
-            if net.of(a) == net.of(b):
-                bad(f"way {way} is on the disc at {place_of(self.osm.at[road.nodes[k]])}, but joins no street that is not joined without it")
+        others = self._groups([(r, i) for r, i in self.streets if (r.id, i) not in self.used], blocked)
+        ends = {(r.id, k): tuple(map(others.of, self._line_ends(r, k, blocked))) for r, k in self.streets if (r.id, k) in self.used}
+        needed, start = only_ways(ends), {r.id: r.nodes for r in lanes}
+        for way, k in sorted(self.used - needed):
+            bad(f"way {way} is on the disc at {place_of(self.osm.at[start[way][k]])}, but joins no street that is not joined without it")
         net = self._groups(self.streets, blocked)
         homes = defaultdict(set)                              # group -> its ends of lines
         for road, k in self.streets:
@@ -2882,7 +3040,6 @@ class Extract:
         self.r.fact(f"slip roads of motorways and trunk roads: {count} pieces")
 
     def _attributes(self) -> None:
-        self.behind = self._destinations()
         told: Set[Tuple[int, str]] = set()
 
         def bad(kind: str, road: Road, text: str) -> None:
@@ -3030,6 +3187,8 @@ class Extract:
         explained: Set[Entry] = set()
         cut: Set[int] = set()                                 # junctions with a road that is not wholly on the tiles
         left_out, placed = [], 0
+        on_disc = self.disc.bans | self.disc.closed
+        entries = Counter((owner, end) for owner, end, _ in on_disc)
         for i, members, tags in self.osm.restrictions:
             word, reason = self._word(tags)
             role = defaultdict(list)
@@ -3058,10 +3217,8 @@ class Extract:
                     reason = "it leads over a roundabout"
                 elif way == bans[0][2]:                       # over the nearest way; others may be there as well
                     wanted.append((source, target))
-            on_disc = self.disc.bans | self.disc.closed
             for source, target in wanted:
-                if (source.key, source.end, target.key) not in on_disc and \
-                        sum((k, e) == (source.key, source.end) for k, e, _ in on_disc) < MOST_BANS:
+                if (source.key, source.end, target.key) not in on_disc and entries[source.key, source.end] < MOST_BANS:
                     self.r.fault("turn restrictions", f"relation {i} ({word}): there is no ban from {self.disc._called(source.key)}, end "
                                                       f"{source.end}, to {self.disc._called(target.key)}")
             placed += bool(wanted)
@@ -3116,7 +3273,7 @@ class Extract:
 
     def _over_ways(self, came: Sequence[int], via: Set[int], to: Sequence[int], word: str) -> Tuple[list, str]:
         """The bans over the roads of `via`, the shortest way first."""
-        inside = [(r, k) for r, k in self.streets if r.id in via]
+        inside = [self.streets[i] for i in sorted(i for way in via for i in self.lines_of.get(way, ()))]
         onward = defaultdict(list)
         for road, k in inside:
             for a, b, ok in ((k, k + 1, road.oneway >= 0), (k + 1, k, road.oneway <= 0)):
@@ -3169,12 +3326,31 @@ class Extract:
         for h in self.osm.houses:
             houses[h.street].append((h, flat(h.at)))
         counts: Counter = Counter()
+        square, reach = 200.0, self.HOUSE_REACH + 2
+        around = defaultdict(list)                            # (street, square) -> its segments whose boxes are within reach of a part of the square
+        for street in houses:
+            for segment in streets.get(street, ()):
+                columns, rows = (range(int((min(v) - reach - 1) // square), int((max(v) + reach + 1) // square) + 1) for v in zip(*segment[1]))
+                for i in columns:
+                    for j in rows:
+                        around[street, i, j].append(segment)
+        next_to: Dict[str, Dict[Tuple[int, int], list]] = {}               # street -> square -> its houses, where they are asked for
+
+        def neighbours(street: str, p: Point) -> List[Tuple[House, Point]]:
+            """The houses of a street that can be within STRAY_REACH."""
+            if street not in next_to:
+                next_to[street] = defaultdict(list)
+                for h, q in houses[street]:
+                    next_to[street][int(q[0] // square), int(q[1] // square)].append((h, q))
+            x, y = int(p[0] // square), int(p[1] // square)
+            return [found for i in (-1, 0, 1) for j in (-1, 0, 1) for found in next_to[street].get((x + i, y + j), ())]
+
         near_numbers = defaultdict(set)                       # segment -> numbers within reach
         slopes = defaultdict(list)                            # (segment, side) -> [(position, number, no other segment as near)]
         for street, found in houses.items():
             for h, p in found:
-                beside = sorted((*beside_line(p, points), key, row) for key, points, row in streets.get(street, ()))
-                beside = [b for b in beside if b[0] <= self.HOUSE_REACH + 2]
+                beside = sorted((*beside_line(p, points), key, row) for key, points, row in around.get((street, int(p[0] // square), int(p[1] // square)), ()))
+                beside = [b for b in beside if b[0] <= reach]
                 if not beside:
                     counts["whose street is not near" if street in streets else "whose street is not on the disc"] += 1
                     continue
@@ -3187,7 +3363,7 @@ class Extract:
                         counts["found"] += 1
                         for _, along, left, _, key, _ in nearest:
                             slopes[key, int(not left)].append((along, n, len(nearest) == 1))
-                    elif self._stray(n, p, found):
+                    elif self._stray(n, p, neighbours(street, p)):
                         counts["far from the numbers beside them"] += 1
                     elif self._belongs_beyond(h.at, beyond[street], beside[0][0]):
                         counts["at a part of the street that is not on the disc"] += 1
@@ -3253,8 +3429,13 @@ class Extract:
             for s in t.segments:
                 for town in ((s.place, s.label.region), (s.label.district, s.place)):
                     by_town[town].append(s)
+        middles_of, written = defaultdict(list), defaultdict(list)             # by the two spellings of the names
+        for name, kind, at in self.osm.places:
+            written[map_spelling(name)].append(at)
+            if kind in kinds:
+                middles_of[spelling(name)].append(at)
         for town, key in self.disc.centres.items():
-            middles = [at for name, kind, at in self.osm.places if kind in kinds and spelling(name) == town[0]]
+            middles = middles_of.get(town[0], [])
             away = lambda s, p: min(metres((p, q)) for q in s.points)
             named = [s for s in by_town[town] if s.name and s.direction != SHUT]
             if len(middles) > 1 and by_town[town]:            # several places of one name: those at its own streets count
@@ -3272,8 +3453,7 @@ class Extract:
             elif label.kind == "area":
                 fine = label.text in self.osm.named
             else:
-                fine = any(map_spelling(name) == label.text and max(abs(a - b) for a, b in zip(at, label.at)) <= step
-                           for name, _, at in self.osm.places)
+                fine = any(max(abs(a - b) for a, b in zip(at, label.at)) <= step for at in written.get(label.text, ()))
             if not fine:
                 self.r.fault("map names", f"block {label.block:#x}: the input has no {label.kind} {label.text!r}"
                                           + (f" at {place_of(label.at)}" if label.kind == "place" else ""))
@@ -3300,8 +3480,8 @@ class Extract:
         input is left out."""
         tagged = lambda tags, values: any(tags.get(k) in v for k, v in values.items())
         out: Dict[int, list] = defaultdict(list)
+        per_unit = self._per_unit()
         for key, tags in self.osm.tags.items():
-            e = self.osm.items[key]
             if key[0] == "node" or tags.get("area") == "no" or tags.get("location") == "underground" or (
                     key[0] == "relation" and tags.get("type") != "multipolygon"):
                 continue
@@ -3317,6 +3497,7 @@ class Extract:
                 code, kind = SITE, ""
             else:
                 continue
+            e = self.osm.items[key]
             members = [e] if key[0] == "way" else [self.osm.items.get(("way", m["ref"]), m) for m in e.get("members", ()) if m["type"] == "way"]
             lines = [[self.osm.at.get(n) for n in w["nodes"]] if w.get("nodes") else
                      [p and to_carin(p["lon"], p["lat"]) for p in w.get("geometry", ())] for w in members]
@@ -3324,7 +3505,7 @@ class Extract:
             if not lines or any(not line or None in line for line in lines) or any(n % 2 for n in ends.values()):
                 continue                                      # parts are missing, or it is no closed line
             sides = [side for line in lines for side in zip(line, line[1:])]
-            out[code].append((key, kind, sides, sum(b - a for stretches in rows_of(sides).values() for a, b in stretches) * ROW * self._per_unit()))
+            out[code].append((key, kind, sides, sum(b - a for stretches in rows_of(sides).values() for a, b in stretches) * ROW * per_unit))
         return out
 
     def _per_unit(self) -> float:
@@ -3439,6 +3620,8 @@ class Extract:
         objects: Dict[int, List[Tuple[Tuple[str, int], List[str]]]] = defaultdict(list)       # category -> (object, its names)
         there: Counter = Counter()                            # category -> objects on the tiles
         for key, tags in self.osm.tags.items():
+            if not tags:
+                continue
             found = point_categories(tags)
             wood = GREENS not in found and tags.get("name") and any(tags.get(k) in values for k, values in WOODS.items())
             names = [point_letters(tags[k]) for k in ("name", "brand", "operator") if tags.get(k)]
@@ -3450,12 +3633,23 @@ class Extract:
         for name, _, at in self.osm.places:
             objects[CENTRE].append((None, [point_letters(name)], at))
         have = Counter(category for _, category in self.disc.points.values())
+        at = {category: Near([self._points_of(key, *place) for key, _, *place in objects[category]], self.RING_REACH if category == CENTRE else self.SIGHT_REACH)
+              for category in have}
+        named = {category: sorted((name, n) for n, (_, names, *_) in enumerate(objects[category]) for name in names) for category in have}
+        nameless = {category: {n for n, (_, names, *_) in enumerate(objects[category]) if not names} for category in have}
         branded, bare = Counter(), Counter()
         same = lambda n, text: n == text or len(text) > LONG_NAME and n.startswith(text)
         for number, (p, category) in sorted(self.disc.points.items()):
             title = point_letters(p.name)
             reach = self.RING_REACH if category == CENTRE else self.SIGHT_REACH
-            found = [key for key, names, *at in objects[category] if (not names or any(same(n, title) for n in names)) and self._near(p.at, key, reach, *at)]
+            names, called = named[category], set()            # those with the title in their name: together in the sorted names
+            for i in range(bisect_left(names, (title,)), len(names)):
+                if not same(names[i][0], title):
+                    break
+                called.add(names[i][1])
+            fitting = (key for n in at[category].numbers(p.at) if n in called or n in nameless[category]
+                       for key, _, *place in [objects[category][n]] if self._near(p.at, key, reach, *place))
+            found = list(fitting if category in BRANDED else islice(fitting, 1))             # only the brands have to be those of all
             if not found:
                 bad(f"{p.name!r} of category {category} at {place_of(p.at)}: the input has no such object")
             brands = [self.osm.tags[key].get("brand", "") for key in found] if category in BRANDED else []
@@ -3481,15 +3675,45 @@ class Extract:
 
     def _near(self, p: Grid, key: Optional[Tuple[str, int]], reach: float, at: Optional[Point] = None) -> bool:
         """A point of the object, or the place `at`, is within `reach` metres."""
+        return any(metres((p, q)) <= reach for q in self._points_of(key, at))
+
+    def _points_of(self, key: Optional[Tuple[str, int]], at: Optional[Point] = None) -> List[Point]:
         if at is None and key[0] == "node":
             at = self.osm.at[key[1]]
         if at is not None:
-            return metres((p, at)) <= reach
+            return [at]
         e = self.osm.items[key]
         ways = [e] if key[0] == "way" else [self.osm.items.get(("way", m["ref"]), m) for m in e.get("members", ()) if m["type"] == "way"]
         points = [self.osm.at[n] for w in ways for n in w.get("nodes", ()) if n in self.osm.at]
         points += [to_carin(q["lon"], q["lat"]) for w in ways if not w.get("nodes") for q in w.get("geometry", ()) if q]
-        return any(metres((p, q)) <= reach for q in points)
+        return points
+
+
+class Near:
+    """Finds the things that can have a point within a reach of a place, by the boxes around them."""
+    CELL, MOST_CELLS = 1 << 17, 400           # CARIN units; of one thing, those in more are always looked at
+
+    def __init__(self, things: Iterable[Sequence[Point]], reach: float):
+        """`things` are the points of each, `reach` is in metres."""
+        self.at: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        self.large: List[int] = []
+        north = 1.01 * reach / 111_320.0 * K + 1
+        for n, points in enumerate(things):
+            if not points:
+                continue
+            (x0, x1), (y0, y1) = ((min(v), max(v)) for v in zip(*points))
+            east = north / max(0.01, cos(radians(min(90.0, (max(abs(y0), abs(y1)) + north) / K))))
+            columns, rows = (range(int((a - far) // self.CELL), int((b + far) // self.CELL) + 1) for a, b, far in ((x0, x1, east), (y0, y1, north)))
+            if len(columns) * len(rows) > self.MOST_CELLS:
+                self.large.append(n)
+                continue
+            for i in columns:
+                for j in rows:
+                    self.at[i, j].append(n)
+
+    def numbers(self, p: Point) -> List[int]:
+        """The places of the things in `things`, in their order."""
+        return sorted(self.at.get((int(p[0] // self.CELL), int(p[1] // self.CELL)), []) + self.large)
 
 
 def on_tiles(p: Point, index: TileIndex) -> bool:
@@ -3592,12 +3816,15 @@ class Roads:
         vertices = defaultdict(list)
         far = 0.0
         for block_id, t in self.tiles.items():
+            lines_of: Dict[Optional[str], LeastSteps] = {}
             for i, s in enumerate(t.segments):
-                lines = legs.get((block_id, s.name), ())
+                if s.name not in lines_of:
+                    lines_of[s.name] = LeastSteps(legs.get((block_id, s.name), ()))
+                lines = lines_of[s.name]
                 off = beyond = 0.0
                 for p in s.points:
                     vertices[s.name, p[0] // cell, p[1] // cell].append(p)
-                    steps = min((steps_to_line(p, a, b) for a, b in lines), default=float("inf"))
+                    steps = lines.of(p)
                     on_edge = p[0] in t.box[::2] or p[1] in t.box[1::2]
                     off, beyond = max(off, steps), max(beyond, steps - MAX_OFF - (CORNER_STEP + self.crowd.get(p, 0)) * on_edge)
                 far = max(far, off)
@@ -3626,6 +3853,25 @@ class Roads:
 
 
 # ------------------------------------------------------------------ against the donor
+class ReadAhead:
+    """An image that is read from front to back, in large pieces: the donor has 70,000 blocks, and a request to a slow drive for each takes longer
+    than all the rest."""
+    PIECE = 1 << 23
+
+    def __init__(self, image: IsoImage):
+        self.image, self.files = image, image.files
+        self.piece: Tuple[object, int, bytes] = None, 0, b""
+
+    def read(self, file, offset: int, length: int) -> bytes:
+        length = min(length, file.size - offset)
+        if length <= 0:
+            return b""
+        of, start, data = self.piece
+        if of is not file or not start <= offset or offset + length > start + len(data):
+            self.piece = of, start, data = file, offset, self.image.read(file, offset, max(length, self.PIECE))
+        return data[offset - start:offset - start + length]
+
+
 def compare_donor(disc: Disc, donor: Path, report: Report) -> None:
     """Blocks with the bytes of a donor block, and the CD-ID."""
     content = lambda raw: raw[8:].rstrip(b"\0")
@@ -3636,7 +3882,7 @@ def compare_donor(disc: Disc, donor: Path, report: Report) -> None:
     image = open_image(str(donor))
     try:
         equal = set()
-        vol, count = CarinVolume(image), 0
+        vol, count = CarinVolume(ReadAhead(image)), 0
         for head in vol.walk():
             count += 1
             start = vol.read_sectors(head.sector, 1)[8:32]
@@ -3661,28 +3907,36 @@ def compare_donor(disc: Disc, donor: Path, report: Report) -> None:
 # ------------------------------------------------------------------ command line
 def check_image(path: Path, source: Union[Osm, List[Way], None] = None, partial: bool = False, donor: Optional[Path] = None, *,
                 tertiary: str = "all", pond: float = 300, area_tolerance: float = 10, road_tolerance: float = 2,
-                pedestrian: bool = True, meadows: bool = True, junctions: bool = False) -> Report:
+                pedestrian: bool = True, meadows: bool = True, junctions: bool = False, jobs: int = 1) -> Report:
     """`source` is a whole OpenStreetMap extract, or only the ways of a map of roads; `tertiary` one of TERTIARY_RULES. `pond` is the
     smallest water in m2, `area_tolerance` and `road_tolerance` by how many metres an outline or a road can move, as the builder was told.
     Without `pedestrian` the map has no pedestrian streets, without `meadows` only some of its meadows are green. With `junctions` only
-    the chains, the edge nodes and, with an extract, where its roads meet are looked at."""
+    the chains, the edge nodes and, with an extract, where its roads meet are looked at. `jobs` processes share the
+    work, on Linux; the report is the same."""
+    jobs = jobs if sys.platform.startswith("linux") else 1
     report = Report()
     disc = Disc(path, report, road_tolerance)
     disc.run_junctions() if junctions else disc.run()
+
+    def donor_report() -> Report:
+        compare_donor(disc, donor, found := Report())
+        return found
+
+    beside = Aside(donor_report) if donor is not None and jobs > 1 else None
     if disc.tiles and source is not None and road_tolerance > 0:
         if isinstance(source, Osm):
             ways = [(r.name, [source.at[n] for n in r.nodes], r.oneway, r.tags.get("junction") in RINGS)
                     for r in (*source.roads, *(source.walks if pedestrian else ()))]
         else:
             ways = [(w.name, w.points, None, False) for w in source]
-        FullLines(ways, disc, report, road_tolerance).run()
+        FullLines(ways, disc, report, road_tolerance, jobs).run()
     if disc.tiles and isinstance(source, Osm):
-        extract = Extract(source, disc, report, partial, tertiary, pond, area_tolerance, pedestrian, meadows)
+        extract = Extract(source, disc, report, partial, tertiary, pond, area_tolerance, pedestrian, meadows, jobs)
         extract.run_junctions() if junctions else extract.run()
     elif disc.tiles and source is not None:
         Roads(source, disc.tiles, report, partial).run()
     if donor is not None:
-        compare_donor(disc, donor, report)
+        report.add(beside.result() if beside else donor_report())
     return report
 
 
@@ -3727,6 +3981,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     p.add_argument("--junctions", action="store_true", help="the same for a disc of ours: one road at an edge node too, and with --osm no road meets another that "
                                                             "it does not meet in the input; for large maps")
     p.add_argument("--max", type=int, default=10, metavar="N", help="faults shown of each kind (default %(default)s)")
+    p.add_argument("--jobs", type=int, default=1, metavar="N", help="processes that share the work, on Linux; each needs some memory of its own. The report is the same "
+                                                                     "(default %(default)s)")
     a = p.parse_args(argv)
     if a.roads_only and not a.osm:
         p.error("--roads-only goes with --osm")
@@ -3734,6 +3990,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         p.error("--chains looks at the image alone")
     if a.junctions and (a.graph or a.donor or a.roads_only):
         p.error("--junctions goes with the image alone, or with --osm")
+    collecting = gc.isenabled()
+    gc.disable()                                              # nearly all that is read stays to the end, and the collector would go through it again and again
     try:
         if a.chains:
             report = check_chains(a.image)
@@ -3741,10 +3999,13 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             return 1 if report.faults else 0
         read = (read_roads(a.osm) if a.roads_only else read_osm(a.osm)) if a.osm else read_graph(a.graph) if a.graph else None
         report = check_image(a.image, read, a.partial, a.donor, tertiary=a.tertiary, pond=a.pond, area_tolerance=a.area_tolerance,
-                             road_tolerance=a.road_tolerance, pedestrian="pedestrian" not in a.without, meadows=a.meadows == "all", junctions=a.junctions)
+                             road_tolerance=a.road_tolerance, pedestrian="pedestrian" not in a.without, meadows=a.meadows == "all", junctions=a.junctions, jobs=a.jobs)
     except (OSError, ValueError, KeyError) as e:
         print(f"error: {type(e).__name__}: {e}", file=sys.stderr)
         return 2
+    finally:
+        if collecting:
+            gc.enable()
     print(report.text(a.max))
     return 1 if report.faults else 0
 

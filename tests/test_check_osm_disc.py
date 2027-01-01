@@ -4,6 +4,7 @@ import json
 import random
 import re
 import struct
+import sys
 from dataclasses import replace
 from math import pi, sin
 from types import SimpleNamespace
@@ -1561,3 +1562,23 @@ def test_range_of_a_run():
     none = 0x7FFF
     assert range_of([(1, 2, 9, 8, 2), (none, 20, none, 14, 2)]) == (2, 20, 1, 9)
     assert range_of([(3, none, 8, none, 1)]) == (4, 8, 3, 7) and range_of([(none,) * 4 + (0,)]) == (none,) * 4
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="processes are not shared out here")
+def test_several_processes_give_the_same_report(tmp_path, good, osm):
+    c = Copy(tmp_path, good)
+    osm.write_text(json.dumps({"elements": elements({**NODES, 6: (1000, 504)}, MORE_WAYS + [(30, [7, 5], {"highway": "residential", "name": "New Road"})])}))
+    for damage in (lambda c: None, split_street, equal_bearings):
+        damage(c)
+        alone = c.check(read_osm(osm))
+        assert alone.faults and [c.check(read_osm(osm), jobs=n).text(50) for n in (2, 5)] == [alone.text(50)] * 2
+
+
+def test_tasks_shared_out_keep_their_order():
+    tasks = [lambda i=i: i * i for i in range(9)]
+    assert checker.all_of(tasks, 1) == [i * i for i in range(9)] and checker.in_pieces([], 3) == []
+    assert [x for piece in checker.in_pieces(range(50), 3) for x in piece] == list(range(50))
+    if sys.platform.startswith("linux"):
+        assert checker.all_of(tasks, 4, first=(8, 2)) == [i * i for i in range(9)]
+        with pytest.raises(ZeroDivisionError):
+            checker.all_of([*tasks, lambda: 1 // 0], 2)
