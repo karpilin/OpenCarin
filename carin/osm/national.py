@@ -1,6 +1,6 @@
 """What a part of a map cannot know: the table of the whole map, that is given to whoever reads a part of it.
 
-    table = make_national(elements of the whole map, read_poi_table())
+    table = make_national(elements of the whole map, read_poi_table())       # of a country: light.national_of_file, the same table without the map in memory
     table.save(folder)                                     and later, in another process:  table = load_national(folder)
     data = read_extract(elements of a part, read_poi_table(), national=table)
 

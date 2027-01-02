@@ -26,19 +26,23 @@ All rules are those of the GB CD 21462, unless it says otherwise:
 - A POI lies beside its street, not on the building. The segment decides to which street a route leads, the position where on that street it
   ends and where the flag stands (run in the emulator).
 - The software writes the names of the categories itself; the disc has only their numbers.
+
+The points can be a list, or for a country any sequence that makes each `Poi` when it is asked for (`carin.osm.packed.PackedPois`). So what is kept here of a point are numbers, and
+the points of one town at a time are there as objects.
 """
 from __future__ import annotations
 
 import math
 import struct
+from array import array
 from collections import Counter, defaultdict
-from itertools import groupby
-from typing import Callable, Dict, Hashable, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from itertools import groupby, islice
+from typing import Callable, Collection, Dict, Hashable, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from carin.parser.geometry import VERTEX_SHIFT
 from carin.serializer.database import Box, Database
-from carin.serializer.search import (FULL_NAME, HEADER, MAX_BLOCK, NAME, Item, PointList, Town, TreeBlocks, _around, _text, _Texts, _towns_size,
-                                     letter_tree, sort_key, spread)
+from carin.serializer.search import (FULL_NAME, HEADER, MAX_BLOCK, NAME, Item, PointList, Spread, Town, TreeBlocks, _around, _text, _Texts, _towns_size,
+                                     letter_tree, sort_key)
 
 DETAILS, POINT_LETTERS, POINT_TILE = 0x10, 0x11, 0x06
 POI_LAYER = 1                        # record of the layer directory 0x07
@@ -179,11 +183,11 @@ def build_details(entries: Sequence[Entry], tile_ids: Mapping[Hashable, int], af
 
 # ------------------------------------------------------------------ the lists
 def _refuse_faults(pois: Sequence[Poi]) -> None:
-    if not pois:
+    if not len(pois):
         raise ValueError("there are no points of interest")
-    if len({p.number for p in pois}) < len(pois) or min(p.number for p in pois) < 1:
-        raise ValueError("every point of interest needs a number of its own")
+    numbers = array("I")
     for p in pois:
+        numbers.append(p.number)
         def bad(what: str) -> ValueError:
             return ValueError(f"point of interest {p.number} ({p.name!r}, {p.source or 'no source'}): {what}")
         for text in (p.name, p.brand):
@@ -197,20 +201,43 @@ def _refuse_faults(pois: Sequence[Poi]) -> None:
             raise bad("it is not tied to a street")
         if len(p.house) > LONGEST_HOUSE:
             raise bad(f"the house number {p.house!r} is longer than {LONGEST_HOUSE} letters")
+    numbers = sorted(numbers)
+    if numbers[0] < 1 or any(a == b for a, b in zip(numbers, numbers[1:])):
+        raise ValueError("every point of interest needs a number of its own")
 
 
-def _by_town(pois: Iterable[Poi], country: str) -> Dict[Optional[Town], List[Entry]]:
+IN_TOWN, IN_DISTRICT, IN_COUNTRY = 0, 1, 2                                   # a POI in one list as a number: 4 * its place among all + one of these
+
+
+class _Filed:
     """What stands in the lists of every town and district, and with None in those of the country."""
-    out: Dict[Optional[Town], List[Entry]] = defaultdict(list)
-    for p in pois:
-        town = Town(p.town, p.region)
-        out[town].append(Entry(p, p.district, town, country))
-        if p.district:
-            district = Town(p.district, p.town)
-            out[district].append(Entry(p, "", district, country))
-        if p.national:
-            out[None].append(Entry(p, p.district, town, country))
-    return out
+
+    def __init__(self, pois: Sequence[Poi], country: str):
+        self.pois, self.country = pois, country
+        self.by_town: Dict[Optional[Town], array] = {}                       # -> numbers as above, in the order of the points
+        for i, p in enumerate(pois):
+            self._file(Town(p.town, p.region), 4 * i + IN_TOWN)
+            if p.district:
+                self._file(Town(p.district, p.town), 4 * i + IN_DISTRICT)
+            if p.national:
+                self._file(None, 4 * i + IN_COUNTRY)
+
+    def _file(self, town: Optional[Town], number: int) -> None:
+        found = self.by_town.get(town)
+        if found is None:
+            found = self.by_town[town] = array("I")
+        found.append(number)
+
+    def entry(self, number: int, pois: Optional[Sequence[Poi]] = None) -> Entry:
+        """`pois` are others in the same places that differ in the brand."""
+        p = (self.pois if pois is None else pois)[number >> 2]
+        if number & 3 == IN_DISTRICT:
+            return Entry(p, "", Town(p.district, p.town), self.country)
+        return Entry(p, p.district, Town(p.town, p.region), self.country)
+
+    def in_order(self, town: Optional[Town], pois: Optional[Sequence[Poi]] = None) -> List[Tuple[int, Entry]]:
+        """The lists of a town one behind the other, each by name."""
+        return sorted(((number, self.entry(number, pois)) for number in self.by_town[town]), key=lambda e: (e[1].poi.category, _by_name(e[1])))
 
 
 class PoiLists:
@@ -219,50 +246,56 @@ class PoiLists:
     def __init__(self, pois: Sequence[Poi], country: str):
         """`country` is the name of the country as stored."""
         _refuse_faults(pois)
-        self.pois = list(pois)
-        by_town = _by_town(self.pois, country)
-
-        lists: List[List[Entry]] = []                                        # in disc order: number of a list = number of its tree
+        self.pois = pois
+        self._filed = _Filed(pois, country)
         self._of: Dict[Optional[Town], List[Tuple[int, int, List[Tuple[str, int]]]]] = {}    # -> (category, list, [(brand, list)])
-        with_brands = []
-        for town in sorted(by_town, key=lambda t: tuple(map(sort_key, t or ()))):
-            self._of[town] = []
-            in_order = sorted(by_town[town], key=lambda e: (e.poi.category, _by_name(e)))
-            for category, group in groupby(in_order, key=lambda e: e.poi.category):
-                group, brands = list(group), []
-                self._of[town].append((category, len(lists), brands))
-                lists.append(group)
-                if town:
-                    with_brands.append((group, brands))
-        for group, brands in with_brands:
-            for brand in sorted({e.poi.brand for e in group} - {""}, key=sort_key):
-                brands.append((brand, len(lists)))
-                lists.append([e for e in group if e.poi.brand == brand])
-
-        same_name = ([(i, e) for e in part] for i, entries in enumerate(lists)
-                     for _, part in groupby(entries, key=lambda e: sort_key(e.poi.name)[0]))
-        blocks = spread(same_name, lambda records: _details_size([e for _, e in records]))
-        self.blocks: List[List[Entry]] = [[e for _, e in records] for records in blocks]
-        items: List[List[Item]] = [[] for _ in lists]
-        towns = {i for town, found in self._of.items() if town for _, i, _ in found}
-        self._symbols: Dict[int, Tuple[int, int]] = {}                       # POI_ID -> block, offset of the record that 0x06 names
-        for b, records in enumerate(blocks):
-            for k, (i, e) in enumerate(records):
-                items[i].append(Item(e.poi.name, b, k))
-                if i in towns and e.town == (e.poi.town, e.poi.region):
-                    self._symbols[e.poi.number] = b, HEADER + NAME * k
-        self.trees = TreeBlocks(POINT_LETTERS, [letter_tree(found) for found in items])
+        self._records = array("I")                                           # of all blocks: a number of `_Filed` for each
+        self._blocks = Spread()
+        self._symbols = array("Q", bytes(8 * len(pois)))                     # for each point the block, and in the low half the offset, of the record that 0x06 names
+        self.trees = TreeBlocks(POINT_LETTERS)                               # the number of a list is that of its tree
         self.ids: List[int] = []                                             # BLOCK_IDs of the blocks 0x10, set by `reserve`
+        lists, categories = 0, set()
 
-    @property
-    def categories(self) -> List[int]:
-        """The categories that have POIs."""
-        return sorted({p.category for p in self.pois})
+        with_brands = []                                                     # category lists: first record, last one, the brands
+        for town in sorted(self._filed.by_town, key=lambda t: tuple(map(sort_key, t or ()))):
+            self._of[town] = []
+            for category, group in groupby(self._filed.in_order(town), key=lambda e: e[1].poi.category):
+                group, brands, start = list(group), [], len(self._records)
+                categories.add(category)
+                self._of[town].append((category, lists, brands))
+                lists += 1
+                self._add(group, town is not None)
+                if town and any(e.poi.brand for _, e in group):
+                    with_brands.append((start, len(self._records), brands))
+        for start, end, brands in with_brands:
+            group = [(number, self._filed.entry(number)) for number in self._records[start:end]]
+            for brand in sorted({e.poi.brand for _, e in group} - {""}, key=sort_key):
+                brands.append((brand, lists))
+                lists += 1
+                self._add([entry for entry in group if entry[1].poi.brand == brand])
+        self.categories: List[int] = sorted(categories)                      # those that have POIs
+
+    def _add(self, entries: Sequence[Tuple[int, Entry]], symbols: bool = False) -> None:
+        """One more list. Those of the categories of a town have the records that the symbols name."""
+        items = []
+        for _, same in groupby(entries, key=lambda e: sort_key(e[1].poi.name)[0]):
+            same = list(same)
+            block, first = self._blocks.add(len(same), (NAME + DETAIL + SEGMENT) * len(same), (text for _, e in same for text in e.texts))
+            for k, (number, e) in enumerate(same, first):
+                items.append(Item(e.poi.name, block, k))
+                self._records.append(number)
+                if symbols and e.town == (e.poi.town, e.poi.region):
+                    self._symbols[number >> 2] = block << 32 | HEADER + NAME * k
+        self.trees.add(letter_tree(items))
 
     @property
     def towns(self) -> List[Town]:
         """The towns and districts with lists."""
         return [town for town in self._of if town]
+
+    def in_town(self, town: Town) -> Iterator[Poi]:
+        """The POIs in the lists of a town or district."""
+        return (self.pois[number >> 2] for number in self._filed.by_town[town])
 
     def _root(self, number: int) -> Tuple[int, int, int]:
         return self.trees.at(number) if self.trees.ids else (0, 0, 0)
@@ -273,18 +306,22 @@ class PoiLists:
 
     def reserve(self, db: Database) -> None:
         self.trees.reserve(db)
-        self.ids = [db.reserve(DETAILS, _details_size(entries)) for entries in self.blocks]
+        self.ids = [db.reserve(DETAILS, size) for size in self._blocks.sizes]
 
     def fill(self, db: Database, tile_ids: Mapping[Hashable, int]) -> None:
         """Write the blocks 0x11 and 0x10. `tile_ids` are the BLOCK_IDs of the street tiles by `Poi.tile`."""
         self.trees.fill(db, self.ids)
-        for entries, (block_id, after, before) in zip(self.blocks, _around(self.ids)):
+        for entries, (block_id, after, before) in zip(self.detail_blocks(), _around(self.ids)):
             db.fill(block_id, build_details(entries, tile_ids, after, before))
 
-    def record(self, poi: Poi) -> Tuple[int, int]:
-        """BLOCK_ID and offset of the name record in 0x10 that the symbol of a POI names."""
-        block, offset = self._symbols[poi.number]
-        return self.ids[block], offset
+    def detail_blocks(self) -> Iterator[List[Entry]]:
+        """What each block 0x10 has."""
+        records = iter(self._records)
+        return ([self._filed.entry(number) for number in islice(records, count)] for count in self._blocks.counts)
+
+    def record(self, place: int) -> Tuple[int, int]:
+        """BLOCK_ID and offset of the name record in 0x10 that the symbol of a POI names, by its place in `pois`."""
+        return self.ids[self._symbols[place] >> 32], self._symbols[place] & 0xFFFFFFFF
 
 
 # ------------------------------------------------------------------ the map
@@ -305,33 +342,41 @@ def _tile_size(pois: Sequence[Poi]) -> int:
     return TILE_HEADER + SYMBOL * len(pois) + sum(len(_text(brand)) for brand in {p.brand for p in pois} - {""})
 
 
-def _parts(pois: Sequence[Poi], root: Tuple[int, int, int]) -> List[Tuple[Box, List[Poi]]]:
-    """The boxes of the tiles 0x06 with their POIs. The root square is halved into a lower and an upper part, these into squares, while a
+def _parts(pois: Sequence[Poi], root: Tuple[int, int, int]) -> List[Tuple[Box, array]]:
+    """The boxes of the tiles 0x06 with the places of their POIs in `pois`. The root square is halved into a lower and an upper part, these into squares, while a
     part has more than MOST_SYMBOLS or does not fit into a block. A part without POIs has no tile."""
     x0, y0, side = root
     smallest = max(SMALLEST_TILE, side // MOST_ITEMS)
-    out: List[Tuple[Box, List[Poi]]] = []
+    out: List[Tuple[Box, array]] = []
+    xs, ys = array("i"), array("i")
+    for p in pois:
+        xs.append(p.x)
+        ys.append(p.y)
 
-    def split(box: Box, pois: List[Poi]) -> None:
+    def within(box: Box, places: Iterable[int]) -> array:
+        return array("I", (i for i in places if box[0] <= xs[i] < box[2] and box[1] <= ys[i] < box[3]))
+
+    def split(box: Box, places: array) -> None:
         x, y, x1, y1 = box
-        if (len(pois) > MOST_SYMBOLS or _tile_size(pois) > MAX_BLOCK) and y1 - y > smallest:
+        if (len(places) > MOST_SYMBOLS or _tile_size([pois[i] for i in places]) > MAX_BLOCK) and y1 - y > smallest:
             middle = (x + x1) // 2, (y + y1) // 2
             for half in ([(x, y, x1, middle[1]), (x, middle[1], x1, y1)] if x1 - x == y1 - y else
                          [(x, y, middle[0], y1), (middle[0], y, x1, y1)]):
-                split(half, [p for p in pois if half[0] <= p.x < half[2] and half[1] <= p.y < half[3]])
-        elif pois:
-            out.append((box, pois))
+                split(half, within(half, places))
+        elif places:
+            out.append((box, places))
 
-    inside = [p for p in pois if x0 <= p.x < x0 + side and y0 <= p.y < y0 + side]
-    if len(inside) < len(pois):
-        raise ValueError(f"{len(pois) - len(inside)} points of interest lie outside the map")
-    split((x0, y0, x0 + side, y0 + side), inside)
+    whole = x0, y0, x0 + side, y0 + side
+    inside = within(whole, range(len(xs)))
+    if len(inside) < len(xs):
+        raise ValueError(f"{len(xs) - len(inside)} points of interest lie outside the map")
+    split(whole, inside)
     return out
 
 
 def poi_tiles(lists: PoiLists, root: Tuple[int, int, int]) -> List[Tuple[Box, bytes]]:
     """The tiles 0x06 over the root square, for `Database.append_layer`, after the blocks of `lists` are reserved."""
-    return [(box, build_poi_tile(box, pois, [lists.record(p) for p in pois])) for box, pois in _parts(lists.pois, root)]
+    return [(box, build_poi_tile(box, [lists.pois[i] for i in places], [lists.record(i) for i in places])) for box, places in _parts(lists.pois, root)]
 
 
 # ------------------------------------------------------------------ what there is room for
@@ -345,18 +390,19 @@ def _most(things: Sequence, size: Callable[[Sequence], int]) -> int:
 
 
 def fitting_pois(pois: Sequence[Poi], country: str, root: Tuple[int, int, int]) -> Tuple[List[Poi], List[Tuple[Poi, str]]]:
-    """(the POIs that the blocks have room for, those left out with the reason), for more of them than any CD has in one town.
+    """(the POIs that the blocks have room for, those left out with the reason), for more of them than any CD has in one town. Both are in the order of `pois`.
 
     The lists of a town, with those of its brands, have to fit into one block 0x0C: the brands with the fewest POIs go, and these POIs
     are kept without a brand. All records of one name in a list have to fit into one block 0x10, since no letter could tell them apart:
     the last ones of the list are left out. And so are the last ones of every category where the smallest tile 0x06 is too full."""
-    pois = list(pois)
-    entries = _by_town(pois, country)
+    filed = _Filed(pois, country)
     same_name = lambda town: sort_key(town.name)[0]
-    for _, group in groupby(sorted(set(entries) - {None}, key=lambda town: (same_name(town), town)), key=same_name):
+    bare = set()                                                             # places of those that lose their brand
+    for _, group in groupby(sorted(set(filed.by_town) - {None}, key=lambda town: (same_name(town), town)), key=same_name):
         towns = list(group)                                                  # those of one name are in one block
-        of_brand = Counter((town, e.poi.category, e.poi.brand) for town in towns for e in entries[town] if e.poi.brand)
-        lists = sorted({(town, e.poi.category) for town in towns for e in entries[town]})
+        entries = {town: [(number, pois[number >> 2]) for number in filed.by_town[town]] for town in towns}
+        of_brand = Counter((town, p.category, p.brand) for town in towns for _, p in entries[town] if p.brand)
+        lists = sorted({(town, p.category) for town in towns for _, p in entries[town]})
 
         def size(kept: Sequence[Tuple[Town, int, str]]) -> int:
             brands = defaultdict(list)
@@ -366,24 +412,30 @@ def fitting_pois(pois: Sequence[Poi], country: str, root: Tuple[int, int, int]) 
 
         ranked = sorted(of_brand, key=lambda b: (-of_brand[b], b))
         lost = set(ranked[_most(ranked, size):])
-        if lost:
-            pois = [p._replace(brand="") if not lost.isdisjoint((town, p.category, p.brand) for town in (Town(p.town, p.region), Town(p.district, p.town)))
-                    else p for p in pois]
+        bare.update(number >> 2 for town in towns for number, p in entries[town] if (town, p.category, p.brand) in lost)
+    pois = picked(pois, range(len(pois)), bare)
 
-    left_out: Dict[int, str] = {}                                            # POI_ID -> reason
-    for town, entries in _by_town(pois, country).items():
-        for _, group in groupby(sorted(entries, key=lambda e: (e.poi.category, _by_name(e))), key=lambda e: (e.poi.category, sort_key(e.poi.name)[0])):
+    left_out: Dict[int, str] = {}                                            # place -> reason
+    for town in filed.by_town:
+        for _, group in groupby(filed.in_order(town, pois), key=lambda e: (e[1].poi.category, sort_key(e[1].poi.name)[0])):
             same = list(group)
-            for e in same[_most(same, _details_size):]:
-                left_out.setdefault(e.poi.number, f"there are too many called {e.poi.name!r} in {', '.join(filter(None, town)) if town else country}")
-    kept = [p for p in pois if p.number not in left_out]
-    for _, some in _parts(kept, root):
-        if _tile_size(some) > MAX_BLOCK:
+            for number, e in same[_most([e for _, e in same], _details_size):]:
+                left_out.setdefault(number >> 2, f"there are too many called {e.poi.name!r} in {', '.join(filter(None, town)) if town else country}")
+    rest = array("I", (i for i in range(len(pois)) if i not in left_out))
+    for _, places in _parts(picked(pois, rest), root):
+        some = [(rest[i], pois[rest[i]]) for i in places]
+        if _tile_size([p for _, p in some]) > MAX_BLOCK:
             before: Counter = Counter()                                      # category -> how many of it came before
             ranked = []
-            for p in some:
-                ranked.append((before[p.category], p.category, p.number, p))
+            for i, p in some:
+                ranked.append((before[p.category], p.category, p.number, i, p))
                 before[p.category] += 1
-            ranked = [p for *_, p in sorted(ranked, key=lambda r: r[:3])]
-            left_out.update((p.number, f"there are too many at one place in {p.town}") for p in ranked[_most(ranked, _tile_size):])
-    return [p for p in pois if p.number not in left_out], [(p, left_out[p.number]) for p in pois if p.number in left_out]
+            ranked.sort(key=lambda r: r[:3])
+            left_out.update((i, f"there are too many at one place in {p.town}") for *_, i, p in ranked[_most([p for *_, p in ranked], _tile_size):])
+    return picked(pois, [i for i in range(len(pois)) if i not in left_out]), [(pois[i], left_out[i]) for i in sorted(left_out)]
+
+
+def picked(pois: Sequence[Poi], places: Sequence[int], bare: Collection[int] = ()) -> Sequence[Poi]:
+    """Those at these places, and those at the places `bare` without their brand: a list, or packed like `pois` when these have a way of their own."""
+    own = getattr(pois, "picked", None)
+    return own(places, bare) if own else [pois[i]._replace(brand="") if i in bare else pois[i] for i in places]

@@ -1,7 +1,8 @@
 """A map that is too large for one process, made in cells: the job, its work folder, and the run of one cell. join.py makes the disc of them;
 tools/build_osm_country.py is the command.
 
-    start(work, job, constants, poi_table)      writes the work folder: what all cells share, and the table of the whole map (national.py)
+    start(work, job, constants, poi_table)      writes the work folder: what all cells share, and the table of the whole map (national.py, made by light.py)
+    cut_cells(work)                             a file with map data for every cell, out of that of the whole map (cuts.py), when the job has a folder for them
     run_cell(work, "1_2")                       the files of one cell (cells.py), in a process of its own, before, after or beside those of the others
 
 A cell is a square of `Job.cell_side` CARIN units, counted from the south-west corner of the grid of the map: "1_2" is the second column, the third row.
@@ -13,7 +14,7 @@ The work folder:
     job.json               the job: all options, so that no cell can be made with others. Written last, and with it the cells and their squares to look at
     donor.pickle           the constants of the donor disc
     poi_categories.toml    the table of points of interest, a copy; not for a map without them
-    national/              the table of the whole map, and made.json: what it was made from, sha256 of its files
+    national/              the table of the whole map, squares.npy: where it has roads, and made.json: what they were made from, sha256 of its files
     cells/1_2/             the files of a cell, and done.json: what they were made from, size and sha256 of each
 
 made.json and done.json come last and go first. So a run that was broken off leaves none, and its work is done again, while work whose inputs are still the same
@@ -35,7 +36,7 @@ from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from platform import python_version
-from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Tuple, Union
 
 from carin.parser.iso import to_carin, to_wgs84
 from carin.serializer.database import LARGEST_CELL, Box, DonorConstants, cell_size
@@ -44,19 +45,23 @@ from .cells import CellTables, tables_of
 from .disc import CellTiles, cell_tiles, home_centre, places_of_towns
 from .extract import NoRoads, leave_out, read_extract
 from .graph import LonLat, Plane, RoadGraph
-from .national import National, load_national, make_national
+from .national import National, load_national
 from .places import centres
 from .pois import PoiTable, read_poi_table
 from .rules import Placed
 from .streets import Key, Place, TileGrid, TileTooLarge
 from .timing import stage
 
+if TYPE_CHECKING:
+    from .cuts import Cut
+
 CELL_SIDE = 2_097_152                  # CARIN units: 42 km from south to north, 26 km from west to east at 51 N. A street cell 0x09 of the GB CD 21462
 MARGIN = 2_000.0                       # metres around a cell: enough for its house numbers in Birmingham and London, where 300 m was not
 FORMAT = 1                             # of the files of a cell; a new number makes all of them again
 JOB, MADE, DONE, DONOR, POI_TABLE = "job.json", "made.json", "done.json", "donor.pickle", "poi_categories.toml"
-READERS = ("carin.osm.national", "carin.osm.pbf")      # the modules that make the table of the whole map; with what they import
-MAKERS = (*READERS, "carin.osm.country")               # and those that make a cell
+SQUARES = "squares.npy"
+READERS = ("carin.osm.light",)                         # the modules that make the table of the whole map; with what they import
+MAKERS = ("carin.osm.national", "carin.osm.pbf", "carin.osm.country")        # and those that make a cell
 LIBRARIES = ("numpy", "osmium", "shapely")             # another version of them can give other bytes
 
 
@@ -135,12 +140,12 @@ class Job:
         """The cell that owns a street tile."""
         return f"{key[0] * self.grid.width // self.cell_side}_{key[1] * self.grid.height // self.cell_side}"
 
-    def read_box(self, name: str) -> Tuple[float, float, float, float]:
-        """The square of a cell with its margin, in degrees."""
+    def read_box(self, name: str, more: float = 0.0) -> Tuple[float, float, float, float]:
+        """The square of a cell with its margin, and so many metres `more`, in degrees."""
         x0, y0, x1, y1 = self.cell_box(name)
         (west, south), (east, north) = to_wgs84(x0, y0), to_wgs84(x1, y1)
         plane = Plane(max(abs(south), abs(north)))
-        dx, dy = self.margin / plane.kx, self.margin / plane.ky
+        dx, dy = (self.margin + more) / plane.kx, (self.margin + more) / plane.ky
         return west - dx, south - dy, east + dx, north + dy
 
     def source_of(self, name: str) -> Path:
@@ -298,13 +303,45 @@ def start(work: Union[str, Path], job: Job, constants: DonorConstants, poi_table
     folder, inputs = work / "national", _table_inputs(job)
     made = _still_there(folder, MADE, inputs) is None
     if made:
-        from .pbf import pbf_elements                                        # imports osmium when it is used
         (folder / MADE).unlink(missing_ok=True)
-        table = _poi_table(work, job)
-        make_national(pbf_elements(job.source.file, job.box, table), table, job.tertiary, job.pedestrian).save(folder)
+        _make_table(folder, job, _poi_table(work, job))
         _put_mark(folder, MADE, inputs, sorted(p.name for p in folder.iterdir() if p.suffix in (".npy", ".pickle")))
     job.save(work)
     return job, made
+
+
+def _make_table(folder: Path, job: Job, table: Optional[PoiTable]) -> None:
+    import numpy
+    from .light import national_of_file
+    national, squares = national_of_file(job.source.file, job.box, table, job.tertiary, job.pedestrian, scratch=folder)
+    national.save(folder)
+    with open(folder / SQUARES, "wb") as file:
+        numpy.save(file, squares, allow_pickle=False)
+
+
+def cells_without_roads(work: Union[str, Path], job: Job) -> List[str]:
+    """The cells that read no road, by the table of the whole map: those at sea, and a few mountains."""
+    import numpy
+    from .light import SQUARE
+    from .pbf import UNITS
+    x, y = numpy.load(Path(work) / "national" / SQUARES, allow_pickle=False).T * (SQUARE / UNITS)
+    size, found = SQUARE / UNITS, []
+    for name in job.cells():
+        west, south, east, north = job.read_box(name)
+        if not ((x + size >= west) & (x <= east) & (y + size >= south) & (y <= north)).any():
+            found.append(name)
+    return found
+
+
+def cut_cells(work: Union[str, Path]) -> Iterator["Cut"]:
+    """Cuts the map data into the files that the job says the cells read, those that are not there."""
+    from .cuts import AROUND, cut
+    job = load_job(work)
+    if not job.cuts:
+        raise ValueError("the job has no folder for the files of its cells: make it with --cuts FOLDER")
+    refuse_damaged(Path(work) / "national", _table_files(Path(work), job), (SQUARES,))
+    job.source.refuse_changed()
+    yield from cut(job.source.file, {name: job.read_box(name, AROUND) for name in job.cells()}, job.cuts, job.source.sha256, cells_without_roads(work, job))
 
 
 def _poi_table(work: Path, job: Job) -> Optional[PoiTable]:
@@ -319,9 +356,14 @@ def load_shared(work: Union[str, Path], job: Job) -> Tuple[National, DonorConsta
     if said is None:
         raise ValueError(f"{work / 'national'} is not finished; make the job again")
     refuse_damaged(work / "national", said["files"])
-    with open(work / DONOR, "rb") as file:
-        constants = pickle.load(file)
-    return load_national(work / "national"), constants
+    return load_national(work / "national"), load_constants(work, job)
+
+
+def load_constants(work: Union[str, Path], job: Job) -> DonorConstants:
+    """Those of the donor alone."""
+    _refuse_others(Path(work), job)
+    with open(Path(work) / DONOR, "rb") as file:
+        return pickle.load(file)
 
 
 # ------------------------------------------------------------------ one cell
@@ -357,7 +399,9 @@ def _cell_options(job: Job, name: str) -> list:
 def _cell_inputs(shared: dict, job: Job, name: str) -> dict:
     """What the files of a cell follow from: `_shared_inputs`, and its own."""
     if job.cuts:
+        from .cuts import refuse_damaged_cut
         source = sha256_of(job.source_of(name))
+        refuse_damaged_cut(job.source_of(name), source)
     else:
         job.source.refuse_changed()
         source = job.source.sha256
@@ -395,7 +439,7 @@ def _refuse_small_cut(job: Job, name: str) -> None:
     """ValueError when the file of a cell does not reach as far as the cell reads. Of roads that are missing one would hear later, but not of houses: they would only
     be gone from the disc."""
     from .pbf import box_of
-    path, found = job.source_of(name), box_of(job.source_of(name))
+    path, found = job.source_of(name), box_of(job.source_of(name))           # also of one that cuts.py made: with another margin it can be too small
     if found is None:
         raise ValueError(f"{path} does not say which box it was cut with: cut it with `osmium extract --set-bounds`")
     needed = tuple(f(a, b) for f, a, b in zip((max, max, min, min), job.read_box(name), job.box))             # nothing is read beyond the map

@@ -20,11 +20,12 @@ from __future__ import annotations
 import heapq
 import math
 import re
+from array import array
 from collections import Counter, defaultdict
 from dataclasses import replace
 from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
-from .graph import Filed, Joined, LonLat, Plane, Road
+from .graph import Filed, Joined, LonLat, Plane, Road, Tags
 
 TOWN_KINDS = ("city", "town")
 KINDS = TOWN_KINDS + ("village", "suburb")                            # what a road can be listed under, the largest first
@@ -199,7 +200,8 @@ def postcode_district(code: str) -> str:
 class Gazetteer:
     """Answers what lies at a position. Of the places only nodes are looked at for `nearest`: an area has its boundary."""
 
-    def __init__(self, places: Sequence[PlacePoint], boundaries: Sequence[Boundary], addresses: Sequence[CityAddress], plane: Plane):
+    def __init__(self, places: Sequence[PlacePoint], boundaries: Sequence[Boundary], addresses: Iterable[CityAddress], plane: Plane):
+        """`addresses` are gone through twice, one at a time, and not kept: a country has millions."""
         self.plane = plane
         self.nodes = [(plane(p.position), p) for p in places if p.kind in KINDS and p.osm[0] == "n"]
         self.areas = sorted((b for b in boundaries if b.kind in KINDS), key=lambda b: sum(abs(signed_area(r)) for r in b.rings))
@@ -211,11 +213,19 @@ class Gazetteer:
             votes[postcode_district(a.postcode)][a.city] += 1
         city_of = {code: count.most_common(1)[0][0] for code, count in votes.items() if code}
         towns = set(city_of.values())
-        self.cells: Dict[Tuple[int, int], List[Tuple[Tuple[float, float], str, str]]] = defaultdict(list)
+        self.cells: Dict[Tuple[int, int], array] = defaultdict(lambda: array("I"))         # the addresses there, by their place in the next four
+        self._x, self._y, self._city, self._street = array("d"), array("d"), [], []
+        share = {}.setdefault
         for a in addresses:
             city = city_of.get(postcode_district(a.postcode), a.city)
             if city in towns or not towns:                            # a city that no postcode backs is a district, not a post town
-                self.cells[self._cell(a.position)].append((plane(a.position), city, a.street.lower()))
+                self.cells[self._cell(a.position)].append(len(self._city))
+                x, y = plane(a.position)
+                street = a.street.lower()
+                self._x.append(x)
+                self._y.append(y)
+                self._city.append(share(city, city))
+                self._street.append(share(street, street))
 
     def __bool__(self) -> bool:
         return bool(self.nodes or self.cells)
@@ -228,9 +238,10 @@ class Gazetteer:
         """What the nearest addresses say; None when there is none within ADDRESS_REACH."""
         p, (i, j) = self.plane(position), self._cell(position)
         near: List[Tuple[float, str, str]] = []
+        xs, ys, cities, names = self._x, self._y, self._city, self._street
         for r in RINGS_OF_CELLS:
-            near = [(d, city, name) for x in range(i - r, i + r + 1) for y in range(j - r, j + r + 1)
-                    for q, city, name in self.cells.get((x, y), ()) for d in [math.dist(p, q)] if d <= ADDRESS_REACH]
+            near = [(d, cities[k], names[k]) for x in range(i - r, i + r + 1) for y in range(j - r, j + r + 1)
+                    for k in self.cells.get((x, y), ()) for d in [math.dist(p, (xs[k], ys[k]))] if d <= ADDRESS_REACH]
             if near:
                 break
         street = street and street.lower()
@@ -252,6 +263,17 @@ class Gazetteer:
 
     def region(self, position: LonLat) -> str:
         return self._regions.name_at(position) or ""
+
+
+def population_of(tags: Tags) -> int:
+    """The digits of the tag; 0 without one."""
+    return int(re.sub(r"\D", "", tags.get("population", "")) or 0)
+
+
+def without_areas_of_nodes(places: Sequence[PlacePoint]) -> List[PlacePoint]:
+    """Not a place and its area: an area goes when a node has its name and kind."""
+    nodes = {(p.name, p.kind) for p in places if p.osm[0] == "n"}
+    return [p for p in places if p.osm[0] == "n" or (p.name, p.kind) not in nodes]
 
 
 def centres(places: Iterable[PlacePoint]) -> Dict[str, Tuple[LonLat, ...]]:
@@ -305,21 +327,24 @@ def find_places(roads: Sequence[Road], middles: Sequence[LonLat], metres: Sequen
     """`file_roads` with the point in the middle of every road and its length given: of a road only the name and the two ends are looked at."""
     plane = gazetteer.plane
     at: List[Tuple[Optional[str], str]] = []
+    share = {}.setdefault                                             # many roads have one place: a country has millions of them
     for r, p in zip(roads, middles):
         town, district = gazetteer.town(p, r.name), gazetteer.district(p)
-        at.append((town, "" if district in (None, town) else district))
-    known = [(plane(p), town) for p, (town, _) in zip(middles, at) if town]
-    if known and len(known) < len(at):                                # addresses, but no place anywhere
+        place = town, "" if district in (None, town) else district
+        at.append(share(place, place))
+    lost = sum(not town for town, _ in at)
+    if 0 < lost < len(at):                                            # addresses, but no place anywhere
+        known = [(plane(p), town) for p, (town, _) in zip(middles, at) if town]
         at = [(town or min((math.dist(plane(p), q), near) for q, near in known)[1], district) for p, (town, district) in zip(middles, at)]
 
     for part in _connected_streets(roads):
         for level, short in ((1, SHORT_TOWN), (2, SHORT_DISTRICT)):   # the town first, then the district within it
-            share: Counter = Counter()
+            metres_in: Counter = Counter()
             for i in part:
-                share[at[i][:level]] += metres[i]
-            most = share.most_common(1)[0][0]
+                metres_in[at[i][:level]] += metres[i]
+            most = metres_in.most_common(1)[0][0]
             for i in part:
-                if at[i][:level] != most and share[at[i][:level]] < short:
+                if at[i][:level] != most and metres_in[at[i][:level]] < short:
                     at[i] = most + at[i][level:]
 
     towns = {town for town, _ in at}
@@ -338,4 +363,5 @@ def find_places(roads: Sequence[Road], middles: Sequence[LonLat], metres: Sequen
         keep = district and district not in towns and here[town, district] >= FEW * whole[district]
         return Filed(town, district if keep else "", region[town]) if town else None
 
-    return [filed(*key) for key in at]
+    of_place: Dict[Tuple[Optional[str], str], Optional[Filed]] = {key: filed(*key) for key in dict.fromkeys(at)}
+    return [of_place[key] for key in at]

@@ -8,6 +8,7 @@ does all steps, each by a process of its own, N cells at a time. Or one step at 
 
     python tools/build_osm_country.py job WORK MAP.osm.pbf --box W,S,E,N --donor DONOR.img [the other options about the map]
     python tools/build_osm_country.py list WORK
+    python tools/build_osm_country.py cut WORK              with --cuts: a file with map data for every cell
     python tools/build_osm_country.py cell WORK CELL        for every cell
     python tools/build_osm_country.py ground WORK [--jobs N]
     python tools/build_osm_country.py join WORK
@@ -16,8 +17,8 @@ does all steps, each by a process of its own, N cells at a time. Or one step at 
     python tools/build_osm_country.py report WORK
 
 `job` writes the folder WORK: all options, what is taken from the donor, and the table of the whole map, by which a cell is judged as the map in one
-piece would be. This reads the whole map once. `list` prints the names of the cells. `cell` makes the street tiles of one cell and tables about them. `ground` draws the areas,
-railways, rivers and main roads of all scales; for this step the map is still one piece, and is read once more. `join` puts the tables of the cells together: where each block is
+piece would be. This goes through the file of the whole map four times and keeps of it what the table needs. `list` prints the names of the cells. `cell` makes the street
+tiles of one cell and tables about them. `ground` draws the areas, railways, rivers and main roads of all scales; for this step the map is still one piece, and is read once more. `join` puts the tables of the cells together: where each block is
 on the disc, the coarse road level, the lists for destination entry and of points of interest. `link` writes the links between the street tiles of one cell and those around
 them. `image` puts all blocks together. `report` says what is on the map, as far as it is known without all street tiles.
 
@@ -32,7 +33,9 @@ The image is that of tools/build_osm_disc.py for the same box, byte for byte, wh
 too large is an error, and --tile gives the job smaller ones.
 
 MAP is a file in PBF with all of the map, cut as carin/osm/pbf.py says. Without --cuts every cell looks through all of MAP, so a large map needs them. FOLDER then has a
-file CELL.osm.pbf for each cell, cut out of MAP with the same command and a box some 7 km larger than the cell. One that was cut closer than the cell reads is an error.
+file CELL.osm.pbf for each cell, cut out of MAP with the same command and a box some 7 km larger than the cell. `cut`, and `all` after the job, makes those that are missing, with
+the command osmium (package osmium-tool) and 4 GB of memory; files that you put there yourself stay, and have to be from the
+same map data. One that was cut closer than the cell reads is an error.
 
 Such images were run in the emulator only; nothing was tried on a real unit.
 What is written in WORK holds some bytes of the donor and map data (c) OpenStreetMap contributors, ODbL 1.0: it is for private use, like the image. What this
@@ -50,7 +53,8 @@ from typing import Iterator, List, NamedTuple, Optional, Sequence
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from carin.osm import join, timing  # noqa: E402
-from carin.osm.country import CELL_SIDE, MARGIN, POI_TABLE, Job, Source, load_job, load_shared, run_cell, start  # noqa: E402
+from carin.osm.country import CELL_SIDE, MARGIN, POI_TABLE, Job, Source, cut_cells, load_job, load_shared, run_cell, start  # noqa: E402
+from carin.osm.cuts import by_hand  # noqa: E402
 from carin.osm.jobs import JobLost, apart, each_apart  # noqa: E402
 from carin.osm.pois import read_poi_table  # noqa: E402
 from carin.osm.streets import Place, TileGrid, grid_for  # noqa: E402
@@ -84,7 +88,7 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     for wanted in (everything, job):
         wanted.add_argument("osm", type=Path, metavar="MAP.osm.pbf", help="a file in PBF with all of the map")
         wanted.add_argument("--donor", type=Path, required=True, help="image of a 2013/14 BMW CD, read for constants only")
-        wanted.add_argument("--cuts", type=Path, metavar="FOLDER", help="has a file CELL.osm.pbf for each cell (default: each reads all of MAP)")
+        wanted.add_argument("--cuts", type=Path, metavar="FOLDER", help="has a file CELL.osm.pbf for each cell, or gets it from `cut` (default: each cell reads all of MAP)")
         wanted.add_argument("--tile", type=whole_numbers(2, "W,H"), default=(TileGrid.width, TileGrid.height), metavar="W,H",
                             help=f"size of all street tiles in CARIN units (default {TileGrid.width},{TileGrid.height})")
         wanted.add_argument("--grid", type=whole_numbers(3, "X0,Y0,SIDE"), metavar="X0,Y0,SIDE",
@@ -94,6 +98,7 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
         add_map_options(wanted)
     command("list", "print the names of the cells")
     cell, ground, joining = command("cell", "make the files of one cell"), command("ground", "draw the ground of the whole map"), command("join", "put the tables of the cells together")
+    cutting = command("cut", "cut the map into a file for each cell")
     linking, image = command("link", "finish the street tiles of one cell"), command("image", "write the image")
     command("report", "say what is on the map")
     for wanted in (cell, linking):
@@ -104,7 +109,7 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     for wanted in (everything, image):
         wanted.add_argument("--out", type=Path, required=True, metavar="MAP.iso", help="the image to write")
         wanted.add_argument("--cd-id", type=int, metavar="N", help="CD-ID in /BIBLIOGR, up to five digits, not the donor's (default: 90000-99999, from the content)")
-    for wanted in (everything, job, cell, ground, joining, linking, image):
+    for wanted in (everything, job, cutting, cell, ground, joining, linking, image):
         wanted.add_argument("--timing", action="store_true", help="print how many seconds and how much memory every stage took" if wanted is not everything else
                             "print how many seconds and how much memory every process took")
     a = p.parse_args(argv)
@@ -163,6 +168,19 @@ def start_job(*begun: object) -> bool:
     return start(*begun)[1]
 
 
+def make_cuts(work: Path) -> Iterator[str]:
+    files = Counter()
+    for done in cut_cells(work):
+        files[done.part] += 1
+        what = f"a part with {len(done.names)} cells, to cut them out of" if done.part else f"cell {done.names[0]}"
+        yield f"cut: {what}: {done.seconds:.1f} s, {done.size / 1e6:.1f} MB"
+    yield f"cut: {files[False]} files for cells, {files[True]} parts in between" if files else "cut: there already"
+    job = load_job(work)
+    others = by_hand(job.cuts, job.cells())
+    if others:
+        yield f"cut: {len(others)} files were put there by hand. A street that is missing in them is missing on the disc, so they have to be from the same map data: {' '.join(others)}"
+
+
 def make_cell(work: Path, name: str) -> List[str]:
     tables = run_cell(work, name)
     if tables is None:
@@ -204,6 +222,8 @@ def make_all(a: argparse.Namespace) -> Iterator[str]:
     begun = begin(a)
     made, stages = apart(start_job, *begun)
     yield from told(about_job(begun, made), stages)
+    if a.cuts:
+        yield from make_cuts(a.work)
     names = begun.job.cells()
     for steps in ([(make_cell, a.work, name) for name in names], [(make_ground, a.work, a.jobs)], [(make_join, a.work)], [(make_links, a.work, name) for name in names],
                   [(make_image, a.work, a.out, a.cd_id)]):
@@ -264,7 +284,7 @@ def steps(a: argparse.Namespace) -> Iterator[str]:
         begun = begin(a)
         yield from about_job(begun, start_job(*begun))
     else:
-        yield from {"list": lambda: load_job(a.work).cells(), "cell": lambda: make_cell(a.work, a.name), "ground": lambda: make_ground(a.work, a.jobs), "join": lambda: make_join(a.work),
+        yield from {"list": lambda: load_job(a.work).cells(), "cut": lambda: make_cuts(a.work), "cell": lambda: make_cell(a.work, a.name), "ground": lambda: make_ground(a.work, a.jobs), "join": lambda: make_join(a.work),
                     "link": lambda: make_links(a.work, a.name), "image": lambda: make_image(a.work, a.out, a.cd_id), "report": lambda: report(a.work)}[a.command]()
 
 

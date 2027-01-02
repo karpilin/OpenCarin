@@ -67,26 +67,9 @@ class Filed(NamedTuple):
     region: str                       # second name of the town; "" = not known
 
 
-@dataclass(frozen=True)
-class Road:
-    """One piece of an OSM way between two junctions or ends."""
-    way: int                          # OSM way id
-    start: int                        # OSM node ids
-    end: int
-    points: Sequence[LonLat]          # start node, shape points, end node
-    highway: str
-    name: Optional[str] = None
-    ref: Optional[str] = None
-    oneway: int = 0                   # 0 both directions, 1 only start -> end, -1 only end -> start
-    limit_kmh: Optional[int] = None   # speed limit; None = no limit, or not known
-    roundabout: bool = False
-    bridge: bool = False
-    restricted: bool = False          # a destination, but no way through (private and gated streets)
-    connector: bool = False           # an unnamed service road that joins a street to the rest of the map
-    filed: Optional[Filed] = None
-    minor: bool = False               # a tertiary road that counts as a local street (`rules.mark_minor`)
-    slip: int = 0                     # what a slip road is for: ON, OFF or BETWEEN; 0 = no slip road, or not looked at
-    trunks: bool = False              # a slip road from trunk road to trunk road; both by `rules.mark_slips`
+class RoadRecord:
+    """What follows from the fields of a piece of road, whatever record has them: `Road`, or the leaner one for a whole country (light.py)."""
+    __slots__ = ()
 
     @property
     def local(self) -> bool:
@@ -115,6 +98,28 @@ class Road:
     def arrives(self, node: int) -> bool:
         """It can be driven towards this end."""
         return not self.on_foot and ((self.end == node and self.oneway >= 0) or (self.start == node and self.oneway <= 0))
+
+
+@dataclass(frozen=True)
+class Road(RoadRecord):
+    """One piece of an OSM way between two junctions or ends."""
+    way: int                          # OSM way id
+    start: int                        # OSM node ids
+    end: int
+    points: Sequence[LonLat]          # start node, shape points, end node
+    highway: str
+    name: Optional[str] = None
+    ref: Optional[str] = None
+    oneway: int = 0                   # 0 both directions, 1 only start -> end, -1 only end -> start
+    limit_kmh: Optional[int] = None   # speed limit; None = no limit, or not known
+    roundabout: bool = False
+    bridge: bool = False
+    restricted: bool = False          # a destination, but no way through (private and gated streets)
+    connector: bool = False           # an unnamed service road that joins a street to the rest of the map
+    filed: Optional[Filed] = None
+    minor: bool = False               # a tertiary road that counts as a local street (`rules.mark_minor`)
+    slip: int = 0                     # what a slip road is for: ON, OFF or BETWEEN; 0 = no slip road, or not looked at
+    trunks: bool = False              # a slip road from trunk road to trunk road; both by `rules.mark_slips`
 
 
 @dataclass(frozen=True)
@@ -266,6 +271,12 @@ def speed_limit(tags: Tags) -> Optional[int]:
 
 
 # ------------------------------------------------------------------ the graph
+def same_along(way: int, tags: Tags) -> dict:
+    """The fields of `Road` that all pieces of a way have."""
+    return dict(way=way, highway=tags["highway"], name=tags.get("name"), ref=tags.get("ref"), oneway=0 if tags["highway"] in WALKWAYS else oneway(tags),
+                limit_kmh=speed_limit(tags), roundabout=tags.get("junction") in RINGS, bridge=tags.get("bridge", "no") != "no")
+
+
 def split_ways(ways: Iterable[dict], nodes: Mapping[int, LonLat], also: Collection[int] = ()) -> List[Road]:
     """The road pieces of `ways`, in order of the way ids: split at their junctions and ends, and at the nodes `also`."""
     ways = sorted(ways, key=lambda w: w["id"])
@@ -282,10 +293,7 @@ def split_ways(ways: Iterable[dict], nodes: Mapping[int, LonLat], also: Collecti
     for w in ways:
         ids = [n for i, n in enumerate(w["nodes"]) if i == 0 or n != w["nodes"][i - 1]]
         cuts = [i for i, n in enumerate(ids) if i in (0, len(ids) - 1) or uses[n] > 1 or n in ends]
-        tags = w["tags"]
-        same = dict(way=w["id"], highway=tags["highway"], name=tags.get("name"), ref=tags.get("ref"),
-                    oneway=0 if tags["highway"] in WALKWAYS else oneway(tags), limit_kmh=speed_limit(tags), roundabout=tags.get("junction") in RINGS,
-                    bridge=tags.get("bridge", "no") != "no")          # of all pieces of the way
+        same = same_along(w["id"], w["tags"])
         for i, j in zip(cuts, cuts[1:]):
             middle = [(i + j) // 2] if ids[i] == ids[j] else []
             for a, b in zip([i] + middle, middle + [j]):

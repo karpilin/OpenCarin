@@ -132,6 +132,15 @@ def test_node_flags_name_the_level():
     assert {n.xy: n.flags for n in coarse.tiles[0, 0].tile.nodes5} == {p: street[p] for p in (NODES[1], NODES[4])}
 
 
+def test_a_node_at_the_edge_of_a_street_tile_is_as_in_the_tile_that_comes_last():
+    tiles, _, _ = network([(1, [1, 2], MAIN)], {1: (8000, 100), 2: (8400, 120)})
+    for key, bit in (((3, 0), 0x100), ((4, 0), 0x200)):
+        (node,) = [n for n in tiles[key].tile.nodes6 if n.u in (0, 2048) and key[0] * 2048 + n.u == 8192]
+        node.flags = node.flags & ~0x300 | bit
+    found = [n.flags & 0x300 for t in build_coarse(tiles, WIDE, TABLE).tiles.values() for n in t.tile.nodes6]
+    assert found == [0x200, 0x200]
+
+
 def test_links_between_the_levels():
     tiles, coarse, _ = network([(1, [1, 2, 3, 4], MAIN), (2, [4, 6], SIDE), (3, [6, 7], {**SIDE, "name": "Other Road"})])
     ids, coarse_ids = linked(tiles, coarse)
@@ -231,6 +240,21 @@ def test_tiles_that_travel_get_the_same_links():
     link_street_tiles(apart, ids, WIDE)
     assert len(tiles) > 1 and [t.block() for t in apart.values()] == [t.block() for t in tiles.values()]
     assert len(coarse.tiles) > 1 and [t.block() for t in level_apart.tiles.values()] == [t.block() for t in coarse.tiles.values()]
+
+
+def test_the_tiles_come_in_any_order():
+    """The cells of a map hand in their main roads one by one, and not in the order of the tiles of the whole map."""
+    tiles, _, _ = network([(1, [1, 2], MAIN)], {1: (8000, 100), 2: (8400, 120)})
+    for key, bit in (((3, 0), 0x100), ((4, 0), 0x200)):                                       # the same node, and the later tile has the word
+        (node,) = [n for n in tiles[key].tile.nodes6 if n.u in (0, 2048) and key[0] * 2048 + n.u == 8192]
+        node.flags = node.flags & ~0x300 | bit
+    blocks = []
+    for keys in (sorted(tiles), sorted(tiles, reverse=True)):
+        main = level.MainStreets(WIDE)
+        for key in keys:
+            main.add({key: tiles[key]})
+        blocks.append([t.block() for t in level.coarse_over(main, tiles, TABLE).tiles.values()])
+    assert len(blocks[0]) == 2 and blocks[0] == blocks[1] == [t.block() for t in build_coarse(tiles, WIDE, TABLE).tiles.values()]
 
 
 def test_a_street_tile_alone_gets_the_distance_to_a_level_that_is_in_others():

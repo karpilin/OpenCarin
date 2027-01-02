@@ -1,4 +1,5 @@
 """Destination entry of the OpenStreetMap map disc: letter trees and records, read back as the unit's lists are (no disc)."""
+import random
 import struct
 from collections import defaultdict
 
@@ -171,6 +172,22 @@ def test_country_must_be_on_the_donor():
         build_database(build_graph(elements()), made_up_constants(), PLACE._replace(country="Elsewhere", country_id=7), grid=GRID)
 
 
+def test_blocks_that_are_filled_without_keeping_the_records_have_the_same_ones():
+    """Names count once in each block, so a name that the last one has costs again in the next."""
+    lot = random.Random(7)
+    groups = [[lot.choice("abcdefgh") * lot.randint(1, 50) for _ in range(lot.randint(1, 9))] for _ in range(60)]
+    size = lambda names: search._size(search.NAME * len(names), names)
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(search, "MAX_BLOCK", 900)
+        whole, found = spread(groups, size), search.Spread()
+        for group in groups:
+            block, first = found.add(len(group), search.NAME * len(group), group)
+            assert whole[block][first:first + len(group)] == group
+        assert list(found.counts) == list(map(len, whole)) and list(found.sizes) == list(map(size, whole)) and len(whole) > 5
+        with pytest.raises(ValueError, match="do not fit into a block of 900 bytes"):
+            found.add(200, search.NAME * 200, ["a"])
+
+
 def test_letter_tree_splits_only_what_is_spread():
     assert tree_of(["ash", "ash lane", "elm"]) == [[TreeEntry("a", True, 0, 0, 2), TreeEntry("e", True, 0, 2, 1)]]
     root, b = tree_of(["ash", "ash lane", "bath road"], ["beech way", "birch way"], ["elm row", "élan", "öland"])
@@ -204,8 +221,7 @@ def test_every_latin_1_letter_can_be_a_street():
 def test_trees_go_over_several_blocks_but_a_list_does_not(monkeypatch):
     monkeypatch.setattr(search, "MAX_BLOCK", 12 + 3 * 12 + 5)                                  # room for three entries
     trees = TreeBlocks(0x0F, [tree_of(["ab"], ["ac", "b"]), tree_of(["c", "d"]), tree_of(["e"])])
-    assert [[(t, e.letter) for t, e in entries] for entries in trees.blocks] == [[(0, "a"), (0, "b")], [(0, "b"), (0, "c")],
-                                                                                 [(1, "c"), (1, "d"), (2, "e")]]
+    assert trees.counts.tolist() == [2, 2, 3]                                                   # a and b; b and c below a; c, d and e of two trees
     trees.ids = [0x501, 0x601, 0x701]
     assert (trees.at(0), trees.at(0, 1), trees.at(2)) == ((0x501, 12, 2), (0x601, 12, 2), (0x701, 36, 1))
 
@@ -322,7 +338,7 @@ def test_several_towns_with_districts():
         Town("wood", "bro"): {high: link(4)},                                                 # the same name, another town
         Town("empty", "kent"): {}})
     assert [t for towns in chain.towns for t in towns] == [("empty", "kent"), ("orp", "kent"), ("wood", "bro"), ("wood", "orp")]
-    assert [tuple(s) for t, s in chain.streets[0] if t.name == "orp"] == [
+    assert [tuple(s) for t, s in next(chain.street_blocks()) if t.name == "orp"] == [
         ("elm road", "wood"), ("high street", ""), ("high street", "orp"), ("high street", "wood")]
     # read by the letters: both towns named wood are behind one letter
     raw = block(data, chain.town_ids[0])
@@ -336,11 +352,11 @@ def test_many_streets_over_several_blocks():
     many = {Street(name): [Link(j, i, 0x9999_01, 116 + 32 * j, 1) for j in range(n)] for i, (name, n) in enumerate(counts.items())}
     few = dict(list(many.items())[:40])
     chain, data = chain_of({Town("testham"): many, Town("aston", "x"): few, Town("zeal", "x"): few})
-    assert len(many) == 3000 and len(chain.streets) > 5 and len(chain.street_trees.trees[1]) > 3
     ids = chain.street_ids
+    assert len(many) == 3000 and len(ids) > 5 and len(chain.street_trees.counts) == 1 < chain.street_trees.counts[0] - 2 * 27       # the tree of testham has more than its root
     assert all((i & 0xFF) * SECTOR <= MAX_BLOCK for i in ids)
     assert [struct.unpack_from(">II", block(data, i), 0x28) for i in ids] == list(zip(ids[1:] + [0], [0] + ids[:-1]))
-    assert {t.name for t, _ in chain.streets[0]} == {"aston", "testham"}                        # a block can hold several towns
+    assert {t.name for t, _ in next(chain.street_blocks())} == {"aston", "testham"}             # a block can hold several towns
 
 
 def test_many_towns_over_several_blocks(monkeypatch):
@@ -349,7 +365,7 @@ def test_many_towns_over_several_blocks(monkeypatch):
     chain, data = chain_of({Town(f"{a}{b}ham", region): {Street("high street"): link} for a in "abcdef" for b in "aeiou1234"
                             for region in ("east", "west")})
     ids = chain.town_ids
-    assert len(ids) > 2 and len(chain.town_tree.trees[0]) > 1 and len(chain.town_tree.blocks) == 1
+    assert len(ids) > 2 and len(chain.town_tree.counts) == 1 and chain.town_tree.counts[0] > len("abcdef")        # a second level
     assert [struct.unpack_from(">II", block(data, i), 0x28) for i in ids] == list(zip(ids[1:] + [0], [0] + ids[:-1]))
 
 

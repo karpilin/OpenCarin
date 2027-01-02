@@ -1,5 +1,7 @@
 """The disc of a map in cells against that of the same map in one piece (no disc, no OSM data). The map is that of tests/test_osm_country.py, where everything lies at the
 corner of its four cells, with some ground."""
+import gc
+import hashlib
 import json
 import os
 import shutil
@@ -26,10 +28,12 @@ from carin.osm.disc import build_image, build_map, default_cd_id  # noqa: E402
 from carin.osm.extract import leave_out, read_extract  # noqa: E402
 from carin.osm.ground import GroundRules  # noqa: E402
 from carin.osm.jobs import JobLost, apart, each_apart  # noqa: E402
-from carin.osm.join import cut_off, draw, join, known_from, link, load_report, once, put_blocks, write_image  # noqa: E402
+from carin.osm.join import Together, cut_off, draw, join, link, load_report, put_blocks, put_image, write_image  # noqa: E402
+from carin.osm.packed import Texts, TiedRows  # noqa: E402
 from carin.osm.pbf import pbf_elements  # noqa: E402
 from carin.osm.pois import TABLE, read_poi_table  # noqa: E402
 from carin.osm.streets import Place, cut_off_streets  # noqa: E402
+from carin.serializer.database import Placed  # noqa: E402
 from carin.serializer.poi import Poi  # noqa: E402
 from carin.serializer.search import Town  # noqa: E402
 from tests.osm_fixture import GRID, NODES as ROADS_ONLY, WAYS as ROADS_ONLY_WAYS, elements, lonlat  # noqa: E402
@@ -135,6 +139,15 @@ def test_with_other_options_too(tmp_path, without, more):
     assert report["drawn"] == ("ground" not in without) and bool(built.ground) == report["drawn"] and bool(built.coarse.tiles) == (not {"ground", "coarse"} & set(without))
 
 
+def test_a_main_road_over_the_upper_border_of_a_cell(tmp_path):
+    """The coarse level has a node there, since its tiles end where the cells do: both cells have to know it."""
+    found = with_ground() + [node(300, 1000, 3000), node(301, 1000, 5000), {"type": "way", "id": 60, "nodes": [300, 301, 30], "tags": {"highway": "primary", "name": "North Road", "ref": "A5"}}]
+    job, _ = start(tmp_path / "work", job_for(written(tmp_path / "map.osm.pbf", found), grid=replace(GRID, width=16_384, height=16_384)), constants(), TABLE)
+    run_all(tmp_path / "work", tmp_path / "map.iso")
+    built, whole = in_one_piece(job)
+    assert any(y == 4096 and 990 < x < 1010 for x, y in built.coarse.nodes) and (tmp_path / "map.iso").read_bytes() == whole
+
+
 def test_a_map_of_roads_alone_with_cells_that_have_none(tmp_path):
     """Without an area in the data there is no ground, though it was asked for."""
     found = [{"tags": {}, **e} for e in elements(ROADS_ONLY, ROADS_ONLY_WAYS)]
@@ -169,34 +182,68 @@ def test_one_object_is_there_once():
     tied = lambda poi: poi._replace(tile=(poi.road[0], 0))
     given = [(at("r1", 7), 3.0), (at("r1", 5), 2.5), (at("r1", 9), 2.5), (at("r1", 7, category=12), 9.0), (at("n1", 7, "a"), 3.0)]
     for order in (given, given[::-1]):
-        found = once((poi, tied(poi), metres) for poi, metres in order)
-        assert [(poi.category, poi.source, poi.road[0], there.tile[0]) for poi, there in found] == [(11, "n1", 7, 7), (11, "r1", 5, 5), (12, "r1", 7, 7)]
+        rows = TiedRows(Texts())
+        for poi, metres in order:                                              # each from a cell of its own
+            rows.add([(poi, tied(poi), metres)])
+        found = rows.once(numpy.array([(k, 0) for k in range(10)]))
+        assert [(poi.category, poi.source, poi.road[0], poi.tile[0], poi.number) for poi in found] == [(11, "n1", 7, 7, 1), (11, "r1", 5, 5, 2), (12, "r1", 7, 7, 3)]
+
+
+def test_the_points_of_all_cells_are_in_the_order_of_the_whole_map():
+    """Each text decides only when all before it are the same, and as it is written: an accent counts here, unlike in the lists of the disc."""
+    road = (5, 1, 2)
+    base = Poi(11, "b", 10, 10, road, "b", "2", "2", "b", True, "n5", tile=(3, 4), segment=116, side=1, street="s", district="d", town="t", region="r")
+    pois = [base._replace(**{field: value}) for field, values in (
+        ("category", (10, 12)), ("name", ("a", "c", "\xe4", "")), ("x", (9, 11, -4)), ("y", (9, 11)), ("road", ((4, 9, 9), (5, 0, 9), (5, 1, 1), (5, 1, 3))), ("brand", ("", "\xe9")), ("house", ("10", "3")),
+        ("phone", ("", "3")), ("postcode", ("a", "c")), ("national", (False,)), ("source", ("n10", "n6"))) for value in values] + [base]
+    pois = [poi._replace(source=f"{poi.source}{'' if poi == base or poi.source != 'n5' else k}") for k, poi in enumerate(pois)]
+    rows = TiedRows(Texts())
+    rows.add([(poi, poi._replace(x=7, y=8), 1.0) for poi in pois[::2]])
+    rows.add([(poi, poi._replace(x=7, y=8), 1.0) for poi in pois[1::2]])
+    found = rows.once(numpy.array([(0, 0), (3, 4)]))
+    assert list(found) == [poi._replace(x=7, y=8, number=i) for i, poi in enumerate(sorted(pois), 1)] == [found[i] for i in range(len(found))] and len(found) == len(pois)
+    with pytest.raises(ValueError, match="a street tile that no cell has"):
+        rows.add([(base, base, 1.0)])
+        rows.once(numpy.array([(0, 0), (3, 5)]))
+
+
+def tables_of_cells(work, names=NAMES):
+    return [{name: load_table(cell_folder(work, cell), name) for name in ("sizes", "runs", "labels", "towns", "main", "pois", "nets")} for cell in names]
+
+
+def together(job, parts):
+    return Together(job.grid, job.place, [part.__getitem__ for part in parts])
+
+
+def all_tied(job, parts):
+    tied, left_out = together(job, parts).tied()
+    return list(tied), left_out
 
 
 def test_an_object_that_two_cells_have_is_on_the_disc_once(made):
     """The university has a part beside a street of 0_0 too. A cell that did not take its points from the table of the whole map would put it there."""
     work, job, _, built, _ = made
-    parts = [{name: load_table(cell_folder(work, cell), name) for name in ("sizes", "runs", "labels", "towns", "main", "pois", "nets")} for cell in NAMES]
-    before = known_from(job.grid, parts).tied()
+    parts = tables_of_cells(work)
+    before = all_tied(job, parts)
     assert all(metres < 6 for part in parts for *_, metres in part["pois"].tied)
     (poi, there, metres), = (entry for entry in parts[2]["pois"].tied if entry[0].name == "two sites")
     other = next(entry for entry in parts[0]["pois"].tied if entry[1].street == "edge street")
     twin = poi._replace(x=other[0].x, y=other[0].y, road=other[0].road), there._replace(x=other[1].x, y=other[1].y, tile=other[1].tile, segment=other[1].segment), metres + 1
     parts[0]["pois"] = parts[0]["pois"]._replace(tied=(*parts[0]["pois"].tied, twin))
-    assert known_from(job.grid, parts).tied() == before
+    assert all_tied(job, parts) == before
     parts[0]["pois"] = parts[0]["pois"]._replace(tied=(*parts[0]["pois"].tied[:-1], (*twin[:2], 0.0)))
-    found, _ = known_from(job.grid, parts).tied()
+    found, _ = all_tied(job, parts)
     assert len(found) == len(before[0]) and [p.tile for p in found if p.name == "two sites"] == [other[1].tile] and [p.number for p in found] == list(range(1, len(found) + 1))
 
 
 def test_points_of_interest_that_are_left_out_are_named_once(made):
     """Every cell with the road says so."""
     work, job, *_ = made
-    parts = [{name: load_table(cell_folder(work, cell), name) for name in ("sizes", "runs", "labels", "towns", "main", "pois", "nets")} for cell in NAMES]
+    parts = tables_of_cells(work)
     (poi, *_), *_ = parts[0]["pois"].tied
     for part in parts[:2]:
         part["pois"] = part["pois"]._replace(left_out=((poi, "its road is cut off before it"),))
-    assert known_from(job.grid, parts).tied()[1] == [(poi, "its road is cut off before it")]
+    assert all_tied(job, parts)[1] == [(poi, "its road is cut off before it")]
 
 
 def test_a_map_without_roads_is_refused(tmp_path):
@@ -206,15 +253,14 @@ def test_a_map_without_roads_is_refused(tmp_path):
 
 def test_what_the_join_refuses(made):
     work, job, *_ = made
-    parts = [{name: load_table(cell_folder(work, cell), name) for name in ("sizes", "runs", "labels", "towns", "main", "pois", "nets")} for cell in ("0_0", "0_0")]
     with pytest.raises(ValueError, match="two cells have the same street tile"):
-        known_from(job.grid, parts)
+        together(job, tables_of_cells(work, ("0_0", "0_0")))
 
 
 def test_nets_that_hang_together_over_the_border_only():
     a, b = (4, 4), (8, 4)
     nets = {"0_0": (CellNet(5, ("main",), (a,)), CellNet(2, ("bridge",), ())), "1_0": (CellNet(3, ("east",), (a, b)), CellNet(4, ("island", "main"), ())), "1_1": (CellNet(1, ("north",), (b,)),)}
-    assert cut_off(nets) == {"bridge": True, "island": True, "main": False} and cut_off({}) == {}
+    assert cut_off(nets.values) == {"bridge": True, "island": True, "main": False} and cut_off(list) == {}
 
 
 def test_blocks_come_once_and_all():
@@ -222,11 +268,77 @@ def test_blocks_come_once_and_all():
     disc = numpy.array([(0x001, 0x12), (0x102, 0x00), (0x301, 0x04)], joining.BLOCKS)
     block = lambda block_id: (block_id, bytes([block_id >> 8 | 0x80]) * 2048 * (block_id & 0xFF))
     out = io.BytesIO()
-    put_blocks(out, disc, map(block, (0x301, 0x001, 0x102)))
+    put_blocks(Placed(out), disc, map(block, (0x301, 0x001, 0x102)))
     assert [out.getvalue()[2048 * k] for k in range(4)] == [0x80, 0x81, 0x81, 0x83] and len(out.getvalue()) == 4 * 2048
     for given, what in (((0x001, 0x102), "1 blocks are missing, the first is 0x301 of type 0x04"), ((0x001, 0x102, 0x102), "0x102 is not on this disc, or there twice"), ((0x401,), "0x401 is not")):
         with pytest.raises(ValueError, match=what):
-            put_blocks(io.BytesIO(), disc, map(block, given))
+            put_blocks(Placed(io.BytesIO()), disc, map(block, given))
+
+
+@pytest.mark.parametrize("cd_id", [None, 54321])
+@pytest.mark.parametrize("sectors", [3, 400])
+def test_an_image_in_a_file_is_that_in_memory(tmp_path, cd_id, sectors):
+    """A short image is filled up with zeros, and the blocks can come in any order."""
+    data = bytes(k * 7 % 251 for k in range(2048 * sectors))
+    disc = numpy.array([(0x001, 0x12), (0x102, 0x00), *((k << 8 | 1, 0x04) for k in range(3, sectors))], joining.BLOCKS)
+    blocks = [(block_id, data[2048 * (block_id >> 8):2048 * ((block_id >> 8) + (block_id & 0xFF))]) for block_id in disc["id"].tolist()]
+    with open(tmp_path / "map.iso", "w+b") as file:
+        size, number, whole, carindb = put_image(file, disc, blocks[::-1], constants(), "Testham", cd_id)
+    image = build_image(data, constants(), "Testham", cd_id or default_cd_id(data))
+    assert (tmp_path / "map.iso").read_bytes() == image and size == len(image) and number == (cd_id or default_cd_id(data))
+    assert (whole, carindb) == tuple(hashlib.sha256(found).hexdigest() for found in (image, data))
+
+
+def test_a_link_takes_the_rows_of_the_cells_it_asks_for(made):
+    """The tables of the join are about all tiles of the map."""
+    work, job, *_ = made
+    rows = numpy.load(work / "join" / "numbers.npy")
+    for names in (["0_0"], ["1_0", "0_1"], []):
+        found = joining._of_cells(job, rows, names)
+        assert found.tolist() == [row for row in rows.tolist() if job.cell_of(tuple(row[:2])) in names] and (len(found) > 0) == bool(names)
+
+
+def test_a_block_that_nobody_is_going_to_fill_is_an_error(own, monkeypatch):
+    work, _ = own
+    real = joining._with_layers
+
+    def forgotten(*args):
+        joined, ground = real(*args)
+        del joined.block_ids[min(joined.block_ids)]
+        return joined, ground
+    monkeypatch.setattr(joining, "_with_layers", forgotten)
+    (work / "join" / "done.json").unlink()
+    with pytest.raises(ValueError, match="is filled and should not be, or the other way round"):
+        join(work)
+
+
+def test_the_search_for_garbage_is_as_it_was_after_a_join(own):
+    work, _ = own
+    usual = gc.isenabled(), gc.get_threshold()
+    try:
+        for on in (True, False):
+            (gc.enable if on else gc.disable)()
+            (work / "join" / "done.json").unlink()
+            assert join(work) is not None and (gc.isenabled(), gc.get_threshold()) == (on, usual[1])
+    finally:
+        (gc.enable if usual[0] else gc.disable)()
+
+
+def test_an_image_that_was_broken_off_while_it_was_written(own, monkeypatch):
+    """Until it is whole, its name has the old one."""
+    work, out = own
+    image = out.read_bytes()
+    (work / "image.json").unlink()
+
+    def stop(sink, disc, blocks):
+        sink.put(0x102, 0, bytes(4096))
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m:
+        m.setattr(joining, "put_blocks", stop)
+        with pytest.raises(KeyboardInterrupt):
+            write_image(work, out)
+    assert not (work / "image.json").exists() and out.read_bytes() == image
+    assert write_image(work, out)[1] and out.read_bytes() == image and not list(out.parent.glob("*.part"))
 
 
 # ------------------------------------------------------------------ links over a border
@@ -359,7 +471,8 @@ def test_another_job_does_not_get_the_image_of_the_old_one(own):
 @pytest.mark.parametrize("damaged, without, made_again", [
     ("cells/1_0/runs.npy", "join", 0), ("cells/1_0/sizes.npy", "join", 0), ("cells/0_1/tiles.pickle", "links/0_1", 0), ("cells/0_0/sizes.npy", "ground", 0),
     ("cells/1_0/targets.npy", "links/0_0", 0), ("ground/tiles.npy", "join", 1), ("ground/tiles.bin", "", 1), ("join/numbers.npy", "links/1_1", 2), ("join/blocks.bin", "", 2),
-    ("join/disc.npy", "", 2), ("links/0_1/blocks.bin", "", 3), ("national/pieces.npy", "cells/0_0", None), ("national/pieces.npy", "ground", None)])
+    ("join/above.npy", "links/0_0", 2), ("join/nodes.npy", "links/0_0", 2), ("join/blocks.npy", "", 2), ("join/ground.npy", "", 2), ("cells/0_1/labels.pickle", "join", 0), ("cells/0_1/pois.pickle", "join", 0),
+    ("join/disc.npy", "", 2), ("links/0_1/blocks.bin", "", 3), ("links/0_1/blocks.npy", "", 3), ("national/pieces.npy", "cells/0_0", None), ("national/pieces.npy", "ground", None)])
 def test_a_file_with_other_bytes_of_the_same_size_does_not_get_on_the_disc(own, damaged, without, made_again):
     """A disk can lose what was written last when the power fails. `without` is a folder whose step is to be done again, so that it reads the file."""
     work, out = own
@@ -440,7 +553,7 @@ def test_every_step_asks_for_those_before_it(own):
     assert not any(run_all(work, out))
 
 
-@pytest.mark.parametrize("step, files", [(1, ("tiles.npy", "done.json")), (2, ("numbers.npy", "blocks.npy", "done.json")), (3, ("blocks.npy", "done.json")), (4, ("map.iso", "image.json"))])
+@pytest.mark.parametrize("step, files", [(1, ("tiles.npy", "done.json")), (2, ("blocks.bin", "numbers.npy", "blocks.npy", "done.json")), (3, ("blocks.bin", "blocks.npy", "done.json")), (4, ("map.iso", "image.json"))])
 def test_a_step_that_was_broken_off_is_made_again(own, monkeypatch, step, files):
     """Over the files of an older run, which say that they are done. The steps before it are not made again."""
     work, out = own
@@ -552,6 +665,7 @@ def test_a_cell_that_fails_ends_the_run(tmp_path, monkeypatch, capsys):
     path = written(tmp_path / "map.osm.pbf", with_ground(), box=(*[v - 1 for v in BOX[:2]], *[v + 1 for v in BOX[2:]]))
     for name in NAMES[:3]:
         shutil.copy(path, tmp_path / "cuts" / f"{name}.osm.pbf")
+    written(tmp_path / "cuts" / "1_1.osm.pbf", with_ground())                  # it does not say its box
     command = ["all", str(tmp_path / "work"), str(path), "--donor", "d.img", "--box=" + ",".join(map(repr, BOX)), "--grid", f"{GRID.x0},{GRID.y0},{GRID.side}", "--cell-side", str(CELL),
                "--place", "Testham", "--cuts", str(tmp_path / "cuts"), "--out", str(tmp_path / "map.iso")]
     assert tool.main(command) == 1
@@ -560,4 +674,4 @@ def test_a_cell_that_fails_ends_the_run(tmp_path, monkeypatch, capsys):
     shutil.copy(path, tmp_path / "cuts" / "1_1.osm.pbf")
     assert tool.main(command) == 0
     said = capsys.readouterr().out
-    assert said.count("there already") == 1 + 3 and (tmp_path / "map.iso").read_bytes() == in_one_piece(load_job(tmp_path / "work"))[1]
+    assert said.count("there already") == 2 + 3 and (tmp_path / "map.iso").read_bytes() == in_one_piece(load_job(tmp_path / "work"))[1]

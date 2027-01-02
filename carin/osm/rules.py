@@ -64,6 +64,7 @@ from __future__ import annotations
 import heapq
 import math
 import re
+from array import array
 from collections import Counter, defaultdict
 from dataclasses import replace
 from typing import AbstractSet, Callable, Collection, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
@@ -155,15 +156,28 @@ class Barrier(NamedTuple):
         return self.outcome in (CLOSED_BLOCKED, CLOSED_THROUGH)
 
 
-End = Tuple[int, int]                  # a node, and -1, or the index of the road at a node that cannot be passed
+End = int                              # a node, and behind it which of the roads there when the node cannot be passed: one number, ordered by node and road
+OF_A_ROAD = 26                         # bits of it for the road
 
 
-def _ends(roads: Sequence[Road], shut: AbstractSet[int]) -> List[Tuple[End, End]]:
-    """The two ends of every road; at a node of `shut` each road has an end of its own."""
-    return [((r.start, i if r.start in shut else -1), (r.end, i if r.end in shut else -1)) for i, r in enumerate(roads)]
+def _end(node: int, road: int = -1) -> End:
+    return (node << OF_A_ROAD) + road + 1
 
 
-def _groups(ends: Sequence[Tuple[End, End]], members: Iterable[int]) -> Joined:
+class _Ends:
+    """The two ends of every road, by its index; at a node of `shut` each road has an end of its own. In 16 bytes a road, for the roads of a country."""
+
+    def __init__(self, roads: Iterable[Road], shut: AbstractSet[int]):
+        self.start, self.end = array("q"), array("q")
+        for i, r in enumerate(roads):
+            self.start.append(_end(r.start, i if r.start in shut else -1))
+            self.end.append(_end(r.end, i if r.end in shut else -1))
+
+    def __getitem__(self, i: int) -> Tuple[End, End]:
+        return self.start[i], self.end[i]
+
+
+def _groups(ends: _Ends, members: Iterable[int]) -> Joined:
     net = Joined()
     for i in members:
         net.join(*ends[i])
@@ -179,7 +193,7 @@ def judge_barriers(roads: Sequence[Road], barriers: Mapping[int, Tuple[LonLat, T
     """
     verdicts = {n: verdict(tags) for n, (_, tags, _) in barriers.items()}
     shut = {n for n, v in verdicts.items() if v != OPEN}
-    ends = _ends(roads, shut)
+    ends = _Ends(roads, shut)
     sides: Dict[int, List[int]] = defaultdict(list)
     for i, r in enumerate(roads):
         if r.on_map:
@@ -200,10 +214,10 @@ def judge_barriers(roads: Sequence[Road], barriers: Mapping[int, Tuple[LonLat, T
             return CLOSED_BLOCKED
         if any(roads[i].restricted for i in here):
             return WAY_IN
-        if len({net.top((n, i)) for i in here}) == 1:
+        if len({net.top(_end(n, i)) for i in here}) == 1:
             return CLOSED_THROUGH
         for i in here[1:]:
-            net.join((n, here[0]), (n, i))
+            net.join(_end(n, here[0]), _end(n, i))
         return WAY_IN
 
     order = sorted(barriers, key=lambda n: ((OPEN, BLOCKED, GATE, PRIVATE).index(verdicts[n]), n))
@@ -231,8 +245,8 @@ def find_connectors(roads: Sequence[Road], blocked: AbstractSet[int], length: Ca
                     avoid: Collection[int] = ()) -> Set[int]:
     """The unnamed service roads of the shortest way from every separate group of streets towards the largest group. No way leads
     through a node of `blocked` or over an OSM way of `avoid`. One-way directions are not looked at. `length` gives the metres of a road."""
-    ends = _ends(roads, blocked)
-    streets = [i for i, r in enumerate(roads) if r.on_map]
+    ends = _Ends(roads, blocked)
+    streets = array("q", (i for i, r in enumerate(roads) if r.on_map))
     if not streets:
         return set()
     net = _groups(ends, streets)
@@ -323,9 +337,10 @@ def find_slips(roads: Sequence[Road]) -> Dict[int, Slip]:
     """What the slip roads of motorways and trunk roads are for, by index."""
     leaving: Dict[int, List[int]] = defaultdict(list)
     arriving: Dict[int, List[int]] = defaultdict(list)
+    asked = {n for r in roads if r.highway.endswith("_link") for n in (r.start, r.end)}            # a chain goes over links only
     for i, r in enumerate(roads):
-        if r.on_map:
-            for n in {r.start, r.end}:
+        if r.on_map and (r.start in asked or r.end in asked):
+            for n in {r.start, r.end} & asked:
                 if r.leaves(n):
                     leaving[n].append(i)
                 if r.arrives(n):
@@ -367,20 +382,21 @@ def find_restricted(roads: Sequence[Road], tags_of_way: Mapping[int, Tags], verd
     """The private streets of the map, and what is reached only over them or through gates.
     `verdicts` has the barrier nodes that are not OPEN. An area behind a gate that has a main road in it is left alone;
     a tertiary road that is a local street (`mark_minor`) is none."""
-    mapped = [i for i, r in enumerate(roads) if r.on_map]
+    mapped = array("q", (i for i, r in enumerate(roads) if r.on_map))
     marked = {i for i in mapped if restricted_way(tags_of_way[roads[i].way])}
-    free = [i for i in mapped if i not in marked]
+    free = array("q", (i for i in mapped if i not in marked))
     if free:
-        ends = _ends(roads, set(verdicts))
+        ends = _Ends(roads, set(verdicts))
         net = _groups(ends, free)
-        part = {i: net.top(ends[i][0]) for i in free}
-        size = Counter(part.values())
+        part = array("q", (net.top(ends[i][0]) for i in free))        # of each of `free`
+        del net
+        size = Counter(part)
         main = min(size, key=lambda t: (-size[t], t))
-        ends = _ends(roads, {n for n, v in verdicts.items() if v == BLOCKED})
+        with_main_road = {t for i, t in zip(free, part) if not roads[i].local}
+        ends = _Ends(roads, {n for n, v in verdicts.items() if v == BLOCKED})
         whole = _groups(ends, mapped)
-        centre = whole.top(ends[next(i for i in free if part[i] == main)][0])
-        with_main_road = {part[i] for i in free if not roads[i].local}
-        marked |= {i for i in free if part[i] != main and part[i] not in with_main_road and whole.top(ends[i][0]) == centre}
+        centre = whole.top(ends[next(i for i, t in zip(free, part) if t == main)][0])
+        marked |= {i for i, t in zip(free, part) if t != main and t not in with_main_road and whole.top(ends[i][0]) == centre}
     return marked
 
 

@@ -44,7 +44,7 @@ from typing import AbstractSet, Callable, Collection, Dict, Iterable, List, Mapp
 from carin.parser.iso import to_carin, to_wgs84
 from carin.serializer.poi import Poi
 
-from .graph import LonLat, Plane, Road, Tags
+from .graph import LonLat, Plane, Points, Road, Tags
 from .numbers import XY, nearest_on, spelling
 from .places import ROUNDING, Outline, PlacePoint, join_rings, signed_area
 from .streets import MAIN_CLASS, OFF_MAIN, attributes, disc_text
@@ -309,11 +309,12 @@ class PoiObject(NamedTuple):
 
 class _Shape:
     """An object in metres."""
+    __slots__ = ("osm", "tags", "at", "lines", "rings", "_outlines", "box", "size")
 
     def __init__(self, o: PoiObject, plane: Plane):
         self.osm, self.tags, self.at = o.osm, o.tags, plane(o.position)
-        self.lines: List[Tuple[List[XY], Sequence[int]]] = [([plane(p) for p in points], nodes) for points, nodes in o.outlines]
-        self.rings = join_rings(points for points, _ in self.lines)[0]
+        self.lines: List[Tuple[Points, Sequence[int]]] = [(Points(map(plane, points)), nodes) for points, nodes in o.outlines]
+        self.rings = [Points(ring) for ring in join_rings(points for points, _ in self.lines)[0]]
         self._outlines: Optional[List[Outline]] = None
         xs, ys = zip(*(p for points, _ in self.lines for p in points)) if self.lines else ((self.at[0],), (self.at[1],))
         self.box = min(xs), min(ys), max(xs), max(ys)
@@ -339,14 +340,20 @@ class _Shape:
 class _Squares:
     """Things by the squares of a grid that they touch."""
     SIDE = 100.0                                                      # metres
+    WIDE = 1000                                                       # squares: what touches more, such as a national park, has a list of its own
 
     def __init__(self) -> None:
         self.at: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        self.wide: List[Tuple[int, int, int, int, int]] = []          # thing, and its first and last column and row
 
     def _of(self, x0: float, y0: float, x1: float, y1: float) -> Iterable[Tuple[int, int]]:
         return ((x, y) for x in range(int(x0 // self.SIDE), int(x1 // self.SIDE) + 1) for y in range(int(y0 // self.SIDE), int(y1 // self.SIDE) + 1))
 
     def add_box(self, thing: int, box: Tuple[float, float, float, float]) -> None:
+        x0, y0, x1, y1 = (int(v // self.SIDE) for v in box)
+        if (x1 - x0 + 1) * (y1 - y0 + 1) > self.WIDE:
+            self.wide.append((thing, x0, y0, x1, y1))
+            return
         for square in self._of(*box):
             there = self.at[square]
             if not there or there[-1] != thing:
@@ -361,7 +368,11 @@ class _Squares:
         return self.within((p[0] - reach, p[1] - reach, p[0] + reach, p[1] + reach))
 
     def within(self, box: Tuple[float, float, float, float]) -> List[int]:
-        return sorted(set().union(*(self.at.get(square, ()) for square in self._of(*box))))
+        found = set().union(*(self.at.get(square, ()) for square in self._of(*box)))
+        if self.wide:
+            west, south, east, north = (int(v // self.SIDE) for v in box)
+            found.update(thing for thing, x0, y0, x1, y1 in self.wide if x0 <= east and west <= x1 and y0 <= north and south <= y1)
+        return sorted(found)
 
 
 # ------------------------------------------------------------------ streets
@@ -374,7 +385,8 @@ class _Place(NamedTuple):
 
 
 class _Streets:
-    """The pieces of road on the map, and where all other roads (drives, the ways of a car park) come out on them."""
+    """The pieces of road on the map, and where all other roads (drives, the ways of a car park) come out on them. light.py has the same for a country, which
+    it makes in another way: `__init__` there has to follow what is here."""
 
     def __init__(self, roads: Sequence[Road], ways: Mapping[int, Sequence[int]], at: Mapping[int, LonLat], plane: Plane):
         """`roads` in the order in which `graph.split_ways` makes them; `ways`: nodes of every way with a road, by way."""
@@ -619,14 +631,16 @@ def _of_brand(tags: Tags, brand: str) -> bool:
 
 
 def find_pois(objects: Iterable[PoiObject], roads: Sequence[Road], ways: Mapping[int, Sequence[int]], at: Mapping[int, LonLat],
-              main_doors: Collection[int], places: Iterable[PlacePoint], table: PoiTable, plane: Plane) -> PoisFound:
+              main_doors: Collection[int], places: Iterable[PlacePoint], table: PoiTable, plane: Plane, streets: Optional[_Streets] = None,
+              shelf: Callable[[], Iterable[_Shape]] = list) -> PoisFound:
     """The POIs among `objects`.
 
     `roads` are all pieces of the graph in its order, `ways` the nodes of every road of the extract, drives too, `at` the positions of
-    the nodes, and `main_doors` the nodes tagged entrance=main."""
+    the nodes, and `main_doors` the nodes tagged entrance=main. Who has made the `streets` of them already gives these, and `ways` and `at` are not looked at.
+    The objects of a category wait on a `shelf`, something with `append`."""
     left_out: List[Tuple[int, str, str]] = []
     notes: Counter = Counter()
-    shapes: Dict[int, List[_Shape]] = defaultdict(list)
+    shapes: Dict[int, Iterable[_Shape]] = defaultdict(shelf)
     category = {c.code: c for c in table.categories}
     for o in objects:
         if o.osm[0] == "r" and o.tags.get("type") not in GROUNDS:     # a route is no place: "Watling Street" is historic
@@ -640,11 +654,11 @@ def find_pois(objects: Iterable[PoiObject], roads: Sequence[Road], ways: Mapping
             if not least or (shape.lines and shape.size >= least):
                 shapes[code].append(shape)
 
-    streets = _Streets(roads, ways, at, plane)
+    streets = streets or _Streets(roads, ways, at, plane)
     pois: List[Poi] = []
     twice: List[Tuple[int, str, str]] = []
-    for code, found in sorted(shapes.items()):
-        c = category[code]
+    for code in sorted(shapes):
+        c, found = category[code], list(shapes.pop(code))
         if c.only_brand:
             left_out += [(code, o.osm, f"not of the brand {c.only_brand}") for o in found if not _of_brand(o.tags, c.only_brand)]
             found = [o for o in found if _of_brand(o.tags, c.only_brand)]
@@ -682,12 +696,15 @@ def town_centres(places: Iterable[PlacePoint], roads: Sequence[Road], pois: Sequ
 
     The road is chosen like the destination "town without a street" (`streets.centre_street`): a named one listed under the place, a
     main road rather than another one that is a little nearer, and a pedestrian street only where there is nothing else."""
-    of_place: Dict[str, List[int]] = defaultdict(list)
+    of_place: Dict[str, array] = defaultdict(lambda: array("q"))
+    wanted = [p for p in places if p.kind in rule.places and poi_text(p.name)]
+    names, called = {disc_text(p.name) for p in wanted} - {""}, {}
     for i, r in enumerate(roads):
         if r.on_map and r.filed:
-            for name in {disc_text(r.filed.town), disc_text(r.filed.district)} - {""}:
+            if r.filed not in called:
+                called[r.filed] = names & {disc_text(r.filed.town), disc_text(r.filed.district)}
+            for name in called[r.filed]:
                 of_place[name].append(i)
-    lines: Dict[int, List[XY]] = {}
 
     lively = _Squares()
     spots = [plane(to_wgs84(p.x, p.y)) for p in pois if p.category in rule.counted]
@@ -695,19 +712,17 @@ def town_centres(places: Iterable[PlacePoint], roads: Sequence[Road], pois: Sequ
         lively.add_box(k, (x, y, x, y))
     rings: List[Tuple[Poi, XY]] = []
     left_out = []
-    wanted = [p for p in places if p.kind in rule.places and poi_text(p.name)]
     for place in sorted(wanted, key=lambda p: (rule.places.index(p.kind), -p.population, p.osm)):
         middle, best = plane(place.position), None
         for i in of_place.get(disc_text(place.name), ()):
             r = roads[i]
-            line = lines.setdefault(i, [plane(p) for p in r.points])
-            away, along, _ = nearest_on(middle, line)
+            away, along, _ = nearest_on(middle, [plane(p) for p in r.points])
             rank = r.on_foot, not r.name, away + OFF_MAIN * (attributes(r).road_class > MAIN_CLASS), i, away, along
             best = min(best, rank) if best else rank
         if best is None or best[4] > CENTRE_REACH:                    # the places come from a larger area than the roads
             continue
         *_, nearest, _, along = best
-        spot = _point_on(lines[nearest], along)
+        spot = _point_on([plane(p) for p in roads[nearest].points], along)
         if sum(math.dist(spot, spots[k]) < rule.within for k in lively.near(spot, rule.within + 1)) < rule.least:
             left_out.append((rule.code, place.osm, "fewer shops and the like around it than a town centre has"))
         elif any(math.dist(spot, p) < rule.apart for _, p in rings):

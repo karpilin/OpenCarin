@@ -13,6 +13,9 @@ soon as its size is known:
     db.append_layer(AREA_LAYERS[0x16], root, [(box, block), ...])        # tiles that are ready: append them, then add_layer
     carindb = db.build()                    # writes 0x07 and the BLOCK_MAP of 0x12
 
+`fill` hands each finished block to a sink and keeps none. By default that is a `Placed` in memory, whose bytes `build` returns. A map that is too large for that gives
+another one, over a file (`Placed`, `InARow`), and ends with `finish` instead of `build`.
+
 The menus of the points of interest offer the categories that section 0 of 0x07 lists. `Database(constants, categories)` lists those
 that the map has; without `categories` the list is the donor's.
 
@@ -28,10 +31,12 @@ those of all 12 records.
 """
 from __future__ import annotations
 
+import io
 import re
 import struct
+from array import array
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import BinaryIO, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Set, Tuple, Union
 
 from carin.parser.iso import CarinVolume, to_carin
 from carin.parser.spatial import (DIR_OFFSET, DIR_RECORD_SIZE, DIR_RECORDS, SpatialIndex, TYPE_CELL, TYPE_DIRECTORY,
@@ -196,14 +201,43 @@ def sealed(block_id: int, block_type: int, data: bytes) -> bytes:
     return (struct.pack(">I", block_id) + data[4:]).ljust(size, b"\0")
 
 
+class Placed:
+    """A sink that puts every block where it is on the disc. `file` can be on a disk or in memory; `/carindb` begins at byte `at` of it."""
+
+    def __init__(self, file: BinaryIO, at: int = 0):
+        self.file, self.at = file, at
+
+    def put(self, block_id: int, block_type: int, data: bytes) -> None:
+        """`data` are whole sectors."""
+        self.file.seek(self.at + (block_id >> 8) * SECTOR)
+        self.file.write(data)
+
+
+class InARow:
+    """A sink that writes the blocks one behind the other as they come, for who puts them at their places later. `ids` and `types` say which they are."""
+
+    def __init__(self, file: BinaryIO):
+        self.file, self.ids, self.types = file, array("I"), array("H")
+
+    def put(self, block_id: int, block_type: int, data: bytes) -> None:
+        self.ids.append(block_id)
+        self.types.append(block_type)
+        self.file.write(data)
+
+
+Sink = Union[Placed, InARow]
+
+
 class Database:
-    def __init__(self, constants: DonorConstants, categories: Optional[Iterable[int]] = None):
-        """`categories` are those of the points of interest on the map; without points, None."""
+    def __init__(self, constants: DonorConstants, categories: Optional[Iterable[int]] = None, sink: Optional[Sink] = None):
+        """`categories` are those of the points of interest on the map; without points, None. `sink` gets the finished blocks; None: they stay in memory, for `build`."""
         self.constants = constants
+        self.sink: Sink = Placed(io.BytesIO()) if sink is None else sink
         self._categories = None if categories is None else sorted(set(categories))
         self._category_list()                                 # refuses categories that the donor does not have
         self._types: Dict[int, int] = {}                      # BLOCK_ID -> type, in disc order
-        self._data: Dict[int, bytes] = {}                     # BLOCK_ID -> whole sectors
+        self._filled: Set[int] = set()                        # BLOCK_IDs
+        self._letters = b""                                   # the block 0x0B, of which 0x12 repeats some
         self._layers: Dict[int, Tuple[int, int, Tuple[int, int, int]]] = {}      # 0x07 index -> 0x08 id, tile type, root
         self._next = 0
         for block_type in FRONT_IDS:
@@ -238,7 +272,11 @@ class Database:
 
     def fill(self, block_id: int, data: bytes) -> None:
         """Set the bytes of a reserved block, as `sealed` makes them."""
-        self._data[block_id] = sealed(block_id, self._types[block_id], data)
+        data = sealed(block_id, self._types[block_id], data)
+        if block_id == FRONT_IDS[LETTERS]:
+            self._letters = data
+        self._filled.add(block_id)
+        self.sink.put(block_id, self._types[block_id], data)
 
     def append(self, data: bytes) -> int:
         """Place a finished block in the next free sectors; its BLOCK_ID field is set."""
@@ -265,7 +303,7 @@ class Database:
         self._layers[index] = (grid, block_type, root)
         return grid
 
-    def append_layer(self, index: int, root: Tuple[int, int, int], tiles: Sequence[Tuple[Box, bytes]]) -> Dict[int, Box]:
+    def append_layer(self, index: int, root: Tuple[int, int, int], tiles: Iterable[Tuple[Box, bytes]]) -> Dict[int, Box]:
         """Append finished tiles, given with their boxes, and the blocks that lead to them; -> {BLOCK_ID: box}."""
         boxes = {self.append(data): box for box, data in tiles}
         self.add_layer(index, root, boxes)
@@ -291,13 +329,17 @@ class Database:
         out = bytearray(self.constants.superblock)
         at, count = struct.unpack_from(">HH", out, BLOCK_MAP_DESC)
         for where in LETTERS_AT:
-            struct.pack_into(">I4s", out, where, FRONT_IDS[LETTERS], self._data[FRONT_IDS[LETTERS]][8:12])
+            struct.pack_into(">I4s", out, where, FRONT_IDS[LETTERS], self._letters[8:12])
         grids = {block_type: grid for grid, block_type, _ in self._layers.values()}
+        first: Dict[int, int] = {}
+        last: Dict[int, int] = {}
+        for block_id, block_type in self._types.items():              # the ids go up
+            first.setdefault(block_type, block_id)
+            last[block_type] = block_id
         mapped = set()
         for entry in range(at, at + BLOCK_MAP_ENTRY * count, BLOCK_MAP_ENTRY):
             block_type = struct.unpack_from(">H", out, entry)[0]
-            ids = [i for i, t in self._types.items() if t == block_type]
-            struct.pack_into(">III", out, entry + 4, grids.get(block_type, 0), min(ids, default=0), max(ids, default=0))
+            struct.pack_into(">III", out, entry + 4, grids.get(block_type, 0), first.get(block_type, 0), last.get(block_type, 0))
             mapped.add(block_type)
         missing = set(self._types.values()) - mapped - set(UNMAPPED)
         if missing:
@@ -308,18 +350,18 @@ class Database:
         """Write the start blocks, once all blocks are reserved and all layers are there. For this nothing else has to be filled."""
         self.fill(FRONT_IDS[TYPE_DIRECTORY], self._directory())
         for block_type in (BUILD_INFO, LETTERS, COUNTRIES):
-            if FRONT_IDS[block_type] not in self._data:
+            if FRONT_IDS[block_type] not in self._filled:
                 self.fill(FRONT_IDS[block_type], struct.pack(">IHBB", 0, block_type, 0, 0))
         self.fill(FRONT_IDS[SUPERBLOCK], self._superblock())
 
-    def blocks(self) -> Iterator[Tuple[int, int, Optional[bytes]]]:
-        """(BLOCK_ID, type, bytes) of every block in the order of the disc; None for one that is not filled."""
-        return ((block_id, block_type, self._data.get(block_id)) for block_id, block_type in self._types.items())
+    def blocks(self) -> Iterator[Tuple[int, int, bool]]:
+        """(BLOCK_ID, type, whether it is filled) of every block in the order of the disc."""
+        return ((block_id, block_type, block_id in self._filled) for block_id, block_type in self._types.items())
 
     def build(self) -> bytes:
-        """The bytes of `/carindb`."""
+        """The bytes of `/carindb`, of a database without a sink of its own."""
         self.finish()
-        empty = [i for i in self._types if i not in self._data]
+        empty = [i for i in self._types if i not in self._filled]
         if empty:
             raise ValueError(f"block {empty[0]:#x} (type {self._types[empty[0]]:#04x}) was reserved but not filled")
-        return b"".join(self._data[i] for i in self._types)
+        return self.sink.file.getvalue()

@@ -17,9 +17,9 @@ from carin.parser.cf1.tile00 import TileError
 from carin.parser.geometry import road_segments
 from carin.parser.iso import CarinVolume, IsoImage, to_carin
 from carin.parser.spatial import SpatialIndex
-from carin.serializer.database import (AREA_LAYERS, FRONT_IDS, SECTOR, NO_LEVEL, CountryRecord, Database, DonorConstants,
+from carin.serializer.database import (AREA_LAYERS, FRONT_IDS, SECTOR, NO_LEVEL, CountryRecord, Database, DonorConstants, InARow, Placed,
                                        bibliography_with_id, build_cell, read_constants)
-from carin.serializer.iso9660 import build_iso
+from carin.serializer.iso9660 import build_iso, layout_of
 from carin.serializer.numbers import NO_NUMBER
 from carin.serializer.search import NO_NUMBERS, Street, Town
 from carin.serializer.scale_layer import BUILT_UP, RAILWAY, Area, Line, build_scale_layer
@@ -71,6 +71,9 @@ def disc(tmp_path, built, constants):
 def test_iso_fields(tmp_path):
     data = build_iso([("BIBLIOGR", b"b" * 10), ("COPYRIGH", b""), ("CARINDB", b"d" * 5000), ("ABSTRACT", b"a")], "NAV_DB_X")
     assert len(data) == 302 * 2048
+    layout = layout_of([("BIBLIOGR", 10), ("COPYRIGH", 0), ("CARINDB", 5000), ("ABSTRACT", 1)], "NAV_DB_X")
+    first, *_ = starts = [at // 2048 for at in layout.starts]
+    assert layout.head == data[:first * 2048] and layout.size == len(data) and starts == [first, first + 1, first + 1, first + 4] and data[layout.starts[2]:][:5000] == b"d" * 5000
     pvd = data[16 * 2048:17 * 2048]
     assert pvd[:8] == b"\1CD001\1\0" and pvd[40:72] == b"NAV_DB_X".ljust(32) and pvd[190:318] == b"CARIN".ljust(128)
     for at, value, size in ((80, 302, 4), (120, 1, 2), (124, 1, 2), (128, 2048, 2), (132, 10, 4)):
@@ -262,6 +265,32 @@ def test_blocks_can_be_placed_before_the_tiles(constants):
     assert struct.unpack_from(">3I", data, entry + 4) == (0, early, early)
 
 
+def test_a_sink_in_memory_and_one_in_a_file(constants, tmp_path):
+    """The blocks are put where they belong, wherever in a file /carindb begins; `InARow` has the same ones in the order in which they were filled."""
+    def fill(sink=None):
+        db = Database(constants, sink=sink)
+        late, early = db.reserve(0x0D, 5000), db.append(struct.pack(">IHBB", 0, 0x0C, 0, 0) + b"x")
+        assert [filled for block_id, _, filled in db.blocks() if block_id in (late, early)] == [False, True]
+        db.fill(late, struct.pack(">IHBB", 0, 0x0D, 0, 0) + b"y" * 4000)
+        return db
+    whole = fill().build()
+    with open(tmp_path / "placed", "w+b") as file:
+        db = fill(Placed(file, 3 * SECTOR))
+        db.finish()
+        assert all(filled for _, _, filled in db.blocks())
+    assert (tmp_path / "placed").read_bytes() == bytes(3 * SECTOR) + whole
+    with open(tmp_path / "row", "wb") as file:
+        sink = InARow(file)
+        fill(sink).finish()
+    row, at = (tmp_path / "row").read_bytes(), 0
+    assert dict(zip(sink.ids, sink.types)) == blocks(whole) and len(sink.ids) == len(set(sink.ids)) and sink.ids[0] > sink.ids[1]
+    for block_id in sink.ids:
+        size = (block_id & 0xFF) * SECTOR
+        assert row[at:at + size] == whole[(block_id >> 8) * SECTOR:][:size]
+        at += size
+    assert at == len(row) == len(whole)
+
+
 def test_database_refuses_mistakes(constants):
     db = Database(constants)
     with pytest.raises(ValueError, match="reserved for type"):
@@ -284,6 +313,7 @@ def test_cd_id():
         with pytest.raises(ValueError):
             bibliography_with_id(BIBLIOGRAPHY, bad)
     assert default_cd_id(b"a") != default_cd_id(b"b") and 90_000 <= default_cd_id(b"a") <= 99_999
+    assert default_cd_id(iter([b"some", b"", b" bytes"])) == default_cd_id(b"some bytes")
 
 
 def test_map_without_main_roads_has_no_scale_layer(constants):

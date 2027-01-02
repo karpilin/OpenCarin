@@ -31,6 +31,9 @@ With points of interest (`carin.serializer.poi.PoiLists`) a town names its categ
 section 5; a country names its categories in section 3 of 0x0A. The brands of a category go up to the first one of the next
 record, so section 3 has a closing record that is not counted, in 0x0A too, as on the GB CD 21462.
 
+A country has millions of these records, so nothing here keeps a list of them: `SearchChain` asks the mappings that it is given for one town at a time, twice, once for the sizes
+and once to write, and keeps how many records each block has. The mappings can work out a town when it is asked for.
+
 Not written: names with the words in another order ("road walden", flag 0x1000 on the CDs), alternative names.
 
 The record layouts were cross-checked with OpenLion's `carin_search.py` (https://github.com/hyprninja/OpenLion, MIT); no code
@@ -40,9 +43,10 @@ from __future__ import annotations
 
 import struct
 import unicodedata
+from array import array
 from functools import lru_cache
-from itertools import groupby
-from typing import TYPE_CHECKING, Callable, Dict, Hashable, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple, TypeVar
+from itertools import groupby, islice
+from typing import TYPE_CHECKING, Callable, Dict, Hashable, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, TypeVar
 
 from carin.serializer.database import COUNTRIES, FRONT_IDS, LETTERS, SECTOR, CountryRecord, Database
 from carin.serializer.numbers import NO_NUMBER, Range
@@ -103,59 +107,76 @@ def _letters(chars: Sequence[str]) -> List[str]:
 def letter_tree(items: Sequence[Item]) -> Tree:
     """The letter tree over the records of one list in `sort_key` order. List 0 is the root."""
     lists: Tree = []
-
-    def split(group: Sequence[Item], depth: int) -> int:
-        at = len(lists)
-        lists.append([])
-        letter = lambda item: item.name[depth] if depth < len(item.name) else END
-        for _, part in groupby(group, key=lambda item: _plain(letter(item))):
-            part = list(part)
-            first, last = part[0], part[-1]
-            if first.block == last.block:
-                to = (True, first.block, first.index, len(part))
-            elif all(len(item.name) <= depth for item in part):
-                raise ValueError(f"the records named {first.name!r} are in two blocks, and no letter can tell them apart")
-            else:
-                below = split(part, depth + 1)
-                to = (False, below, 0, len(lists[below]))
-            lists[at] += [TreeEntry(c, *to) for c in _letters([letter(item) for item in part])]
-        return at
-
-    split(items, 0)
+    _split(lists, items, 0)
     return lists
 
 
-class TreeBlocks:
-    """The lists of any number of letter trees in blocks of one type, 0x0B, 0x0D or 0x0F."""
+def _split(lists: Tree, group: Sequence[Item], depth: int) -> int:
+    """Adds the list for a group whose names agree before the letter at `depth`, and those below it, and returns its number."""
+    at = len(lists)
+    lists.append([])
+    letter = lambda item: item.name[depth] if depth < len(item.name) else END
+    for _, part in groupby(group, key=lambda item: _plain(letter(item))):
+        part = list(part)
+        first, last = part[0], part[-1]
+        if first.block == last.block:
+            to = (True, first.block, first.index, len(part))
+        elif all(len(item.name) <= depth for item in part):
+            raise ValueError(f"the records named {first.name!r} are in two blocks, and no letter can tell them apart")
+        else:
+            below = _split(lists, part, depth + 1)
+            to = (False, below, 0, len(lists[below]))
+        lists[at] += [TreeEntry(c, *to) for c in _letters([letter(item) for item in part])]
+    return at
 
-    def __init__(self, block_type: int, trees: Sequence[Tree]):
-        self.block_type, self.trees = block_type, trees
-        self.blocks: List[List[Tuple[int, TreeEntry]]] = []            # (tree, entry) in block order
-        self.place: Dict[Tuple[int, int], Tuple[int, int]] = {}        # (tree, list) -> block number, number of its first entry
+
+class TreeBlocks:
+    """The lists of any number of letter trees in blocks of one type, 0x0B, 0x0D or 0x0F. A country has a tree for every town and for every category of points of
+    interest in it, so they are kept packed."""
+
+    _ENTRY = struct.Struct("=IBBII")                                   # a TreeEntry; its target is the number among the lists of all trees
+
+    def __init__(self, block_type: int, trees: Iterable[Tree] = ()):
+        self.block_type = block_type
+        self.counts = array("I")                                       # entries of each block
         self.ids: List[int] = []                                       # BLOCK_IDs, set before `at` and `fill`
-        room = (MAX_BLOCK - TREE_HEADER) // TREE
-        for t, lists in enumerate(trees):
-            for i, entries in enumerate(lists):
-                if not self.blocks or len(self.blocks[-1]) + len(entries) > room:
-                    self.blocks.append([])
-                self.place[t, i] = len(self.blocks) - 1, len(self.blocks[-1])
-                self.blocks[-1] += [(t, e) for e in entries]
+        self._roots = array("I")                                       # of each tree: the number of its list 0 among those of all trees
+        self._lists = array("I")                                       # of each list: block number, number of its first entry, number of entries
+        self._entries = bytearray()
+        for tree in trees:
+            self.add(tree)
+
+    def add(self, tree: Tree) -> None:
+        """One more tree, behind the others."""
+        room, root = (MAX_BLOCK - TREE_HEADER) // TREE, len(self._lists) // 3
+        self._roots.append(root)
+        for entries in tree:
+            if not self.counts or self.counts[-1] + len(entries) > room:
+                self.counts.append(0)
+            self._lists.extend((len(self.counts) - 1, self.counts[-1], len(entries)))
+            self.counts[-1] += len(entries)
+            for e in entries:
+                self._entries += self._ENTRY.pack(e.target if e.leaf else root + e.target, e.letter.encode("latin-1")[0], e.leaf, e.first, e.count)
 
     def reserve(self, db: Database) -> None:
-        self.ids = [db.reserve(self.block_type, TREE_HEADER + TREE * len(entries)) for entries in self.blocks]
+        self.ids = [db.reserve(self.block_type, TREE_HEADER + TREE * count) for count in self.counts]
 
     def at(self, tree: int, number: int = 0) -> Tuple[int, int, int]:
         """BLOCK_ID, offset and count of a list of a tree; list 0 is the root."""
-        block, first = self.place[tree, number]
-        return self.ids[block], TREE_HEADER + TREE * first, len(self.trees[tree][number])
+        return self._at(self._roots[tree] + number)
+
+    def _at(self, number: int) -> Tuple[int, int, int]:
+        block, first, count = self._lists[3 * number:3 * number + 3]
+        return self.ids[block], TREE_HEADER + TREE * first, count
 
     def fill(self, db: Database, targets: Sequence[int]) -> None:
         """`targets` are the BLOCK_IDs of the blocks with the names."""
-        for block_id, entries in zip(self.ids, self.blocks):
-            out = bytearray(struct.pack(">IHBBHH", 0, self.block_type, 0, 0, TREE_HEADER, len(entries)))
-            for tree, e in entries:
-                block, offset = (targets[e.target], HEADER + NAME * e.first) if e.leaf else self.at(tree, e.target)[:2]
-                out += struct.pack(">IBBHHH", block, e.letter.encode("latin-1")[0], e.leaf, offset, e.count, 0)
+        entries = self._ENTRY.iter_unpack(self._entries)
+        for block_id, number in zip(self.ids, self.counts):
+            out = bytearray(struct.pack(">IHBBHH", 0, self.block_type, 0, 0, TREE_HEADER, number))
+            for target, letter, leaf, first, count in islice(entries, number):
+                block, offset = (targets[target], HEADER + NAME * first) if leaf else self._at(target)[:2]
+                out += struct.pack(">IBBHHH", block, letter, leaf, offset, count, 0)
             db.fill(block_id, bytes(out))
 
 
@@ -242,6 +263,39 @@ def spread(groups: Iterable[Sequence], size: Callable[[Sequence], int]) -> List[
             used = own
         blocks[-1] += group
     return blocks
+
+
+class Spread:
+    """Blocks of at most MAX_BLOCK bytes that are filled with groups of records, as by `spread`, for who does not keep the records: what it has are the number of
+    records and the size of each block."""
+
+    def __init__(self):
+        self.counts, self.sizes = array("I"), array("I")
+        self._records, self._texts, self._names = 0, 0, set()          # of the last block: bytes of its records and of its names, and these
+
+    def add(self, count: int, records: int, names: Iterable[str]) -> Tuple[int, int]:
+        """Number of the block, and number in it of the first record, of a group of `count` records that have `records` bytes and these names. A group is never split."""
+        names = {name for name in names if name}
+        new = names - self._names
+        size = self._size(records, new)
+        if not self.counts or size > MAX_BLOCK:
+            self.counts.append(0)
+            self.sizes.append(0)
+            self._records, self._texts, self._names, new = 0, 0, set(), names
+            size = self._size(records, new)
+            if size > MAX_BLOCK:
+                raise ValueError(f"the records with {min(names)!r} do not fit into a block of {MAX_BLOCK} bytes")
+        first = self.counts[-1]
+        self.counts[-1] += count
+        self.sizes[-1] = size
+        self._records += records
+        self._texts += sum(len(_text(name)) for name in new)
+        self._names |= new
+        return len(self.counts) - 1, first
+
+    def _size(self, records: int, new: Set[str]) -> int:
+        """Of the last block with so many bytes of records and these names more."""
+        return _size(self._records + records, new) + self._texts
 
 
 def _head(block_type: int, names: int, records_at: int, links_at: int, links: int, after: int, before: int) -> bytes:
@@ -353,10 +407,11 @@ def _refuse_unfiled(pois: PoiLists, lists: Mapping[Town, Mapping[Street, int]]) 
     lost = [town for town in pois.towns if town not in lists]
     if lost:
         raise ValueError(f"there are points of interest in {', '.join(filter(None, lost[0]))!r}, which is in no list of towns")
-    names = {town: {street.name for street in lists[town]} for town in pois.towns}
-    for p in pois.pois:
-        if p.street and p.street not in names[Town(p.town, p.region)]:
-            raise ValueError(f"point of interest {p.number} ({p.name!r}) is in {p.street!r}, which is not in the list of {p.town!r}")
+    for town in pois.towns:
+        names = {"", *(street.name for street in lists[town])}
+        for p in pois.in_town(town):
+            if p.street not in names and town == (p.town, p.region):
+                raise ValueError(f"point of interest {p.number} ({p.name!r}) is in {p.street!r}, which is not in the list of {p.town!r}")
 
 
 class SearchChain:
@@ -368,37 +423,46 @@ class SearchChain:
         `pois` are filed under these towns and streets."""
         if not lists:
             raise ValueError("a country needs a town")
-        self.pois = pois
+        self.pois, self._lists = pois, lists
         if pois is not None:
             _refuse_unfiled(pois, lists)
         towns = sorted(lists, key=_by_name)
-        groups = []                                                     # (town, street, links), one stream over all towns
+        blocks = Spread()                                               # one stream of streets over all towns
+        self.tree_of: Dict[Town, int] = {}
+        self.street_trees = TreeBlocks(STREET_LETTERS)
         for town in towns:
-            streets = sorted(lists[town].items(), key=lambda e: _by_name(e[0]))
-            for street, links in streets:
-                if not 0 < links <= MAX_LINKS:
-                    raise ValueError(f"{street} of {town} has {links} runs of segments; its record can hold 1 to {MAX_LINKS}")
-            groups += [[(town, *e) for e in group] for _, group in groupby(streets, key=lambda e: sort_key(e[0].name)[0])]
-        blocks = spread(groups, lambda entries: _streets_size([e[1:] for e in entries]))
-        self.streets: List[List[Tuple[Town, Street]]] = [[e[:2] for e in entries] for entries in blocks]
+            items: List[Item] = []
+            for _, group in groupby(self._in_order(town), key=lambda e: sort_key(e[0].name)[0]):
+                same = list(group)
+                block, first = blocks.add(len(same), sum(NAME + STREET + LINK * links for _, links in same), (name for street, _ in same for name in street))
+                items += [Item(street.name, block, i) for i, (street, _) in enumerate(same, first)]
+            if items:
+                self.tree_of[town] = len(self.tree_of)
+                self.street_trees.add(letter_tree(items))
+        self._counts = blocks.counts
         towns_size = lambda some: _towns_size(some, self._points(some))
         self.towns: List[List[Town]] = spread((list(g) for _, g in groupby(towns, key=lambda t: sort_key(t.name)[0])), towns_size)
-
-        items: Dict[Town, List[Item]] = {}
-        for b, entries in enumerate(self.streets):
-            for i, (town, street) in enumerate(entries):
-                items.setdefault(town, []).append(Item(street.name, b, i))
-        self.tree_of = {town: i for i, town in enumerate(items)}
-        self.street_trees = TreeBlocks(STREET_LETTERS, [letter_tree(names) for names in items.values()])
         self.town_tree = TreeBlocks(TOWN_LETTERS, [letter_tree(
             [Item(town.name, b, i) for b, entries in enumerate(self.towns) for i, town in enumerate(entries)])])
 
         self.town_tree.reserve(db)
         self.town_ids = [db.reserve(TOWNS, towns_size(entries)) for entries in self.towns]
         self.street_trees.reserve(db)
-        self.street_ids = [db.reserve(STREETS, _streets_size([e[1:] for e in entries])) for entries in blocks]
+        self.street_ids = [db.reserve(STREETS, size) for size in blocks.sizes]
         if pois is not None:
             pois.reserve(db)
+
+    def _in_order(self, town: Town) -> List[Tuple[Street, int]]:
+        streets = sorted(self._lists[town].items(), key=lambda e: _by_name(e[0]))
+        for street, links in streets:
+            if not 0 < links <= MAX_LINKS:
+                raise ValueError(f"{street} of {town} has {links} runs of segments; its record can hold 1 to {MAX_LINKS}")
+        return streets
+
+    def street_blocks(self) -> Iterator[List[Tuple[Town, Street]]]:
+        """What each block 0x0E has."""
+        entries = ((town, street) for towns in self.towns for town in towns for street, _ in self._in_order(town))
+        return (list(islice(entries, count)) for count in self._counts)
 
     def _points(self, towns: Sequence[Town]) -> Optional[List[List[PointList]]]:
         return None if self.pois is None else [self.pois.of(town) for town in towns]
@@ -420,5 +484,11 @@ class SearchChain:
         for towns, (block_id, after, before) in zip(self.towns, _around(self.town_ids)):
             db.fill(block_id, build_towns([(town, root(town), centres[town]) for town in towns], after, before, self._points(towns)))
         self.street_trees.fill(db, self.street_ids)
-        for streets, (block_id, after, before) in zip(self.streets, _around(self.street_ids)):
-            db.fill(block_id, build_streets([(street, links[town][street]) for town, street in streets], after, before))
+        at, own = None, {}
+        for streets, (block_id, after, before) in zip(self.street_blocks(), _around(self.street_ids)):
+            entries = []
+            for town, street in streets:
+                if town != at:
+                    at, own = town, links[town]
+                entries.append((street, own[street]))
+            db.fill(block_id, build_streets(entries, after, before))

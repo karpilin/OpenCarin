@@ -487,7 +487,7 @@ def test_a_table_that_was_broken_off_is_made_again(small, monkeypatch):
     def stop(*args, **options):
         raise KeyboardInterrupt
     with monkeypatch.context() as m:
-        m.setattr(country, "make_national", stop)
+        m.setattr(country, "_make_table", stop)
         with pytest.raises(KeyboardInterrupt):
             start(work, replace(job, tertiary="numbered"), constants(), TABLE)
     with pytest.raises(ValueError, match="make the job first"):

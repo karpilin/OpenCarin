@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import datetime
 import struct
-from typing import Sequence, Tuple
+from typing import NamedTuple, Sequence, Tuple
 
 SECTOR = 2048
 SYSTEM_AREA = 16                  # sectors before the volume descriptors
@@ -50,9 +50,22 @@ def _path_table(order: str) -> bytes:
     return struct.pack(order + "BBIH", 1, 0, ROOT_LBA, 1) + b"\0\0"
 
 
-def build_iso(files: Sequence[Tuple[str, bytes]], volume_id: str, *, volume_set: str = VOLUME_SET,
-              system_id: str = "CARIN OSM", date: datetime.date = DATE, min_sectors: int = MIN_SECTORS) -> bytes:
-    """An image of 2048-byte sectors with `files` in the root directory, laid down in the order given.
+class Layout(NamedTuple):
+    """An image without the bytes of its files."""
+    head: bytes                       # all that comes before the first file, whole sectors
+    starts: Tuple[int, ...]           # where each file begins, in bytes. Up to the next one, and behind the last, the image is 0
+    size: int                         # of the image, in bytes
+
+
+def build_iso(files: Sequence[Tuple[str, bytes]], volume_id: str, **options) -> bytes:
+    """An image of 2048-byte sectors with `files` in the root directory, laid down in the order given. The names and `options` are those of `layout_of`."""
+    layout = layout_of([(name, len(data)) for name, data in files], volume_id, **options)
+    return b"".join((layout.head, *(_pad(data) for _, data in files))).ljust(layout.size, b"\0")
+
+
+def layout_of(files: Sequence[Tuple[str, int]], volume_id: str, *, volume_set: str = VOLUME_SET,
+              system_id: str = "CARIN OSM", date: datetime.date = DATE, min_sectors: int = MIN_SECTORS) -> Layout:
+    """The image of files with these names and sizes, for who writes them into it one by one.
 
     Names are 1 to 8 characters of A-Z, 0-9 and _, and are written without a version number, as on the BMW CDs. COPYRIGH,
     ABSTRACT and BIBLIOGR are named in the volume descriptor when they are among the files.
@@ -66,11 +79,10 @@ def build_iso(files: Sequence[Tuple[str, bytes]], volume_id: str, *, volume_set:
     if not volume_id.startswith(VOLUME_ID_PREFIX):
         raise ValueError(f"volume id {volume_id!r} does not begin with {VOLUME_ID_PREFIX}: the unit would refuse the disc")
 
-    lba, extents, body = FIRST_FILE_LBA, [], []
-    for name, data in files:
-        extents.append((name.encode("ascii"), lba, len(data)))
-        body.append(_pad(data))
-        lba += len(body[-1]) // SECTOR
+    lba, extents = FIRST_FILE_LBA, []
+    for name, size in files:
+        extents.append((name.encode("ascii"), lba, size))
+        lba += -(-size // SECTOR)
     total = max(lba, min_sectors)
     root = _record(b"\0", ROOT_LBA, SECTOR, date, directory=True)
     directory = root + _record(b"\1", ROOT_LBA, SECTOR, date, directory=True)
@@ -89,4 +101,4 @@ def build_iso(files: Sequence[Tuple[str, bytes]], volume_id: str, *, volume_set:
         stamp, stamp, unset, unset,                              # created, modified, expires, effective
         b"\1\0"))
     head = (bytes(SYSTEM_AREA * SECTOR), pvd, b"\xffCD001\1", _path_table("<"), _path_table(">"), directory)
-    return b"".join(map(_pad, head + tuple(body))).ljust(total * SECTOR, b"\0")
+    return Layout(b"".join(map(_pad, head)), tuple(at * SECTOR for _, at, _ in extents), total * SECTOR)

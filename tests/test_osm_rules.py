@@ -7,7 +7,7 @@ from carin.osm.extract import read_extract
 from carin.osm.graph import Plane, build_graph, split_ways
 from carin.osm.rules import (BLOCKED, DESTINATION, FREE, GATE, NUMBERED, OPEN, PERMIT, PRIVATE, SHUT, TERTIARY_RULES, Slip, car_access, find_connectors,
                              find_minor, find_restricted, find_slips, for_cars, mark_connectors, mark_minor, mark_restricted, mark_slips, restriction_word,
-                             verdict, with_marks, with_slips)
+                             verdict, with_marks, with_slips, _end)
 from carin.osm.streets import attributes
 from tests.test_osm_extract import CROSS, node, piece, rel, way
 
@@ -278,6 +278,12 @@ def test_a_private_service_road_is_a_connector_only_where_nothing_else_joins_a_s
     assert {r.way for r in data.graph.roads if r.connector} == {15} and restricted(data) == []
     assert data.graph == read_extract(CROSS + street + around).graph          # the private one splits no other road
     assert not any(r.connector for r in read_extract(CROSS + street + [way(13, [2, 6], highway="service", service="driveway")]).graph.roads)
+
+
+def test_the_ends_of_roads_at_gates_are_apart_on_a_large_map():
+    """Of 60 million roads, at ids as large as there are. An array of 64 bits holds them."""
+    found = [_end(node, road) for node in (13_000_000_000, 13_000_000_001) for road in (-1, 0, 60_000_000)]
+    assert found == sorted(set(found)) and found[-1] < 1 << 63
 
 
 def test_a_connector_is_not_longer_than_its_reach():

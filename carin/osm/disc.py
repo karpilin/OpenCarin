@@ -18,17 +18,17 @@ import zlib
 from collections import defaultdict
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import TYPE_CHECKING, Callable, Collection, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple, TypeVar
+from typing import TYPE_CHECKING, Callable, Collection, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple, TypeVar, Union
 
 from carin.parser.iso import to_carin
-from carin.serializer.database import AREA_LAYERS, SECTOR, Box, CountryRecord, Database, DonorConstants, bibliography_with_id
-from carin.serializer.iso9660 import build_iso
+from carin.serializer.database import AREA_LAYERS, SECTOR, Box, CountryRecord, Database, DonorConstants, Sink, bibliography_with_id
+from carin.serializer.iso9660 import Layout, build_iso, layout_of
 from carin.serializer.numbers import NUMBERS, Range, envelope, number_block, number_block_size, numbered_header
-from carin.serializer.poi import POI_LAYER, TOWN_CENTRE, Poi, PoiLists, Stretch, fitting_pois, poi_tiles, tie_pois
+from carin.serializer.poi import POI_LAYER, TOWN_CENTRE, Poi, PoiLists, Stretch, fitting_pois, picked, poi_tiles, tie_pois
 from carin.serializer.scale_layer import build_scale_layer, line_count
 from carin.serializer.search import MAX_LINKS, Link, SearchChain, Street, Town, fitting
 
-from .coarse import COARSE, Coarse, build_coarse, link_below, link_coarse_tiles
+from .coarse import COARSE, Coarse, MainStreets, coarse_over, link_below, link_coarse_tiles
 from .extract import MapInput
 from .graph import LonLat, RoadGraph, give_back
 from .jobs import Aside, can_share
@@ -50,6 +50,9 @@ ROAD_LINES = 0x16                                      # type of the layer with 
 SCALE_WIDTH, SCALE_HEIGHT = 524_288, 262_144           # of a 0x16 tile, CARIN units
 
 Run = Tuple[Key, int, int]                             # tile, offset of the first segment, number of segments
+# what the tables of a map in cells give for a run has its place in them behind these
+Lists = Mapping[Town, Mapping[Street, Sequence[Run]]]  # of the destination entry
+LinksLeftOut = Dict[Tuple[Town, Street], int]          # how many runs a record of these lists had no room for
 AreaLayers = Mapping[int, Sequence[Tuple[Box, bytes]]]
 Block = TypeVar("Block")
 
@@ -65,28 +68,30 @@ class CellTiles:
 
 @dataclass
 class AllTiles:
-    """What joining asks about the street tiles of a map. Everything goes by the keys of the tiles, in their order."""
+    """What joining asks about the street tiles of a map, each once and in this order, so that who answers can load one table after the other. Everything goes by
+    the keys of the tiles, in their order."""
     grid: TileGrid
     sizes: Mapping[Key, Tuple[int, int]]               # bytes of each tile, and of its block of house numbers, 0 when it gets none
-    main: Mapping[Key, StreetTile]                     # every tile, with its main roads at least
-    runs: Iterable[Tuple[Label, Run]]                  # of the named streets
-    numbers: Callable[[Run], Range]                    # the house numbers of a run
-    shares: Callable[[Collection[Town]], Mapping[Town, Sequence[TownShare]]]      # of these towns, for their centres
-    tied: Callable[[], Tuple[List[Poi], List[Tuple[Poi, str]]]]                   # the points of interest at segments of the tiles, numbered, and the others
+    main: Callable[[], MainStreets]                    # for the coarse level
+    lists: Callable[[], Tuple[Lists, LinksLeftOut]]    # of the named streets: `town_lists`, as `fitting` leaves them
+    centres: Callable[[Collection[Town]], Dict[Town, Tuple[Key, int]]]            # `town_centre` of these towns
+    tied: Callable[[], Tuple[Sequence[Poi], List[Tuple[Poi, str]]]]               # the points of interest at segments of the tiles, numbered, and the others
+    numbers: Callable[[Run], Range]                    # the house numbers of a run; asked at the end, for every link
 
 
 @dataclass
 class JoinedTiles:
-    """What the street tiles of a map give together. Of `db` only the street tiles and the house numbers are still empty; the layers are missing."""
+    """What the street tiles of a map give together. Of `db` only the street tiles and the house numbers are still empty; the layers are missing.
+    `join_all` may give `lists` and `pois` that make what is asked for; `join_tiles` gives plain ones."""
     db: Database
     block_ids: Dict[Key, int]                          # of the street tiles
     number_blocks: Dict[Key, int]                      # BLOCK_ID of the house numbers of a street tile, where it has any
     coarse: Coarse                                     # finished
     coarse_ids: Dict[Key, int]                         # BLOCK_IDs of its tiles
-    lists: Dict[Town, Dict[Street, List[Link]]]        # this and the next four as in MapDatabase
+    lists: Mapping[Town, Mapping[Street, Sequence[Link]]]                # this and the next four as in MapDatabase
     centres: Dict[Town, Tuple[Key, int]]
-    links_left_out: Dict[Tuple[Town, Street], int]
-    pois: List[Poi]
+    links_left_out: LinksLeftOut
+    pois: Sequence[Poi]
     pois_left_out: List[Tuple[Poi, str]]
     symbols: List[Tuple[Box, bytes]]                   # finished tiles 0x06 of the points of interest
 
@@ -218,12 +223,19 @@ def join_tiles(cells: CellTiles, constants: DonorConstants, place: Place, *, cen
                centres: Optional[Mapping[str, Sequence[LonLat]]] = None, coarse_level: bool = False, pois: Sequence[Poi] = ()) -> JoinedTiles:
     """What needs all street tiles of a map. They stay as they are. The options are those of `build_database`; without a `centre` the town of
     `place` is looked up in `centres` like any other."""
-    return join_all(_at_hand(cells, pois, places_of_towns(place, centre, centres)), constants, place, coarse_level)
+    joined = join_all(_at_hand(cells, place, pois, places_of_towns(place, centre, centres)), constants, place, coarse_level)
+    joined.lists = {town: dict(joined.lists[town]) for town in joined.lists}
+    return joined
 
 
-def _at_hand(cells: CellTiles, pois: Sequence[Poi], middles: Mapping[str, Sequence[LonLat]]) -> AllTiles:
+def _at_hand(cells: CellTiles, place: Place, pois: Sequence[Poi], middles: Mapping[str, Sequence[LonLat]]) -> AllTiles:
     """`middles` are the places of the towns, `places_of_towns`."""
     grid, tiles = cells.grid, cells.tiles
+
+    def main() -> MainStreets:
+        found = MainStreets(grid)
+        found.add(tiles)
+        return found
 
     @lru_cache(maxsize=None)
     def position(key: Key) -> Dict[int, int]:
@@ -234,44 +246,71 @@ def _at_hand(cells: CellTiles, pois: Sequence[Poi], middles: Mapping[str, Sequen
         first = position(key)[offset]
         return envelope(tiles[key].numbers[first:first + count])
 
-    def shares(towns: Collection[Town]) -> Dict[Town, List[TownShare]]:
+    def lists() -> Tuple[Lists, LinksLeftOut]:
+        everything = town_lists((run.label, (key, run.offset, run.count)) for key, tile in tiles.items() for run in street_runs(tile)) or {home_town(place): {}}
+        fit = {town: fit_streets(streets) for town, streets in everything.items()}
+        return {town: streets for town, (streets, _) in fit.items()}, {(town, street): n for town, (_, left_out) in fit.items() for street, n in left_out.items()}
+
+    def town_centres(towns: Collection[Town]) -> Dict[Town, Tuple[Key, int]]:
         own = segments_by_town(tiles)
-        return {town: [town_share(own.get(town, ()), tiles, grid, middles.get(town.name, ()))] for town in towns}
+        return {town: town_centre([town_share(own.get(town, ()), tiles, grid, middles.get(town.name, ()))], grid) for town in towns}
 
     def tied() -> Tuple[List[Poi], List[Tuple[Poi, str]]]:
         return tie_pois(pois, _stretches(tiles, grid), (grid.x0, grid.y0, grid.side), tuple(v / STEP for v in step_metres(grid))) if pois else ([], [])
 
     return AllTiles(grid, {key: (tile.size(), number_block_size(len(tile.numbers)) if any(n.scheme != NO_NUMBERS for n in tile.numbers) else 0)
-                           for key, tile in tiles.items()}, tiles,
-                    ((run.label, (key, run.offset, run.count)) for key, tile in tiles.items() for run in street_runs(tile)), numbers, shares, tied)
+                           for key, tile in tiles.items()}, main, lists, town_centres, tied, numbers)
 
 
-def join_all(known: AllTiles, constants: DonorConstants, place: Place, coarse_level: bool) -> JoinedTiles:
-    """`join_tiles` for whoever has answers about the tiles, not always the tiles."""
+def home_town(place: Place) -> Town:
+    """The town that has a list when no street of the map has a name."""
+    return Town(disc_text(place.name), disc_text(place.region))
+
+
+def fit_streets(streets: Mapping[Street, Sequence[Run]]) -> Tuple[Dict[Street, List[Run]], Dict[Street, int]]:
+    """(the list of a town as its records can hold it, how many runs of a street had no room)."""
+    kept = fitting(streets, lambda run: run[2])
+    return kept, {street: len(streets[street]) - len(runs) for street, runs in kept.items() if len(runs) < len(streets[street])}
+
+
+class _Made(Mapping[Town, "Mapping[Street, object]"]):
+    """The lists of `lists` with something else for the runs of a street; each town is made when it is asked for."""
+
+    def __init__(self, lists: Lists, make: Callable[[Sequence[Run]], object]):
+        self._lists, self._make = lists, make
+
+    def __getitem__(self, town: Town) -> Dict[Street, object]:
+        return {street: self._make(runs) for street, runs in self._lists[town].items()}
+
+    def __contains__(self, town: object) -> bool:
+        return town in self._lists
+
+    def __iter__(self) -> Iterator[Town]:
+        return iter(self._lists)
+
+    def __len__(self) -> int:
+        return len(self._lists)
+
+
+def join_all(known: AllTiles, constants: DonorConstants, place: Place, coarse_level: bool, sink: Optional[Sink] = None) -> JoinedTiles:
+    """`join_tiles` for whoever has answers about the tiles, not always the tiles. The finished blocks go to `sink`, as in `Database`."""
     country, grid = _country(constants, place), known.grid
     stage("coarse road level")
-    coarse = build_coarse(known.main, grid, constants.table, sector=SECTOR) if coarse_level else Coarse(grid.side, left_out="it was not asked for")
-
+    coarse = coarse_over(known.main(), known.sizes, constants.table, sector=SECTOR) if coarse_level else Coarse(grid.side, left_out="it was not asked for")
+    give_back()
     stage("lists of streets")
-    home = Town(disc_text(place.name), disc_text(place.region))
-    runs_of = town_lists(known.runs)
-    everything = runs_of or {home: {}}
-    runs_of = {town: fitting(streets, lambda run: run[2]) for town, streets in everything.items()}
-    left_out = {(town, street): len(everything[town][street]) - len(runs) for town, streets in runs_of.items()
-                for street, runs in streets.items() if len(runs) < len(everything[town][street])}
+    runs_of, left_out = known.lists()
     stage("centres of towns")
-    shares = known.shares(runs_of)
-    found = {town: town_centre(shares[town], grid) for town in runs_of}
-
+    found = known.centres(runs_of)
     stage("points of interest at their segments")
     root = (grid.x0, grid.y0, grid.side)
     tied, without_place = _with_lists(*known.tied(), runs_of)
     tied, surplus = fitting_pois(tied, disc_text(place.country), root)
-    points = PoiLists(tied, disc_text(place.country)) if tied else None
+    points = PoiLists(tied, disc_text(place.country)) if len(tied) else None
 
     stage("search blocks")
-    db = Database(constants, categories=points.categories if points else None)
-    search = SearchChain(db, {town: {street: len(runs) for street, runs in streets.items()} for town, streets in runs_of.items()}, pois=points)
+    db = Database(constants, categories=points.categories if points else None, sink=sink)
+    search = SearchChain(db, _Made(runs_of, len), pois=points)
     ids = {key: db.reserve(STREET_TILE, size) for key, (size, _) in known.sizes.items()}
     number_ids = {key: db.reserve(NUMBERS, size) for key, (_, size) in known.sizes.items() if size}
     coarse_ids = {key: db.reserve(COARSE, t.size()) for key, t in coarse.tiles.items()}
@@ -280,11 +319,11 @@ def join_all(known: AllTiles, constants: DonorConstants, place: Place, coarse_le
         db.fill(coarse_ids[key], t.block())
 
     def link(run: Run) -> Link:
-        key, offset, count = run
+        key, offset, count = run[:3]
         x0, y0, x1, y1 = grid.box(key)
         return Link((x0 + x1) // 2, (y0 + y1) // 2, ids[key], offset, count, known.numbers(run))
 
-    links = {town: {street: list(map(link, runs)) for street, runs in streets.items()} for town, streets in runs_of.items()}
+    links = _Made(runs_of, lambda runs: list(map(link, runs)))
     search.fill(db, disc_text(place.country), country, {town: (ids[key], offset) for town, (key, offset) in found.items()}, links, tile_ids=ids)
     return JoinedTiles(db, ids, number_ids, coarse, coarse_ids, links, found, left_out, tied, without_place + surplus,
                        poi_tiles(points, root) if points else [])
@@ -489,16 +528,16 @@ def _stretches(tiles: Mapping[Key, StreetTile], grid: TileGrid) -> Iterator[Stre
                           label.region)
 
 
-def _with_lists(tied: Iterable[Poi], left_out: Iterable[Tuple[Poi, str]], lists: Mapping[Town, object]) -> Tuple[List[Poi], List[Tuple[Poi, str]]]:
+def _with_lists(tied: Sequence[Poi], left_out: Iterable[Tuple[Poi, str]], lists: Collection[Town]) -> Tuple[Sequence[Poi], List[Tuple[Poi, str]]]:
     """The points of interest whose town has a list, and those that have no place on this map. A road without a name may lie in a town that
     no street of the map is filed under; the software would look for that town in vain."""
     kept, left_out = [], list(left_out)
-    for poi in tied:
+    for i, poi in enumerate(tied):
         if Town(poi.town, poi.region) in lists and (not poi.district or Town(poi.district, poi.town) in lists):
-            kept.append(poi)
+            kept.append(i)
         else:
             left_out.append((poi, "its town has no street with a name"))
-    return kept, left_out
+    return picked(tied, kept), left_out
 
 
 def main_road_layer(graph: RoadGraph, place: Place, root: Tuple[int, int, int], area: Box) -> Dict[int, List[Tuple[Box, bytes]]]:
@@ -516,14 +555,27 @@ def main_road_layer(graph: RoadGraph, place: Place, root: Tuple[int, int, int], 
     return {AREA_LAYERS[ROAD_LINES]: tiles}
 
 
-def default_cd_id(carindb: bytes) -> int:
-    """A CD-ID from 90000 to 99999 that follows from the content, so that two different maps rarely share one."""
-    return 90_000 + zlib.crc32(carindb) % 10_000
+def default_cd_id(carindb: Union[bytes, Iterable[bytes]]) -> int:
+    """A CD-ID from 90000 to 99999 that follows from the content, whole or in parts, so that two different maps rarely share one."""
+    found = 0
+    for part in (carindb,) if isinstance(carindb, bytes) else carindb:
+        found = zlib.crc32(part, found)
+    return 90_000 + found % 10_000
+
+
+def _small_files(constants: DonorConstants, title: str, cd_id: int) -> List[Tuple[str, bytes]]:
+    return [("BIBLIOGR", bibliography_with_id(constants.bibliography, cd_id)),
+            ("COPYRIGH", ATTRIBUTION.encode("ascii") + b"\r\n"),
+            ("ABSTRACT", f"OpenCarin test map: {title}. Made from OpenStreetMap data.\r\n".encode("ascii", "replace"))]
 
 
 def build_image(carindb: bytes, constants: DonorConstants, title: str, cd_id: int) -> bytes:
     """The ISO 9660 image: /BIBLIOGR with the CD-ID, /COPYRIGH with the OpenStreetMap attribution, /ABSTRACT, /CARINDB."""
-    return build_iso([("BIBLIOGR", bibliography_with_id(constants.bibliography, cd_id)),
-                      ("COPYRIGH", ATTRIBUTION.encode("ascii") + b"\r\n"),
-                      ("ABSTRACT", f"OpenCarin test map: {title}. Made from OpenStreetMap data.\r\n".encode("ascii", "replace")),
-                      ("CARINDB", carindb)], VOLUME_ID)
+    return build_iso([*_small_files(constants, title, cd_id), ("CARINDB", carindb)], VOLUME_ID)
+
+
+def image_layout(size: int, constants: DonorConstants, title: str, cd_id: int) -> Tuple[Layout, List[bytes]]:
+    """The same image for a /CARINDB of `size` bytes that is written into it by itself, the last of the files: where all of them begin, and the bytes of the others. Another
+    CD-ID changes only those of the first."""
+    small = _small_files(constants, title, cd_id)
+    return layout_of([*((name, len(data)) for name, data in small), ("CARINDB", size)], VOLUME_ID), [data for _, data in small]

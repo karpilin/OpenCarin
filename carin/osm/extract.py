@@ -27,7 +27,6 @@ Data from OpenStreetMap is (c) OpenStreetMap contributors, ODbL 1.0, https://www
 """
 from __future__ import annotations
 
-import re
 from array import array
 from bisect import bisect_left
 from collections import Counter, defaultdict
@@ -41,7 +40,7 @@ from .graph import CLASSES, LIMIT_KEYS, WALKWAYS, Filed, LonLat, Plane, Points, 
 from .jobs import Aside, can_share
 from .numbers import Address, interpolated, numbered
 from .places import (KINDS, MAP_KINDS, REGION_LEVELS, Boundary, CityAddress, Gazetteer, Outline, PlacePoint, centres, file_roads,
-                     join_rings, signed_area, with_places)
+                     join_rings, population_of, signed_area, with_places, without_areas_of_nodes)
 from .pois import CLOSED_DOWN, PoiObject, PoisFound, PoiTable, find_pois, may_be_poi, poi_categories
 from .rules import (ALL, BLOCKED, CAR_KEYS, HOURS, OPEN, RESTRICTION_KEYS, Ban, Barrier, for_cars, judge_barriers, mark_connectors, mark_minor, mark_restricted,
                     mark_slips, private_lane, read_bans, verdict)
@@ -556,16 +555,14 @@ def _read_places(data: _Elements) -> Tuple[List[PlacePoint], List[Boundary]]:
         if kind in MAP_KINDS:
             position = data.position(e)
             if position:
-                population = re.sub(r"\D", "", tags.get("population", ""))
-                places.append(PlacePoint(_osm(e), kind, name, position, int(population or 0)))
+                places.append(PlacePoint(_osm(e), kind, name, position, population_of(tags)))
         level = tags.get("admin_level") if tags.get("boundary") == "administrative" else None
         if e["type"] != "node" and (kind in KINDS or level in REGION_LEVELS):
             lines = [data.line(e)] if e["type"] == "way" else data.member_lines(e)
             rings, loose = join_rings(line for line in lines if line)
             if rings and not loose and None not in lines:
                 boundaries.append(Boundary(kind if kind in KINDS else level, name, tuple(map(tuple, rings))))
-    nodes = {(p.name, p.kind) for p in places if p.osm[0] == "n"}
-    return [p for p in places if p.osm[0] == "n" or (p.name, p.kind) not in nodes], boundaries   # not a place and its area
+    return without_areas_of_nodes(places), boundaries
 
 
 def _read_addresses(data: _Elements, plane: Plane, notes: Counter) -> Tuple[List[Address], List[CityAddress]]:

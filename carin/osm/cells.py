@@ -40,7 +40,7 @@ from typing import Dict, List, Mapping, NamedTuple, Sequence, Tuple, Union
 
 import numpy
 
-from carin.serializer.numbers import NO_NUMBER, envelope, number_block_size
+from carin.serializer.numbers import envelope, number_block_size
 from carin.serializer.poi import Poi, _beside, tie_pois
 from carin.serializer.search import Town
 
@@ -205,8 +205,3 @@ def counts_of(cells: CellTiles, graph: RoadGraph, rules: Sequence[Ban]) -> dict:
         "names_without_letters": sorted({road.name for _, road, label, *_ in rows if road.name and not label.name}),
         "ban_entries": cells.placed.bans, "closed_entries": cells.placed.closed, "entries_left_out": [list(entry) for entry in cells.placed.left_out],
         "rules": sorted({ban.relation for ban in rules} - elsewhere), "rules_elsewhere": sorted(elsewhere)}
-
-
-def has_numbers(run: numpy.void) -> bool:
-    """Whether a segment of this row of `runs` has a house number."""
-    return any(n != NO_NUMBER for n in run["numbers"].tolist())

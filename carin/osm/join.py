@@ -11,16 +11,19 @@ The result is the image of the map in one piece (`disc.build_map` with the same 
 `disc.add_layers`. Here the street tiles are never together in one process: `join` has their sizes, runs, main roads and so on from the tables of the cells
 (cells.py), `link` the tiles of its cell, and of the others only where the edge nodes and targets of turns are that its own tiles name.
 
+Nor is anything else of a large map in memory as a whole. `join` loads one kind of table at a time, cell by cell, keeps of it what it needs in arrays (packed.py, `coarse.MainStreets`)
+and writes each block when it is finished (`carin.serializer.database.InARow`). `write_image` opens the image first and copies the blocks into it, cell by cell.
+
 What is added to the work folder; every `done.json` says what its folder was made from, as for a cell:
 
     ground/      tiles.npy      LAYER_TILES: the tiles of the scale layers, in the order of the disc
                  tiles.bin      their blocks, one behind the other
-    join/        numbers.npy    NUMBERS: the BLOCK_IDs of every street tile and its house numbers
-                 above.npy      ABOVE: what the header of a street tile says of the coarse level; empty without one
+    join/        numbers.npy    NUMBERS: the BLOCK_IDs of every street tile and its house numbers, by key. `link` takes the rows of its cell and of those beside it
+                 above.npy      ABOVE: what the header of a street tile says of the coarse level, by key; empty without one
                  nodes.npy      where the nodes of the coarse level are, in steps from the corner of the grid
                  ground.npy     the BLOCK_IDs of ground/tiles.npy
                  disc.npy       BLOCKS: every block of the disc, in order
-                 blocks.npy     BLOCKS: those that are finished here, and
+                 blocks.npy     BLOCKS: those that are finished here, as they were finished, and
                  blocks.bin     their bytes, whole sectors
     links/1_2/   blocks.npy, blocks.bin     the same for the street tiles of a cell and their house numbers
     image.json   what the image was made from, where it is, its size and sha256
@@ -29,33 +32,38 @@ ground/ and join/ have a report.json too: numbers for who wants to know what is 
 """
 from __future__ import annotations
 
+import gc
 import hashlib
 import io
 import json
+import os
+import pickle
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from dataclasses import asdict
+from functools import partial
 from itertools import chain
 from pathlib import Path
-from typing import BinaryIO, Callable, Collection, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple, TypeVar, Union
+from typing import BinaryIO, Callable, Collection, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, TypeVar, Union
 
 import numpy
 
-from carin.parser.cf1.tile00 import Tile00
 from carin.parser.iso import to_wgs84
-from carin.serializer.database import SECTOR, Box, sealed
-from carin.serializer.numbers import Range
+from carin.serializer.database import SECTOR, Box, DonorConstants, InARow, Placed, sealed
 from carin.serializer.poi import Poi
 from carin.serializer.scale_layer import line_count
 from carin.serializer.search import Town
 
-from .cells import KEY, CellNet, has_numbers, load_table
-from .coarse import Above, above_streets, mark_streets
-from .country import (DONE, Job, _cell_options, _hash, _poi_table, _put_mark, _said, _still_there, _table_files, _write, _write_json, cell_folder, finished_cells, load_job,
-                      load_shared, program, refuse_damaged, sha256_of)
-from .disc import AllTiles, JoinedTiles, Run, TownShare, add_layers, build_image, default_cd_id, join_all, main_road_layer, street_blocks
+from .cells import KEY, CellNet, load_table
+from .coarse import Above, MainStreets, above_streets, mark_streets
+from .country import (DONE, Job, _cell_options, _hash, _poi_table, _put_mark, _said, _still_there, _table_files, _write, _write_json, cell_folder, finished_cells, load_constants,
+                      load_job, load_shared, program, refuse_damaged, sha256_of)
+from .disc import (AllTiles, JoinedTiles, LinksLeftOut, TownShare, add_layers, default_cd_id, home_town, image_layout, join_all, main_road_layer, street_blocks,
+                   town_centre)
 from .extract import leave_out, read_extract
 from .graph import give_back
-from .streets import STEP, Key, Label, StreetTile, TileGrid, link_street_tiles
+from .packed import PackedPois, StreetLists, StreetRuns, Texts, TiedRows
+from .streets import STEP, Key, Place, StreetTile, TileGrid, link_street_tiles
 from .timing import stage
 
 JOINERS = ("carin.osm.join",)                                            # the modules that do this, with what they import
@@ -66,14 +74,16 @@ NUMBERS = numpy.dtype([*KEY, ("tile", "<u4"), ("numbers", "<u4")])       # 0: it
 ABOVE = numpy.dtype([*KEY, ("parent", "<u4"), ("away", "<u4")])          # coarse.Above
 POINTS = numpy.dtype([("u", "<i4"), ("v", "<i4")])
 BLOCKS = numpy.dtype([("id", "<u4"), ("type", "<u2")])
+AT_A_TIME = 1 << 20                                                      # bytes of a file
 
 Found = TypeVar("Found")
+Cell = Callable[[str], object]                                            # gives the tables of cells.py by name
 
 
 # ------------------------------------------------------------------ files
 def _save(folder: Path, name: str, rows: Iterable[tuple], kind: numpy.dtype) -> str:
     out = io.BytesIO()
-    numpy.save(out, numpy.array(list(rows), kind), allow_pickle=False)
+    numpy.save(out, rows if isinstance(rows, numpy.ndarray) else numpy.fromiter(rows, kind), allow_pickle=False)
     _write(folder / f"{name}.npy", out.getvalue())
     return f"{name}.npy"
 
@@ -85,15 +95,13 @@ def _save_bytes(folder: Path, name: str, parts: Iterable[bytes]) -> str:
     return f"{name}.bin"
 
 
-def _save_blocks(folder: Path, blocks: Iterable[Tuple[int, int, bytes]]) -> List[str]:
-    """`blocks` are (BLOCK_ID, type, bytes)."""
-    rows = []
-
-    def each() -> Iterator[bytes]:
-        for block_id, block_type, data in blocks:
-            rows.append((block_id, block_type))
-            yield sealed(block_id, block_type, data)
-    return [_save_bytes(folder, "blocks", each()), _save(folder, "blocks", rows, BLOCKS)]
+def _save_blocks(folder: Path, make: Callable[[InARow], Found]) -> Tuple[List[str], Found]:
+    """The names of the files with the blocks that `make` puts into the sink that it is given, and what it returns."""
+    with open(folder / "blocks.bin.part", "wb") as file:
+        sink = InARow(file)
+        found = make(sink)
+    os.replace(folder / "blocks.bin.part", folder / "blocks.bin")
+    return ["blocks.bin", _save(folder, "blocks", zip(sink.ids, sink.types), BLOCKS)], found
 
 
 def _load_blocks(folder: Path) -> Iterator[Tuple[int, bytes]]:
@@ -189,48 +197,65 @@ def _draw(work: Path, job: Job, cells: Mapping[str, Mapping[str, list]], jobs: i
 
 
 # ------------------------------------------------------------------ all cells together
-def once(tied: Iterable[Tuple[Poi, Poi, float]]) -> List[Tuple[Poi, Poi]]:
-    """Every object of OpenStreetMap once in each category, in the order of the whole map. Of several, the one that is nearest to its road stays; of equally near ones
-    that on the road with the lower key. Cells that take their points from one table of the whole map (national.py) do not give an object twice; if they ever differ, a menu would
-    list it twice."""
-    best: Dict[tuple, tuple] = {}
-    for poi, there, metres in tied:
-        rank = metres, poi.road
-        known = best.get((poi.source, poi.category))
-        if known is None or rank < known[0]:
-            best[poi.source, poi.category] = rank, poi, there
-    return sorted(((poi, there) for _, poi, there in best.values()), key=lambda pair: pair[0])
+class Together:
+    """The answers of all cells to what `join_all` asks. Each goes through one or two tables of every cell, one cell at a time, and keeps what it needs packed."""
+
+    def __init__(self, grid: TileGrid, place: Place, cells: Sequence[Cell]):
+        self.grid, self.place, self.cells = grid, place, cells
+        sizes = numpy.concatenate([cell("sizes")[["column", "row", "bytes", "number_bytes"]] for cell in cells])
+        sizes = sizes[numpy.lexsort((sizes["row"], sizes["column"]))]
+        self.keys = numpy.stack((sizes["column"], sizes["row"]), axis=1)
+        if (self.keys[1:] == self.keys[:-1]).all(axis=1).any():
+            raise ValueError("two cells have the same street tile")
+        self.sizes = {(column, row): size for column, row, *size in sizes.tolist()}
+        self.streets: Optional[StreetLists] = None     # once `lists` was asked
+
+    def known(self) -> AllTiles:
+        return AllTiles(self.grid, self.sizes, self.main, self.lists, self.centres, self.tied, lambda run: self.streets.numbers(run))
+
+    def main(self) -> MainStreets:
+        found = MainStreets(self.grid)
+        for cell in self.cells:
+            found.add(cell("main"))
+        return found
+
+    def lists(self) -> Tuple[StreetLists, LinksLeftOut]:
+        runs = StreetRuns(Texts())
+        for cell in self.cells:
+            runs.add(cell("runs"), cell("labels"))
+        self.streets, left_out = runs.lists(self.keys, home_town(self.place))
+        return self.streets, left_out
+
+    def centres(self, towns: Collection[Town]) -> Dict[Town, Tuple[Key, int]]:
+        found: Dict[Town, TownShare] = {}
+        roads: Dict[Town, List[bytes]] = defaultdict(list)     # the shares of a town without a place, which have all its roads, packed
+        for cell in self.cells:
+            for town, share in cell("towns").items():
+                if town in towns and share.roads:
+                    roads[town].append(pickle.dumps(share, pickle.HIGHEST_PROTOCOL))
+                elif town in towns:
+                    found[town] = nearer(found[town], share) if town in found else share
+        return {town: town_centre([found[town]] if town in found else list(map(pickle.loads, roads[town])), self.grid) for town in towns}
+
+    def tied(self) -> Tuple[PackedPois, List[Tuple[Poi, str]]]:
+        rows, left_out = TiedRows(Texts()), {}
+        for cell in self.cells:
+            tied, gone = cell("pois")
+            rows.add(tied)
+            left_out.update(gone)                      # a road can be in several cells
+        return rows.once(self.keys), sorted(left_out.items(), key=lambda entry: entry[0])
+
+    def cut_off(self) -> Dict[str, bool]:
+        return cut_off(lambda: (cell("nets") for cell in self.cells))
 
 
-def known_from(grid: TileGrid, parts: Sequence[Mapping[str, object]]) -> AllTiles:
-    """What the cells say together. Each part has the tables of cells.py by name, all but `tiles`."""
-    sizes = sorted(chain.from_iterable(part["sizes"][["column", "row", "bytes", "number_bytes"]].tolist() for part in parts))
-    runs: List[Tuple[Label, Run]] = []
-    ranges: Dict[Tuple[Key, int], Range] = {}
-    for part in parts:
-        labels = part["labels"]
-        for column, row, offset, count, label, numbers in part["runs"].tolist():
-            runs.append((labels[label], ((column, row), offset, count)))
-            ranges[(column, row), offset] = tuple(numbers)
-    runs.sort(key=lambda entry: entry[1][:2])
-
-    def shares(towns: Collection[Town]) -> Dict[Town, List[TownShare]]:
-        return {town: [part["towns"][town] for part in parts if town in part["towns"]] for town in towns}
-
-    def tied() -> Tuple[List[Poi], List[Tuple[Poi, str]]]:
-        found = once(chain.from_iterable(part["pois"].tied for part in parts))
-        gone = dict(chain.from_iterable(part["pois"].left_out for part in parts))         # a road can be in several cells
-        return [there._replace(number=i) for i, (_, there) in enumerate(found, 1)], sorted(gone.items(), key=lambda entry: entry[0])
-
-    main = {key: street for part in parts for key, street in part["main"].items()}
-    found = {(column, row): (size, number_size) for column, row, size, number_size in sizes}
-    if len(found) < len(sizes):
-        raise ValueError("two cells have the same street tile")
-    return AllTiles(grid, found, {key: main.get(key) or StreetTile(key, Tile00()) for key in found}, runs, lambda run: ranges[run[0], run[1]], shares, tied)
+def nearer(one: TownShare, two: TownShare) -> TownShare:
+    """What the tiles of both say together about the places of a town."""
+    return TownShare(tuple(map(min, one.nearest, two.nearest)), tuple(map(min, one.best, two.best)) if one.best and two.best else one.best or two.best)
 
 
-def cut_off(nets: Mapping[str, Sequence[CellNet]]) -> Dict[str, bool]:
-    """As `streets.cut_off_streets`, from the nets of every cell."""
+def cut_off(nets: Callable[[], Iterable[Sequence[CellNet]]]) -> Dict[str, bool]:
+    """As `streets.cut_off_streets`, from the nets of every cell. They are asked for three times, since they have the names of all streets."""
     above: Dict[object, object] = {}
 
     def top(thing: object) -> object:
@@ -238,19 +263,21 @@ def cut_off(nets: Mapping[str, Sequence[CellNet]]) -> Dict[str, bool]:
             above[thing] = thing = above[above[thing]]
         return thing
 
-    every = {(name, i): net for name, own in nets.items() for i, net in enumerate(own)}
-    for at, net in every.items():
+    sizes: List[int] = []
+    for net in chain.from_iterable(nets()):            # a net goes by its number, a point by where it is
         for point in net.rim:
-            above[top((None, point))] = top(at)
+            above[top(point)] = top(len(sizes))
+        sizes.append(net.segments)
     segments = Counter()
-    for at, net in every.items():
-        segments[top(at)] += net.segments
+    for i, size in enumerate(sizes):
+        segments[top(i)] += size
     main = max(segments, key=segments.get, default=None)
-    joined = defaultdict(set)
-    for at, net in every.items():
-        for name in net.names:
-            joined[name].add(top(at) == main)
-    return {name: True not in found for name, found in sorted(joined.items()) if False in found}
+
+    def names(of_main: bool) -> Iterator[str]:
+        return chain.from_iterable(net.names for i, net in enumerate(chain.from_iterable(nets())) if (top(i) == main) == of_main)
+    apart = set(names(False))
+    partly: Set[str] = apart.intersection(names(True))
+    return {name: name not in partly for name in sorted(apart)}
 
 
 def added_up(counts: Iterable[dict]) -> dict:
@@ -302,61 +329,82 @@ def join(work: Union[str, Path]) -> Optional[dict]:
     return _unless_done(work / "join", before.inputs, lambda: _join(work, job, before))
 
 
+@contextmanager
+def _without_garbage() -> Iterator[None]:
+    """With Python's search for objects that name each other, which the tools turn off. A tile is such: its segments name their nodes and the nodes a segment. The join goes through those of
+    the coarse level and the main roads of all cells several times, and without the search every copy would stay."""
+    before = gc.isenabled(), gc.get_threshold()
+    gc.enable()
+    gc.set_threshold(20_000, 5, 2)                                         # so large that the searches take little time, and old objects are searched soon enough
+    try:
+        yield
+    finally:
+        gc.set_threshold(*before[1])
+        if not before[0]:
+            gc.disable()
+
+
+@_without_garbage()
 def _join(work: Path, job: Job, before: _Joined) -> Tuple[List[str], dict]:
-    stage("tables of the cells")
+    stage("what the join reads, and whether it is whole")
     cells = before.cells
     for name, files in cells.items():
         refuse_damaged(cell_folder(work, name), files, [file for file in files if file != "tiles.pickle"])
     refuse_damaged(work / "ground", before.ground, ("tiles.npy", "report.json"))
     national, constants = load_shared(work, job)
-    parts = {name: {table: load_table(cell_folder(work, name), table) for table in ("sizes", "runs", "labels", "towns", "main", "pois", "nets", "counts")} for name in cells}
-    grid, places, drawn = job.grid, job.places(national), load_report(work, "ground")["drawn"]
-    known = known_from(grid, list(parts.values()))
-    if not known.sizes:
+    places = set(job.places(national))
+    del national
+    together = Together(job.grid, job.place, [partial(load_table, cell_folder(work, name)) for name in cells])
+    if not together.sizes:
         raise ValueError("there are no roads in the area")
-    joined = join_all(known, constants, job.place, drawn and "coarse" not in job.without)
+    coarse_level = load_report(work, "ground")["drawn"] and "coarse" not in job.without
+    folder = work / "join"
+    names, (joined, ground) = _save_blocks(folder, lambda sink: _with_layers(work, job, join_all(together.known(), constants, job.place, coarse_level, sink)))
 
+    stage("files of the join")
+    give_back()
+    later = {*joined.block_ids.values(), *joined.number_blocks.values(), *chain.from_iterable(ground.values())}
+    wrong = {block_id for block_id, _, filled in joined.db.blocks() if not filled} ^ later
+    if wrong:
+        raise ValueError(f"block {min(wrong):#x} is filled and should not be, or the other way round")
+    above = above_streets(joined.coarse, joined.coarse_ids, joined.block_ids, job.grid)
+    names += [_save(folder, "numbers", ((*key, block_id, joined.number_blocks.get(key, 0)) for key, block_id in joined.block_ids.items()), NUMBERS),
+              _save(folder, "above", ((*key, *found) for key, found in above.items()), ABOVE), _save(folder, "nodes", sorted(joined.coarse.nodes), POINTS),
+              _save(folder, "ground", chain.from_iterable(ground.values()), numpy.dtype("<u4")),
+              _save(folder, "disc", ((block_id, block_type) for block_id, block_type, _ in joined.db.blocks()), BLOCKS)]
+    report = _report(together, joined, places)
+    _write_json(folder / "report.json", report)
+    return [*names, "report.json"], report
+
+
+def _with_layers(work: Path, job: Job, joined: JoinedTiles) -> Tuple[JoinedTiles, Dict[int, List[int]]]:
+    """Adds the layers and the start blocks; the tiles of the ground are only reserved, and their BLOCK_IDs come by layer."""
     stage("layers")
+    give_back()
     ready: Dict[int, List[Tuple[Box, Tuple[int, int]]]] = defaultdict(list)
     for layer, block_type, box, size, _ in _load(work / "ground", "tiles").tolist():
         ready[layer].append((tuple(box), (block_type, size)))
-    ground = add_layers(joined, grid, ready, lambda block: joined.db.reserve(*block))
+    ground = add_layers(joined, job.grid, ready, lambda block: joined.db.reserve(*block))
     joined.db.finish()
-    blocks = list(joined.db.blocks())
-    later = {*joined.block_ids.values(), *joined.number_blocks.values(), *chain.from_iterable(ground.values())}
-    wrong = {block_id for block_id, _, data in blocks if data is None} ^ later
-    if wrong:
-        raise ValueError(f"block {min(wrong):#x} is filled and should not be, or the other way round")
-
-    stage("files of the join")
-    folder = work / "join"
-    above = above_streets(joined.coarse, joined.coarse_ids, joined.block_ids, grid)
-    report = _report(known, parts, joined, places)
-    _write_json(folder / "report.json", report)
-    return ["report.json", _save(folder, "numbers", ((*key, block_id, joined.number_blocks.get(key, 0)) for key, block_id in joined.block_ids.items()), NUMBERS),
-            _save(folder, "above", ((*key, *found) for key, found in above.items()), ABOVE), _save(folder, "nodes", sorted(joined.coarse.nodes), POINTS),
-            _save(folder, "ground", chain.from_iterable(ground.values()), numpy.dtype("<u4")), _save(folder, "disc", ((block_id, block_type) for block_id, block_type, _ in blocks), BLOCKS),
-            *_save_blocks(folder, (block for block in blocks if block[2] is not None))], report
+    return joined, ground
 
 
-def _report(known: AllTiles, parts: Mapping[str, Mapping[str, object]], joined: JoinedTiles, places: Mapping[str, object]) -> dict:
-    grid, coarse = known.grid, [t.tile for t in joined.coarse.tiles.values()]
-    boxes = list(zip(*map(grid.box, known.sizes)))
-    numbered: Dict[Tuple[str, str], bool] = defaultdict(bool)
-    for part in parts.values():
-        for run in part["runs"]:
-            label = part["labels"][run["label"]]
-            numbered[label.town, label.name] |= has_numbers(run)
-    return {"bounds": [*to_wgs84(min(boxes[0]), min(boxes[1])), *to_wgs84(max(boxes[2]), max(boxes[3]))], "counts": added_up(part["counts"] for part in parts.values()),
-            "largest": max(size for size, _ in known.sizes.values()),
-            "coarse": {"left_out": joined.coarse.left_out, "tiles": len(coarse), "nodes": len(joined.coarse.nodes), "segments": sum(len(t.segs) for t in coarse),
-                       "metres": sum(s.u16(0x0C) for t in coarse for s in t.segs), "turns": sum(len(s.turns) for t in coarse for s in t.segs),
-                       "largest": max((t.used() for t in coarse), default=0)},
-            "towns": len(joined.lists), "with_a_place": sum(town.name in places for town in joined.lists), "entries": sum(map(len, joined.lists.values())),
-            "links": sum(len(links) for streets in joined.lists.values() for links in streets.values()), "links_left_out": sum(joined.links_left_out.values()),
-            "streets": len(numbered), "streets_numbered": sum(numbered.values()),
+def _report(together: Together, joined: JoinedTiles, places: Collection[str]) -> dict:
+    grid, streets, coarse = together.grid, together.streets, Counter()
+    for t in joined.coarse.tiles.values():
+        segs = t.tile.segs
+        coarse.update(tiles=1, segments=len(segs), metres=sum(s.u16(0x0C) for s in segs), turns=sum(len(s.turns) for s in segs))
+        coarse["largest"] = max(coarse["largest"], t.size())
+    low, high = (grid.box(tuple(f(axis=0).tolist())) for f in (together.keys.min, together.keys.max))
+    named, numbered = streets.streets()
+    return {"bounds": [*to_wgs84(*low[:2]), *to_wgs84(*high[2:])], "counts": added_up(cell("counts") for cell in together.cells),
+            "largest": max(size for size, _ in together.sizes.values()),
+            "coarse": {"left_out": joined.coarse.left_out, "nodes": len(joined.coarse.nodes), **{name: coarse[name] for name in ("tiles", "segments", "metres", "turns", "largest")}},
+            "towns": len(streets), "with_a_place": sum(town.name in places for town in streets), "entries": streets.entries,
+            "links": streets.links, "links_left_out": sum(joined.links_left_out.values()),
+            "streets": named, "streets_numbered": numbered,
             "pois": Counter(str(poi.category) for poi in joined.pois), "pois_national": sum(poi.national for poi in joined.pois), "pois_left_out": Counter(reason for _, reason in joined.pois_left_out),
-            "cut_off": cut_off({name: part["nets"] for name, part in parts.items()})}
+            "cut_off": together.cut_off()}
 
 
 # ------------------------------------------------------------------ one cell with its links
@@ -391,12 +439,12 @@ def _link(work: Path, job: Job, name: str, cells: Mapping[str, Mapping[str, list
         refuse_damaged(cell_folder(work, other), cells[other], ("edges.npy", "targets.npy"))
     own, grid, folder = cell_folder(work, name), job.grid, work / "join"
     tiles: Dict[Key, StreetTile] = load_table(own, "tiles")
-    ids = {(column, row): (tile, numbers) for column, row, tile, numbers in _load(folder, "numbers").tolist()}
+    ids = {(column, row): (tile, numbers) for column, row, tile, numbers in _of_cells(job, _load(folder, "numbers"), [name, *_beside(work, job, name)]).tolist()}
     stage("links between tiles")
     x0, y0, x1, y1 = ((v - corner) // STEP for v, corner in zip(job.cell_box(name), (grid.x0, grid.y0) * 2))
     nodes = _load(folder, "nodes")
     nodes = nodes[(x0 <= nodes["u"]) & (nodes["u"] <= x1) & (y0 <= nodes["v"]) & (nodes["v"] <= y1)]
-    mark_streets(tiles, {(column, row): Above(*found) for column, row, *found in _load(folder, "above").tolist() if (column, row) in tiles}, set(nodes.tolist()), grid)
+    mark_streets(tiles, {(column, row): Above(*found) for column, row, *found in _of_cells(job, _load(folder, "above"), [name]).tolist()}, set(nodes.tolist()), grid)
     twins, targets = {}, {}
     for other in _beside(work, job, name):
         for column, row, u, v, x, y, offset in load_table(cell_folder(work, other), "edges").tolist():
@@ -409,9 +457,20 @@ def _link(work: Path, job: Job, name: str, cells: Mapping[str, Mapping[str, list
                              "one there")
     link_street_tiles(tiles, {key: tile for key, (tile, _) in ids.items()}, grid, twins, {at: offset for at, (offset, _) in targets.items()})
     stage("blocks of the cell")
-    blocks = [(block_id, int.from_bytes(data[4:6], "big"), data) for key, street in tiles.items() for block_id, data in street_blocks(street, *ids[key])]
-    out = work / "links" / name
-    return _save_blocks(out, blocks), len(blocks)
+
+    def put(sink: InARow) -> int:
+        for key, street in tiles.items():
+            for block_id, data in street_blocks(street, *ids[key]):
+                block_type = int.from_bytes(data[4:6], "big")
+                sink.put(block_id, block_type, sealed(block_id, block_type, data))
+        return len(sink.ids)
+    return _save_blocks(work / "links" / name, put)
+
+
+def _of_cells(job: Job, rows: numpy.ndarray, names: Iterable[str]) -> numpy.ndarray:
+    """The rows of a table with KEY about the tiles of these cells."""
+    return rows[numpy.isin(numpy.stack((rows["column"] * job.grid.width // job.cell_side, rows["row"] * job.grid.height // job.cell_side), axis=1) @ (1 << 16, 1),
+                           [i << 16 | j for i, j in (map(int, name.split("_")) for name in names)])]
 
 
 # ------------------------------------------------------------------ the image
@@ -423,14 +482,14 @@ class Written(NamedTuple):
     carindb: str                       # its sha256
 
 
-def put_blocks(out: BinaryIO, disc: numpy.ndarray, blocks: Iterable[Tuple[int, bytes]]) -> None:
-    """Writes each block at its sector, counted from where `out` begins. They come in any order, but each of `disc`, the table disc.npy, once and no other."""
+def put_blocks(sink: Placed, disc: numpy.ndarray, blocks: Iterable[Tuple[int, bytes]]) -> None:
+    """Writes each block at its place. They come in any order, but each of `disc`, the table disc.npy, once and no other."""
     missing = dict(disc.tolist())
     for block_id, data in blocks:
-        if missing.pop(block_id, None) is None:
+        block_type = missing.pop(block_id, None)
+        if block_type is None:
             raise ValueError(f"block {block_id:#x} is not on this disc, or there twice")
-        out.seek((block_id >> 8) * SECTOR)
-        out.write(data)
+        sink.put(block_id, block_type, data)
     if missing:
         block_id, block_type = min(missing.items())
         raise ValueError(f"{len(missing)} blocks are missing, the first is {block_id:#x} of type {block_type:#04x}")
@@ -440,6 +499,41 @@ def _ground_blocks(work: Path) -> Iterator[Tuple[int, bytes]]:
     with open(work / "ground" / "tiles.bin", "rb") as file:
         for block_id, tile in zip(_load(work / "join", "ground").tolist(), _load(work / "ground", "tiles")):
             yield block_id, sealed(block_id, int(tile["type"]), file.read(int(tile["bytes"])))
+
+
+def _parts_of(file: BinaryIO, start: int, end: int) -> Iterator[bytes]:
+    """The bytes of a file from `start` to `end`, read in their order."""
+    file.seek(start)
+    for at in range(start, end, AT_A_TIME):
+        yield file.read(min(AT_A_TIME, end - at))
+
+
+def put_image(file: BinaryIO, disc: numpy.ndarray, blocks: Iterable[Tuple[int, bytes]], constants: DonorConstants, title: str, cd_id: Optional[int] = None) -> Tuple[int, int, str, str]:
+    """Writes the image into an empty file that can be read too, the same as `build_image` of all blocks at their places: (its size, the CD-ID, its sha256, that of /CARINDB).
+
+    The blocks go where they belong as they come. Then /CARINDB is read once in its order for the CD-ID that follows from it, which goes into the first file, and the image
+    once for the two sha256. So no more of it is in memory than one block."""
+    size = SECTOR * sum(block_id & 0xFF for block_id in disc["id"].tolist())
+    layout, small = image_layout(size, constants, title, 1 if cd_id is None else cd_id)
+    start = layout.starts[-1]
+    file.write(layout.head)
+    put_blocks(Placed(file, start), disc, blocks)
+    file.seek(0, io.SEEK_END)
+    file.write(bytes(layout.size - file.tell()))                             # a small image is filled up
+    stage("CD-ID and sha256")
+    if cd_id is None:
+        cd_id = default_cd_id(_parts_of(file, start, start + size))
+        layout, small = image_layout(size, constants, title, cd_id)
+    for at, data in zip(layout.starts, small):
+        file.seek(at)
+        file.write(data)
+    whole, carindb = hashlib.sha256(), hashlib.sha256()
+    for begin, end, inside in ((0, start, False), (start, start + size, True), (start + size, layout.size, False)):
+        for part in _parts_of(file, begin, end):
+            whole.update(part)
+            if inside:
+                carindb.update(part)
+    return layout.size, cd_id, whole.hexdigest(), carindb.hexdigest()
 
 
 def _image_inputs(job: Job, ground: Mapping[str, list], joined: Mapping[str, list], links: Mapping[str, dict], cd_id: Optional[int]) -> dict:
@@ -462,15 +556,12 @@ def write_image(work: Union[str, Path], out: Union[str, Path], cd_id: Optional[i
     stage("blocks at their places")
     for folder, files in (("join", joined), ("ground", before.ground), *((f"links/{name}", files) for name, files in links.items())):
         refuse_damaged(work / folder, files)
-    _, constants = load_shared(work, job)
-    carindb = io.BytesIO()
-    put_blocks(carindb, _load(work / "join", "disc"), chain(_load_blocks(work / "join"), _ground_blocks(work), *(_load_blocks(work / "links" / name) for name in links)))
-    data = carindb.getvalue()
-    stage("image file")
-    cd_id = default_cd_id(data) if cd_id is None else cd_id
-    iso = build_image(data, constants, job.place.name, cd_id)
+    blocks = chain(_load_blocks(work / "join"), _ground_blocks(work), *(_load_blocks(work / "links" / name) for name in links))
     out.parent.mkdir(parents=True, exist_ok=True)
-    _write(out, iso)
-    written = Written(str(out), len(iso), sha256_of(out), cd_id, hashlib.sha256(data).hexdigest())
+    part = out.with_name(out.name + ".part")
+    with open(part, "w+b") as file:
+        size, cd_id, sha256, carindb = put_image(file, _load(work / "join", "disc"), blocks, load_constants(work, job), job.place.name, cd_id)
+    os.replace(part, out)
+    written = Written(str(out), size, sha256, cd_id, carindb)
     _write_json(work / "image.json", {"inputs": inputs, "files": {str(out): [written.size, written.sha256]}, "written": written._asdict()})
     return written, True

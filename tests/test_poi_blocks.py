@@ -144,11 +144,11 @@ def test_lists_of_towns_districts_brands_and_the_country(constants):
     assert shape(ORP) == [(12, [3, 1, 4, 2], [("bp", [3, 1]), ("shell", [2])]), (37, [5], [("fort", [5])])]
     assert shape(WOOD) == [(12, [1], [("bp", [1])]), (37, [5], [("fort", [5])])] and shape(None) == [(37, [5], [])]      # no brands for the country
     # country, towns, then brands; the district takes the place of the town
-    order = [(e.poi.number, e.second, e.town) for e in lists.blocks[0]]
+    order = [(e.poi.number, e.second, e.town) for e in next(lists.detail_blocks())]
     assert order[:7] == [(5, "wood", ORP), (3, "", ORP), (1, "wood", ORP), (4, "", ORP), (2, "", ORP), (5, "wood", ORP), (1, "", WOOD)]
     assert [n for n, _, _ in order[7:]] == [5, 6, 3, 1, 2, 5, 1, 5]
     # the symbol names the record in the category list of the post town
-    assert lists.record(pois[4]) == (lists.ids[0], HEADER + 8 * 5) and lists.record(pois[0]) == (lists.ids[0], HEADER + 8 * 2)
+    assert lists.record(4) == (lists.ids[0], HEADER + 8 * 5) and lists.record(0) == (lists.ids[0], HEADER + 8 * 2)
     symbols = block(data, next(i for i in range(0x501, len(data) // SECTOR << 8, 0x100) if data[(i >> 8) * SECTOR + 5] == 0x06))
     assert {struct.unpack_from(">I", symbols, 32 + 28 * i + 16)[0]: struct.unpack_from(">H", symbols, 32 + 28 * i + 14)[0]
             for i in range(6)} == {1: 0, 2: 0, 3: 0, 4: 0, 5: 1, 6: 0}
